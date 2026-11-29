@@ -80,6 +80,13 @@ export const generatePairingCode = async (req: any, res: Response) => {
         { upsert: false, new: true }
       );
     } else {
+      if (parentUserId) {
+        await Device.deleteMany({
+          parentUserId,
+          isPaired: false,
+          deviceId: { $regex: /^session_/ },
+        });
+      }
       const targetDeviceId = `session_${code}`;
       await Device.findOneAndUpdate(
         { pairingCode: { $in: [code, encCode] } },

@@ -6,6 +6,7 @@ export interface IFaq extends Document {
   isActive: boolean;
   question_i18n: Record<string, string>;
   answer_i18n: Record<string, string>;
+  videoUrl?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -17,6 +18,7 @@ const FaqSchema = new Schema<IFaq>(
     isActive: { type: Boolean, default: true, index: true },
     question_i18n: { type: Schema.Types.Mixed, required: true, default: {} },
     answer_i18n: { type: Schema.Types.Mixed, required: true, default: {} },
+    videoUrl: { type: String, default: '' },
   },
   { timestamps: true }
 );

@@ -83,6 +83,21 @@ const DEFAULT_REVIEWS = [
 
 const DEFAULT_FAQS = [
   {
+    key: 'how_to_connect_device',
+    order: 0,
+    videoUrl: 'https://www.youtube.com/watch?v=M7lc1UVf-VE',
+    question_i18n: {
+      en: "How do I connect or pair my child's Android device?",
+      hi: 'मैं अपने बच्चे के Android डिवाइस को कैसे कनेक्ट या पेयर करूँ?',
+      gu: 'હું મારા બાળકના Android ડિવાઇસને કેવી રીતે કનેક્ટ કે પેર કરું?',
+    },
+    answer_i18n: {
+      en: '1. Open Connect Device in your Parent App or Web Dashboard and download the companion app on your child’s Android phone.\n2. Open the companion app on the child phone and scan the QR code (or enter the 6-digit pairing code).\n3. Grant the required protection permissions (Accessibility, Usage Access, Location, and Device Admin).\n4. Set your 6-digit Secret Protection PIN and tap Finish.',
+      hi: '1. अपने Parent App या Web Dashboard में Connect Device खोलें और बच्चे के Android फोन पर companion ऐप इंस्टॉल करें।\n2. बच्चे के फोन पर ऐप खोलकर QR कोड स्कैन करें (या 6 अंकों का पेयरिंग कोड डालें)।\n3. आवश्यक सुरक्षा अनुमतियाँ (Accessibility, Usage Access, Location और Device Admin) चालू करें।\n4. अपना 6 अंकों का Secret Protection PIN सेट करें और Finish पर टैप करें।',
+      gu: '1. તમારા Parent App અથવા Web Dashboard માં Connect Device ખોલો અને બાળકના Android ફોનમાં companion એપ ઇન્સ્ટોલ કરો.\n2. બાળકના ફોનમાં એપ ખોલીને QR કોડ સ્કેન કરો (અથવા 6 અંકનો pairing code દાખલ કરો).\n3. જરૂરી સુરક્ષા permissions (Accessibility, Usage Access, Location, અને Device Admin) આપો.\n4. તમારો 6 અંકનો Secret Protection PIN સેટ કરીને Finish પર ટૅપ કરો.',
+    },
+  },
+  {
     key: 'stealth_mode',
     order: 1,
     question_i18n: {
@@ -362,6 +377,7 @@ async function ensureFaqsSeeded() {
             isActive: true,
             question_i18n: f.question_i18n,
             answer_i18n: f.answer_i18n,
+            videoUrl: (f as any).videoUrl || '',
           },
         },
         upsert: true,
@@ -532,6 +548,7 @@ export const getPublicFaqs = async (req: Request, res: Response) => {
         key: d.key,
         question: qMap[rawLang] || qMap.en || '',
         answer: aMap[rawLang] || aMap.en || '',
+        videoUrl: ((d as any).videoUrl || '').trim(),
       };
     });
 
