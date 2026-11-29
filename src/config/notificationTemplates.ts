@@ -381,11 +381,11 @@ export const NOTIFICATION_TEMPLATES: Record<string, NotificationTemplate> = {
       fr: '📲 Nouvelle application installée',
     },
     body: {
-      en: 'App: {appName}\nDevice: {deviceName}\nTime: {dateTime}\nTap to review or manage this app.',
-      hi: 'ऐप: {appName}\nडिवाइस: {deviceName}\nसमय: {dateTime}\nइस ऐप की समीक्षा या प्रबंधन करने के लिए टैप करें।',
-      gu: 'ઍપ: {appName}\nડિવાઇસ: {deviceName}\nસમય: {dateTime}\nઆ ઍપ જોવા અથવા મેનેજ કરવા માટે ટૅપ કરો.',
-      es: 'App: {appName}\nDispositivo: {deviceName}\nHora: {dateTime}\nToca para revisar o administrar esta app.',
-      fr: 'App : {appName}\nAppareil : {deviceName}\nHeure : {dateTime}\nAppuyez pour vérifier ou gérer cette app.',
+      en: 'New app {appName} was installed on {deviceName} ({dateTime}). Tap to review or manage this app.',
+      hi: 'नया ऐप {appName} डिवाइस {deviceName} पर ({dateTime}) को इंस्टॉल किया गया। इसे देखने या मैनेज करने के लिए टैप करें।',
+      gu: 'નવી ઍપ {appName} ડિવાઇસ {deviceName} પર ({dateTime}) ના રોજ ઇન્સ્ટોલ થઈ છે. આ ઍપ જોવા અથવા મેનેજ કરવા માટે ટૅપ કરો.',
+      es: 'La nueva app {appName} se instaló en {deviceName} ({dateTime}). Toca para revisar o administrar esta app.',
+      fr: 'La nouvelle application {appName} a été installée sur {deviceName} ({dateTime}). Appuyez pour vérifier ou gérer cette app.',
     },
   },
   DEVICE_APP_UNINSTALLED: {
@@ -397,11 +397,11 @@ export const NOTIFICATION_TEMPLATES: Record<string, NotificationTemplate> = {
       fr: '🗑️ Application désinstallée',
     },
     body: {
-      en: 'App: {appName}\nDevice: {deviceName}\nTime: {dateTime}\nThis app is no longer installed on the child device.',
-      hi: 'ऐप: {appName}\nडिवाइस: {deviceName}\nसमय: {dateTime}\nयह ऐप अब चाइल्ड डिवाइस पर इंस्टॉल नहीं है।',
-      gu: 'ઍપ: {appName}\nડિવાઇસ: {deviceName}\nસમય: {dateTime}\nઆ ઍપ હવે ચાઇલ્ડ ડિવાઇસમાં ઇન્સ્ટોલ નથી.',
-      es: 'App: {appName}\nDispositivo: {deviceName}\nHora: {dateTime}\nEsta app ya no está instalada en el dispositivo.',
-      fr: 'App : {appName}\nAppareil : {deviceName}\nHeure : {dateTime}\nCette app n\'est plus installée sur l\'appareil.',
+      en: 'App {appName} was uninstalled from {deviceName} ({dateTime}). This app is no longer installed on the child device.',
+      hi: 'ऐप {appName} को डिवाइस {deviceName} से ({dateTime}) को अनइंस्टॉल कर दिया गया। यह ऐप अब चाइल्ड डिवाइस पर इंस्टॉल नहीं है।',
+      gu: 'ઍપ {appName} ડિવાઇસ {deviceName} પરથી ({dateTime}) ના રોજ અનઇન્સ્ટોલ થઈ છે. આ ઍપ હવે ચાઇલ્ડ ડિવાઇસમાં ઇન્સ્ટોલ નથી.',
+      es: 'La app {appName} se desinstaló de {deviceName} ({dateTime}). Esta app ya no está instalada en el dispositivo.',
+      fr: 'L’application {appName} a été désinstallée de {deviceName} ({dateTime}). Cette app n\'est plus installée sur l\'appareil.',
     },
   },
   DEVICE_APP_UNINSTALLED_RESTRICTED: {

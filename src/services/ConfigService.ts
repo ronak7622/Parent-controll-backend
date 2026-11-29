@@ -403,6 +403,7 @@ export const DEFAULT_OPTIONS = {
   appShareUrl: 'https://parentprotect.app',
   playStoreParentAppUrl: 'https://play.google.com/store/apps/details?id=com.childprotect.phonemonitoring',
   youtubeLinks: ['https://www.youtube.com/@ChildProtectApp'] as string[],
+  connectGuideYoutubeVideoLink: 'https://www.youtube.com/watch?v=M7lc1UVf-VE',
   instagramLinks: ['https://www.instagram.com/childprotect.app'] as string[],
   whatsappContactLinks: ['+919876543210'] as string[],
   callSupport: ['+919876543210'] as string[],
