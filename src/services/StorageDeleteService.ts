@@ -24,7 +24,7 @@ import { User } from '../models/User';
 import { Device } from '../models/Device';
 import { LiveUsage } from '../models/LiveUsage';
 import { StorageUsage } from '../models/StorageUsage';
-import { deleteMediaFromR2, bulkDeleteMediaFromR2 } from './r2.service';
+import { deleteMediaFromR2, bulkDeleteMediaFromR2, deleteR2ByPrefixes } from './r2.service';
 import { StorageAccountingService } from './StorageAccountingService';
 
 export class StorageDeleteService {
@@ -277,10 +277,10 @@ export class StorageDeleteService {
           }
         }
 
-        // 3b. Keyword-tracker screenshots (KeyboardLog.screenshotUrl -> R2 keyboard-captures/).
-        // Collected here so these images are purged from R2 together with the KeyboardLog docs
-        // (step 5). Previously missed -> orphaned .webp files after scheduled auto-delete.
-        if (isAll || categories.includes('text') || categories.includes('messages')) {
+        // 3b. Small R2 Images aligned strictly with DB deletions:
+        // - 'text' / 'all': KeyboardLog screenshots, ChildMessage images/contact photos, ChildNotification images, Contact photos
+        // - 'messages': ChildMessage images/contact photos
+        if (isAll || categories.includes('text')) {
           const kbDocs = await KeyboardLog.find({
             deviceId: devId,
             $and: [
@@ -296,23 +296,6 @@ export class StorageDeleteService {
           for (const doc of kbDocs) {
             if ((doc as any).screenshotKey) mediaUrlsToDelete.push((doc as any).screenshotKey);
             else if ((doc as any).screenshotUrl) mediaUrlsToDelete.push((doc as any).screenshotUrl);
-          }
-
-          const msgDocs = await ChildMessage.find({
-            deviceId: devId,
-            $and: [
-              {
-                $or: [
-                  { imageKey: { $exists: true, $nin: [null, ''] } },
-                  { contactPhotoKey: { $exists: true, $nin: [null, ''] } },
-                ],
-              },
-              dateQuery,
-            ],
-          }).select('_id imageKey contactPhotoKey');
-          for (const doc of msgDocs) {
-            if (doc.imageKey) mediaUrlsToDelete.push(doc.imageKey);
-            if (doc.contactPhotoKey) mediaUrlsToDelete.push(doc.contactPhotoKey);
           }
 
           const notifDocs = await ChildNotification.find({
@@ -331,6 +314,31 @@ export class StorageDeleteService {
           }).select('_id photoKey');
           for (const doc of contactDocs) {
             if (doc.photoKey) mediaUrlsToDelete.push(doc.photoKey);
+          }
+          if (contactDocs.length > 0) {
+            await Contact.updateMany(
+              { _id: { $in: contactDocs.map((d) => d._id) } },
+              { $unset: { photoKey: 1, photoUrl: 1 } }
+            );
+          }
+        }
+
+        if (isAll || categories.includes('text') || categories.includes('messages')) {
+          const msgDocs = await ChildMessage.find({
+            deviceId: devId,
+            $and: [
+              {
+                $or: [
+                  { imageKey: { $exists: true, $nin: [null, ''] } },
+                  { contactPhotoKey: { $exists: true, $nin: [null, ''] } },
+                ],
+              },
+              dateQuery,
+            ],
+          }).select('_id imageKey contactPhotoKey');
+          for (const doc of msgDocs) {
+            if (doc.imageKey) mediaUrlsToDelete.push(doc.imageKey);
+            if (doc.contactPhotoKey) mediaUrlsToDelete.push(doc.contactPhotoKey);
           }
         }
 
@@ -366,6 +374,8 @@ export class StorageDeleteService {
             WifiLog.deleteMany(logFilter),
             InternetLog.deleteMany(logFilter),
           ]);
+        } else if (categories.includes('messages')) {
+          await ChildMessage.deleteMany(logFilter);
         }
 
         // 5b. Social Chat History (WhatsApp, Instagram, Snapchat, Messenger)
@@ -509,6 +519,38 @@ export class StorageDeleteService {
           await bulkDeleteMediaFromR2(uniqueUrls);
         } catch (err: any) {
           console.warn(`[ERASE-ALL-DEVICE-DATA] Error deleting R2 files for ${deviceId}:`, err?.message);
+        }
+      }
+
+      // 4b. Prefix-based R2 orphan cleanup (catches files whose DB insert failed mid-upload)
+      if (deviceId && !deviceId.includes('..') && !deviceId.includes('/')) {
+        try {
+          const orphanDeleted = await deleteR2ByPrefixes([
+            `captures/screenshot/${deviceId}/`,
+            `captures/front_photo/${deviceId}/`,
+            `captures/back_photo/${deviceId}/`,
+            `captures/thumbs/${deviceId}/`,
+            `recordings/${deviceId}/`,
+            `recordings/audio/${deviceId}/`,
+            `recordings/screen/${deviceId}/`,
+            `recordings/video/${deviceId}/`,
+            `recordings/camera/${deviceId}/`,
+            `recordings/screen_record/${deviceId}/`,
+            `recordings/video_record/${deviceId}/`,
+            `recordings/ambient_audio/${deviceId}/`,
+            `recordings/call_record/${deviceId}/`,
+            `recordings/thumbs/${deviceId}/`,
+            `contact-photos/${deviceId}/`,
+            `notifications/${deviceId}/`,
+            `messages/${deviceId}/`,
+            `keyboard-captures/${deviceId}/`,
+          ]);
+          if (orphanDeleted > 0) {
+            totalDeletedCount += orphanDeleted;
+            console.log(`[ERASE-ALL-DEVICE-DATA] Cleaned up ${orphanDeleted} orphan R2 objects for ${deviceId}`);
+          }
+        } catch (err: any) {
+          console.warn(`[ERASE-ALL-DEVICE-DATA] Error during R2 orphan cleanup for ${deviceId}:`, err?.message);
         }
       }
 

@@ -468,10 +468,16 @@ export class SubscriptionJob {
           { autoDeleteIsEnabled: true },
           { _id: { $in: activeDevParentIds.filter(Boolean) } },
         ],
-      }).limit(500);
+      })
+        .sort({ lastAutoDeletePurgeAt: 1 })
+        .limit(500);
 
       for (const u of activeAutoDeleteUsers) {
         await StorageDeleteService.executeParentAutoDeletePurge(u._id.toString());
+        await User.updateOne(
+          { _id: u._id },
+          { $set: { lastAutoDeletePurgeAt: new Date() } }
+        ).catch(() => {});
       }
     } catch (err: any) {
       console.error(`[AUTO-DELETE-JOB-ERROR] ${err?.message}`);

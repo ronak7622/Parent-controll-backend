@@ -26,6 +26,7 @@ export interface IUser extends Document {
   autoDeleteMinutes?: number;
   autoDeleteCategories?: string[];
   autoDeleteDeviceIds?: string[];
+  lastAutoDeletePurgeAt?: Date;
   languageCode?: string;
   timezone?: string;
   timeZone?: string;
@@ -65,6 +66,7 @@ const UserSchema = new Schema<IUser>(
     autoDeleteMinutes: { type: Number, default: 10080 },
     autoDeleteCategories: [{ type: String, default: ['all'] }],
     autoDeleteDeviceIds: [{ type: String }],
+    lastAutoDeletePurgeAt: { type: Date, index: true },
     languageCode: { type: String, default: 'en' },
     timezone: { type: String, default: 'Asia/Kolkata' },
     timeZone: { type: String, default: 'Asia/Kolkata' },

@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, DeleteObjectsCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, DeleteObjectsCommand, HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { config } from '../config/env';
 import { v4 as uuidv4 } from 'uuid';
@@ -326,6 +326,71 @@ export const bulkDeleteMediaFromR2 = async (mediaUrlsOrKeys: string[]): Promise<
     }
   } catch (err: any) {
     console.warn(`[R2-BULK-DELETE-WARN] Error during R2 bulk delete: ${err.message}`);
+  }
+
+  return deletedCount;
+};
+
+/**
+ * Prefix-based R2 + local disk orphan cleanup for a specific device.
+ * Each prefix must end with '/' and be scoped to a single deviceId to avoid cross-tenant scans.
+ */
+export const deleteR2ByPrefixes = async (prefixes: string[]): Promise<number> => {
+  if (!prefixes || prefixes.length === 0) return 0;
+  let deletedCount = 0;
+
+  for (const rawPrefix of prefixes) {
+    const prefix = rawPrefix.replace(/^\/+/, '');
+    // Safety guard: require a non-empty, folder-scoped prefix ending with '/'
+    if (!prefix || !prefix.endsWith('/') || prefix.split('/').filter(Boolean).length < 2) {
+      continue;
+    }
+
+    // 1. Clean local disk fallback directory if present
+    const localDir = path.join(__dirname, '../../public/uploads', prefix);
+    if (fs.existsSync(localDir)) {
+      try {
+        fs.rmSync(localDir, { recursive: true, force: true });
+      } catch (_e) {}
+    }
+
+    if (isDummyKey()) continue;
+
+    // 2. Paginate ListObjectsV2 under this device-scoped prefix and bulk-delete any remaining orphan objects
+    try {
+      let continuationToken: string | undefined = undefined;
+      do {
+        const listRes: any = await s3Client.send(
+          new ListObjectsV2Command({
+            Bucket: config.r2.bucketName,
+            Prefix: prefix,
+            MaxKeys: 1000,
+            ContinuationToken: continuationToken,
+          })
+        );
+
+        const keys: string[] = (listRes.Contents || [])
+          .map((obj: any) => obj.Key)
+          .filter((k: any): k is string => typeof k === 'string' && k.length > 0);
+
+        if (keys.length > 0) {
+          await s3Client.send(
+            new DeleteObjectsCommand({
+              Bucket: config.r2.bucketName,
+              Delete: {
+                Objects: keys.map((k) => ({ Key: k })),
+                Quiet: true,
+              },
+            })
+          );
+          deletedCount += keys.length;
+        }
+
+        continuationToken = listRes.IsTruncated ? listRes.NextContinuationToken : undefined;
+      } while (continuationToken);
+    } catch (err: any) {
+      console.warn(`[R2-PREFIX-DELETE-WARN] Failed prefix cleanup for ${prefix}: ${err.message}`);
+    }
   }
 
   return deletedCount;
