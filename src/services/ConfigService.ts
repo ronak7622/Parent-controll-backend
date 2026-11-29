@@ -402,6 +402,11 @@ export const DEFAULT_OPTIONS = {
   appShareText: 'Protect your child online with Parent Protect. Download now: https://parentprotect.app',
   appShareUrl: 'https://parentprotect.app',
   playStoreParentAppUrl: 'https://play.google.com/store/apps/details?id=com.childprotect.phonemonitoring',
+  youtubeLinks: [] as string[],
+  instagramLinks: [] as string[],
+  whatsappContactLinks: [] as string[],
+  callSupport: [] as string[],
+  isAllowCallSupport: false,
 
   // Version Control & Updates
   parentAppVersion: 100,

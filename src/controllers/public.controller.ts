@@ -460,7 +460,15 @@ export const createReview = async (req: Request, res: Response) => {
 
     const rating = Number(req.body?.rating);
     const text = String(req.body?.text || '').trim();
-    const location = String(req.body?.location || '').trim() || 'India';
+    const cfCountry = String(req.headers['cf-ipcountry'] || '').toUpperCase().trim();
+    const countryFallback =
+      cfCountry === 'IN' ? 'India'
+      : cfCountry === 'US' ? 'United States'
+      : cfCountry === 'GB' ? 'United Kingdom'
+      : cfCountry === 'AE' ? 'UAE'
+      : cfCountry && cfCountry !== 'XX' ? cfCountry
+      : 'India';
+    const location = String(req.body?.location || '').trim() || countryFallback;
     const inputName = String(req.body?.name || '').trim();
 
     if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
