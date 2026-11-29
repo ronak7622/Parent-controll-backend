@@ -2104,7 +2104,7 @@ export const ingestInstalledApps = async (req: Request, res: Response) => {
       // Upsert / merge by packageName so chunked uploads accumulate correctly
       const existingDevice = await Device.findOne(
         { deviceId },
-        'installedApps deviceName model name uninstalledAppNotifiedList installedAppNotifiedList installedAppsSynced parentUserId'
+        'installedApps deviceName model name uninstalledAppNotifiedList installedAppNotifiedList installedAppsSynced parentUserId connectedAt createdAt'
       );
       const appMap = new Map<string, any>();
       if (existingDevice && Array.isArray(existingDevice.installedApps)) {
@@ -2118,11 +2118,19 @@ export const ingestInstalledApps = async (req: Request, res: Response) => {
       const isInitialSyncComplete =
         (existingDevice as any)?.installedAppsSynced === true ||
         (hadExistingApps && (existingDevice as any)?.installedAppsSynced !== false);
+      const connectedAtRaw = (existingDevice as any)?.connectedAt || (existingDevice as any)?.createdAt;
+      const baselineTimeMs = connectedAtRaw ? new Date(connectedAtRaw).getTime() : 0;
       const newlyInstalledApps: any[] = [];
 
       for (const newApp of cleanApps) {
         const prev = appMap.get(newApp.packageName);
-        if (isInitialSyncComplete && (!prev || prev.isInstalled === false) && newApp.isSystemApp !== true) {
+        const installTimeMs = Number(newApp.firstInstallTime) || 0;
+        const isPreExistingApp =
+          !prev &&
+          baselineTimeMs > 0 &&
+          installTimeMs > 0 &&
+          installTimeMs < baselineTimeMs - 60_000;
+        if (isInitialSyncComplete && (!prev || prev.isInstalled === false) && !isPreExistingApp && newApp.isSystemApp !== true) {
           newlyInstalledApps.push(newApp);
         }
         const definedNewApp: any = { isInstalled: true, uninstalledAt: null };
