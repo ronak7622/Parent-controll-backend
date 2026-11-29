@@ -4,6 +4,7 @@ import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, Dele
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { config } from '../config/env';
 import { v4 as uuidv4 } from 'uuid';
+import { PendingR2Delete } from '../models/PendingR2Delete';
 
 const s3Client = new S3Client({
   region: 'auto',
@@ -272,7 +273,48 @@ export const deleteMediaFromR2 = async (mediaUrlOrKey: string): Promise<boolean>
     return true;
   } catch (err: any) {
     console.warn(`[R2-DELETE-WARN] Failed to delete object ${key} from R2: ${err.message}`);
+    await enqueueFailedR2Keys([key], err?.message || 'DeleteObject failed');
     return false;
+  }
+};
+
+const enqueueFailedR2Keys = async (keys: string[], lastError: string): Promise<void> => {
+  if (!keys || keys.length === 0) return;
+  try {
+    await PendingR2Delete.create({
+      kind: 'keys',
+      keys,
+      attempts: 0,
+      maxAttempts: 15,
+      nextRetryAt: new Date(Date.now() + 2 * 60 * 1000),
+      lastError: String(lastError || '').slice(0, 500),
+    });
+  } catch (qErr: any) {
+    console.warn('[R2-QUEUE-WARN] Failed to enqueue pending R2 keys:', qErr?.message);
+  }
+};
+
+const enqueueFailedR2Prefix = async (prefix: string, lastError: string): Promise<void> => {
+  if (!prefix) return;
+  try {
+    await PendingR2Delete.findOneAndUpdate(
+      { kind: 'prefix', prefix },
+      {
+        $setOnInsert: {
+          kind: 'prefix',
+          prefix,
+          attempts: 0,
+          maxAttempts: 15,
+        },
+        $set: {
+          nextRetryAt: new Date(Date.now() + 2 * 60 * 1000),
+          lastError: String(lastError || '').slice(0, 500),
+        },
+      },
+      { upsert: true }
+    );
+  } catch (qErr: any) {
+    console.warn('[R2-QUEUE-WARN] Failed to enqueue pending R2 prefix:', qErr?.message);
   }
 };
 
@@ -310,10 +352,10 @@ export const bulkDeleteMediaFromR2 = async (mediaUrlsOrKeys: string[]): Promise<
   if (isDummyKey()) return deletedCount || keys.length;
 
   // 2. Batch R2 bulk delete (up to 1000 keys per chunk)
-  try {
-    const chunkSize = 1000;
-    for (let i = 0; i < keys.length; i += chunkSize) {
-      const chunk = keys.slice(i, i + chunkSize);
+  const chunkSize = 1000;
+  for (let i = 0; i < keys.length; i += chunkSize) {
+    const chunk = keys.slice(i, i + chunkSize);
+    try {
       const command = new DeleteObjectsCommand({
         Bucket: config.r2.bucketName,
         Delete: {
@@ -323,9 +365,10 @@ export const bulkDeleteMediaFromR2 = async (mediaUrlsOrKeys: string[]): Promise<
       });
       await s3Client.send(command);
       deletedCount += chunk.length;
+    } catch (err: any) {
+      console.warn(`[R2-BULK-DELETE-WARN] Error during R2 bulk delete: ${err.message}`);
+      await enqueueFailedR2Keys(chunk, err?.message || 'DeleteObjects failed');
     }
-  } catch (err: any) {
-    console.warn(`[R2-BULK-DELETE-WARN] Error during R2 bulk delete: ${err.message}`);
   }
 
   return deletedCount;
@@ -390,9 +433,112 @@ export const deleteR2ByPrefixes = async (prefixes: string[]): Promise<number> =>
       } while (continuationToken);
     } catch (err: any) {
       console.warn(`[R2-PREFIX-DELETE-WARN] Failed prefix cleanup for ${prefix}: ${err.message}`);
+      await enqueueFailedR2Prefix(prefix, err?.message || 'Prefix cleanup failed');
     }
   }
 
   return deletedCount;
+};
+
+let isProcessingPendingR2Deletes = false;
+
+/**
+ * Background retry processor for failed R2 deletions (exponential backoff).
+ * Normal requests never write to PendingR2Delete unless an R2 delete actually fails.
+ */
+export const processPendingR2Deletes = async (batchSize: number = 50): Promise<{ processed: number; succeeded: number; failed: number }> => {
+  if (isProcessingPendingR2Deletes || isDummyKey()) {
+    return { processed: 0, succeeded: 0, failed: 0 };
+  }
+  isProcessingPendingR2Deletes = true;
+
+  let processed = 0;
+  let succeeded = 0;
+  let failed = 0;
+
+  try {
+    const now = new Date();
+    const dueJobs = await PendingR2Delete.find({
+      attempts: { $lt: 15 },
+      nextRetryAt: { $lte: now },
+    })
+      .sort({ nextRetryAt: 1 })
+      .limit(batchSize);
+
+    for (const job of dueJobs) {
+      processed++;
+      try {
+        if (job.kind === 'keys' && Array.isArray(job.keys) && job.keys.length > 0) {
+          for (let i = 0; i < job.keys.length; i += 1000) {
+            const chunk = job.keys.slice(i, i + 1000);
+            await s3Client.send(
+              new DeleteObjectsCommand({
+                Bucket: config.r2.bucketName,
+                Delete: {
+                  Objects: chunk.map((k) => ({ Key: k })),
+                  Quiet: true,
+                },
+              })
+            );
+          }
+        } else if (job.kind === 'prefix' && job.prefix) {
+          let continuationToken: string | undefined = undefined;
+          do {
+            const listRes: any = await s3Client.send(
+              new ListObjectsV2Command({
+                Bucket: config.r2.bucketName,
+                Prefix: job.prefix,
+                MaxKeys: 1000,
+                ContinuationToken: continuationToken,
+              })
+            );
+            const keys: string[] = (listRes.Contents || [])
+              .map((obj: any) => obj.Key)
+              .filter((k: any): k is string => typeof k === 'string' && k.length > 0);
+            if (keys.length > 0) {
+              await s3Client.send(
+                new DeleteObjectsCommand({
+                  Bucket: config.r2.bucketName,
+                  Delete: {
+                    Objects: keys.map((k) => ({ Key: k })),
+                    Quiet: true,
+                  },
+                })
+              );
+            }
+            continuationToken = listRes.IsTruncated ? listRes.NextContinuationToken : undefined;
+          } while (continuationToken);
+        }
+
+        await PendingR2Delete.deleteOne({ _id: job._id });
+        succeeded++;
+      } catch (err: any) {
+        failed++;
+        const nextAttempts = (job.attempts || 0) + 1;
+        // Exponential backoff: 5m, 10m, 20m, 40m ... capped at 6 hours
+        const backoffMinutes = Math.min(6 * 60, Math.pow(2, nextAttempts - 1) * 5);
+        await PendingR2Delete.updateOne(
+          { _id: job._id },
+          {
+            $set: {
+              attempts: nextAttempts,
+              nextRetryAt: new Date(Date.now() + backoffMinutes * 60 * 1000),
+              lastError: String(err?.message || 'Retry failed').slice(0, 500),
+            },
+          }
+        );
+      }
+    }
+
+    if (processed > 0) {
+      console.log(`[R2-RETRY-QUEUE] Processed=${processed}, Succeeded=${succeeded}, Failed=${failed}`);
+    }
+  } catch (err: any) {
+    console.warn('[R2-RETRY-QUEUE-WARN] Error processing pending R2 deletes:', err?.message);
+  } finally {
+    isProcessingPendingR2Deletes = false;
+  }
+
+  return { processed, succeeded, failed };
 };
 

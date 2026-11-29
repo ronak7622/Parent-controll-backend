@@ -19,6 +19,7 @@ import { getPrometheusMetrics } from './controllers/metrics.controller';
 import { initIngestQueue } from './queues/ingest.queue';
 import { initSubscriptionQueue } from './queues/subscription.queue';
 import { SubscriptionJob } from './jobs/SubscriptionJob';
+import { processPendingR2Deletes } from './services/r2.service';
 
 const app = express();
 const server = http.createServer(app);
@@ -151,6 +152,15 @@ const startServer = async () => {
       console.error('[PROCESS-PENDING-REMOVALS-INTERVAL-ERROR]', err?.message);
     }
   }, 60000);
+
+  // Retry failed R2 deletions every 5 minutes (10M-scale safety net; 0 DB overhead when no failures)
+  setInterval(async () => {
+    try {
+      await processPendingR2Deletes();
+    } catch (err: any) {
+      console.error('[R2-RETRY-INTERVAL-ERROR]', err?.message);
+    }
+  }, 300000);
   // Run i18n migration for plans and addons
   await runPlanI18nMigration();
 
