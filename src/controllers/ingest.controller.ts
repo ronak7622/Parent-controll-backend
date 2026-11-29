@@ -26,7 +26,20 @@ import { ChatMessage } from '../models/ChatMessage';
 import { Device, enrichDeviceWithOnlineStatus } from '../models/Device';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { shouldSendAlertShared } from './device.controller';
-import { uploadMediaToR2, uploadDirectBuffer, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, bulkDeleteMediaFromR2 } from '../services/r2.service';
+import { uploadMediaToR2, uploadDirectBuffer, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, bulkDeleteMediaFromR2, R2UploadError, isR2Configured } from '../services/r2.service';
+import { recordR2Failure } from '../services/r2Alert.service';
+
+const sendStorageOrServerError = (res: Response, error: any) => {
+  if (error instanceof R2UploadError || error?.statusCode === 503) {
+    return res.status(503).json({
+      success: false,
+      retryable: true,
+      code: 'STORAGE_UNAVAILABLE',
+      message: error?.message || 'Media storage temporarily unavailable. Please retry.',
+    });
+  }
+  return res.status(500).json({ success: false, message: error?.message || 'Internal server error' });
+};
 import { config } from '../config/env';
 import { enqueueIngestJob } from '../queues/ingest.queue';
 import { sendFcmTopicNotification, sendLocalizedFcmTopicNotification, sendFcmDirectNotification } from '../services/fcm.service';
@@ -939,7 +952,7 @@ export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
     console.log(`[MEDIA-BATCH] Ingested ${insertedCount} batch screenshot captures for device ${deviceId}`);
     return res.json({ success: true, count: insertedCount });
   } catch (error: any) {
-    return res.status(500).json({ success: false, message: error.message });
+    return sendStorageOrServerError(res, error);
   }
 };
 
@@ -1495,6 +1508,23 @@ export const ingestContacts = async (req: Request, res: Response) => {
 /**
  * Ingest Call Recording from Child App
  */
+const resolveCallRecordingContactName = async (
+  deviceId: string,
+  phoneNumber: string,
+  contactName?: string
+): Promise<string> => {
+  if (contactName) return contactName;
+  const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
+  const contact = await Contact.findOne({
+    deviceId,
+    $or: [
+      { phoneNumber },
+      ...(cleanNum.length >= 10 ? [{ phoneNumber: { $regex: cleanNum.slice(-10) + '$' } }] : []),
+    ],
+  });
+  return contact ? contact.name : '';
+};
+
 export const ingestCallRecording = async (req: Request, res: Response) => {
   try {
     const {
@@ -1533,20 +1563,7 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
     const folderName = `recordings/${deviceId}`;
     const audioUrl = await uploadMediaToR2(buffer, folderName, 'm4a', 'audio/mp4');
 
-    let resolvedContactName = contactName || '';
-    if (!resolvedContactName) {
-      const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
-      const contact = await Contact.findOne({
-        deviceId,
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 10 ? [{ phoneNumber: { $regex: cleanNum.slice(-10) + '$' } }] : [])
-        ]
-      });
-      if (contact) {
-        resolvedContactName = contact.name;
-      }
-    }
+    const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
 
     let resolvedSizeBytes = Number(fileSizeBytes) || buffer.length;
     if (audioUrl && audioUrl.startsWith('http')) {
@@ -1579,7 +1596,7 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('[INGEST-CALL-RECORDING] Error:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendStorageOrServerError(res, error);
   }
 };
 
@@ -1626,34 +1643,45 @@ export const ingestCallRecordingStream = async (req: Request, res: Response) => 
     const durationSeconds = parseInt((req.headers['x-duration-seconds'] as string) || '0', 10);
     const timestampMs = parseInt((req.headers['x-timestamp'] as string) || `${Date.now()}`, 10);
 
-    const targetDir = path.join(__dirname, '../../public/uploads/recordings', deviceId);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
+    const maxStreamBytes = 50 * 1024 * 1024; // 50 MB safety cap
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let abortedForSize = false;
 
-    const filename = `${uuidv4()}.m4a`;
-    const filePath = path.join(targetDir, filename);
-
-    const writeStream = fs.createWriteStream(filePath);
-    req.pipe(writeStream);
-
-    writeStream.on('finish', async () => {
-      try {
-        const fileSizeBytes = fs.statSync(filePath).size;
-        const audioUrl = `/uploads/recordings/${deviceId}/${filename}`;
-
-        let resolvedContactName = contactName || '';
-        if (!resolvedContactName) {
-          const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
-          const contact = await Contact.findOne({
-            deviceId,
-            $or: [
-              { phoneNumber },
-              ...(cleanNum.length >= 10 ? [{ phoneNumber: { $regex: cleanNum.slice(-10) + '$' } }] : [])
-            ]
-          });
-          if (contact) resolvedContactName = contact.name;
+    req.on('data', (chunk: Buffer) => {
+      if (abortedForSize) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxStreamBytes) {
+        abortedForSize = true;
+        if (!res.headersSent) {
+          res.status(413).json({ success: false, message: 'Call recording stream exceeds 50MB limit' });
         }
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', async () => {
+      if (abortedForSize) return;
+      try {
+        const buffer = Buffer.concat(chunks);
+        if (buffer.length === 0) {
+          return res.status(400).json({ success: false, message: 'Empty audio stream' });
+        }
+
+        const folderName = `recordings/${deviceId}`;
+        const audioUrl = await uploadMediaToR2(buffer, folderName, 'm4a', 'audio/mp4');
+
+        let fileSizeBytes = buffer.length;
+        if (audioUrl && audioUrl.startsWith('http')) {
+          const r2Size = await headObjectSizeR2(audioUrl);
+          if (r2Size > 0) {
+            fileSizeBytes = r2Size;
+          }
+        }
+
+        const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
 
         const callRecording = new CallRecording({
           deviceId,
@@ -1667,26 +1695,141 @@ export const ingestCallRecordingStream = async (req: Request, res: Response) => 
         });
         await callRecording.save();
 
-        console.log(`[CALL-RECORDING-STREAM] Streamed call recording for device hash=${hashId(deviceId)}, duration: ${durationSeconds}s, size: ${fileSizeBytes} bytes`);
+        console.log(`[CALL-RECORDING-STREAM] Uploaded call recording to R2 for device hash=${hashId(deviceId)}, duration: ${durationSeconds}s, size: ${fileSizeBytes} bytes`);
         return res.json({
           success: true,
-          message: 'Call recording streamed successfully',
+          message: 'Call recording uploaded successfully',
           audioUrl,
           recordingId: callRecording._id,
         });
       } catch (err: any) {
         console.error('[CALL-RECORDING-STREAM] Error saving record:', err);
-        return res.status(500).json({ success: false, message: err.message });
+        if (!res.headersSent) {
+          return sendStorageOrServerError(res, err);
+        }
       }
     });
 
-    writeStream.on('error', (err) => {
-      console.error('[CALL-RECORDING-STREAM] Write error:', err);
-      return res.status(500).json({ success: false, message: err.message });
+    req.on('error', (err) => {
+      console.error('[CALL-RECORDING-STREAM] Stream error:', err);
+      if (!res.headersSent) {
+        return res.status(500).json({ success: false, message: err.message });
+      }
     });
   } catch (error: any) {
     console.error('[CALL-RECORDING-STREAM] Error:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendStorageOrServerError(res, error);
+  }
+};
+
+/**
+ * POST /api/ingest/call-recording/presigned-url
+ * Direct-to-R2 presigned PUT URL for Call Recordings (Zero backend RAM/bandwidth/disk)
+ */
+export const getCallRecordingPresignedUrl = async (req: Request, res: Response) => {
+  try {
+    const { deviceId } = req.body;
+    if (!deviceId) {
+      return res.status(400).json({ success: false, message: 'deviceId is required' });
+    }
+
+    if (await checkQuotaBlocked(deviceId)) {
+      return res.status(403).json({
+        success: false,
+        code: 'SUBSCRIPTION_INACTIVE',
+        uploadBlocked: true,
+        message: 'Subscription inactive or storage full. Upload rejected.',
+      });
+    }
+
+    const objectKey = `recordings/${deviceId}/${uuidv4()}.m4a`;
+    const presigned = await generatePresignedPutUrl(objectKey, 'audio/mp4', 900);
+
+    return res.json({
+      success: true,
+      uploadUrl: presigned.uploadUrl,
+      key: presigned.objectKey,
+      audioUrl: presigned.cdnUrl,
+      isDirectS3: presigned.isDirectS3,
+    });
+  } catch (error: any) {
+    console.error('[CALL-RECORDING-PRESIGNED] Error:', error);
+    return sendStorageOrServerError(res, error);
+  }
+};
+
+/**
+ * POST /api/ingest/call-recording/complete
+ * Finalize metadata after direct-to-R2 PUT for Call Recording
+ */
+export const completeCallRecordingUpload = async (req: Request, res: Response) => {
+  try {
+    const {
+      deviceId,
+      phoneNumber,
+      contactName,
+      callType,
+      durationSeconds,
+      audioUrl,
+      key,
+      fileSizeBytes,
+      timestamp,
+    } = req.body;
+
+    if (!deviceId || !phoneNumber || (!audioUrl && !key)) {
+      return res.status(400).json({ success: false, message: 'deviceId, phoneNumber and audioUrl/key are required' });
+    }
+
+    if (await checkQuotaBlocked(deviceId)) {
+      return res.status(403).json({
+        success: false,
+        code: 'SUBSCRIPTION_INACTIVE',
+        uploadBlocked: true,
+        message: 'Subscription inactive or storage full. Upload rejected.',
+      });
+    }
+
+    const finalAudioUrl = audioUrl || key;
+    let resolvedSizeBytes = Number(fileSizeBytes) || 0;
+    const r2Size = finalAudioUrl ? await headObjectSizeR2(finalAudioUrl) : 0;
+    if (isR2Configured() && r2Size <= 0) {
+      recordR2Failure('CallRecordingComplete', `Missing R2 object: ${finalAudioUrl}`);
+      return res.status(503).json({
+        success: false,
+        retryable: true,
+        code: 'R2_OBJECT_MISSING',
+        message: 'Uploaded call recording not found in R2 storage. Please retry.',
+      });
+    }
+    if (r2Size > 0) {
+      resolvedSizeBytes = r2Size;
+    }
+
+    const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
+
+    const callRecording = new CallRecording({
+      deviceId,
+      phoneNumber,
+      contactName: resolvedContactName,
+      callType: callType === 'outgoing' ? 'outgoing' : 'incoming',
+      durationSeconds: Number(durationSeconds) || 0,
+      audioUrl: finalAudioUrl,
+      fileSizeBytes: resolvedSizeBytes,
+      timestamp: timestamp ? new Date(timestamp) : new Date(),
+    });
+
+    await callRecording.save();
+
+    console.log(`[CALL-RECORDING-COMPLETE] Saved R2 call recording for device hash=${hashId(deviceId)}, duration: ${durationSeconds}s, size: ${resolvedSizeBytes} bytes`);
+    return res.json({
+      success: true,
+      message: 'Call recording completed successfully',
+      recordingId: callRecording._id,
+      audioUrl: finalAudioUrl,
+    });
+  } catch (error: any) {
+    console.error('[CALL-RECORDING-COMPLETE] Error:', error);
+    return sendStorageOrServerError(res, error);
   }
 };
 

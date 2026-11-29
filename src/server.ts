@@ -5,6 +5,7 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import { config } from './config/env';
+import { getR2HealthMetrics } from './services/r2Alert.service';
 import { connectDatabase } from './config/database';
 import { migrateYoutubeAppBlockToAppRule } from './migrations/youtubeAppBlockToAppRule';
 import { runPlanI18nMigration } from './services/PlanMigrationService';
@@ -70,10 +71,12 @@ app.get(['/', '/api'], (req, res) => {
 
 app.get(['/health', '/api/health'], (req, res) => {
   const dbConnected = mongoose.connection.readyState === 1;
+  const r2 = getR2HealthMetrics();
   res.status(dbConnected ? 200 : 503).json({
-    status: dbConnected ? 'online' : 'degraded',
+    status: dbConnected && r2.status === 'healthy' ? 'online' : 'degraded',
     system: 'Child Protect Backend API Engine (10M+ Scalable)',
     dbConnected,
+    r2,
     timestamp: new Date().toISOString(),
   });
 });

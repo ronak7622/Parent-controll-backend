@@ -5,6 +5,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { config } from '../config/env';
 import { v4 as uuidv4 } from 'uuid';
 import { PendingR2Delete } from '../models/PendingR2Delete';
+import { recordR2Failure, recordR2Success } from './r2Alert.service';
 
 const s3Client = new S3Client({
   region: 'auto',
@@ -22,6 +23,37 @@ const isDummyKey = (): boolean => {
     config.r2.accessKeyId.startsWith('your_') ||
     config.r2.secretAccessKey.startsWith('your_')
   );
+};
+
+export const isR2Configured = (): boolean => !isDummyKey();
+
+export class R2UploadError extends Error {
+  public readonly statusCode = 503;
+  public readonly isRetryable = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'R2UploadError';
+  }
+}
+
+const sendPutWithRetry = async (command: PutObjectCommand, delaysMs: number[] = [300, 1000]): Promise<void> => {
+  let lastError: any;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    try {
+      await s3Client.send(command);
+      recordR2Success();
+      return;
+    } catch (err: any) {
+      lastError = err;
+      if (attempt < delaysMs.length) {
+        await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
+      }
+    }
+  }
+  const msg = `R2 upload failed after retries: ${lastError?.message || 'Unknown error'}`;
+  recordR2Failure('PutObject', msg);
+  throw new R2UploadError(msg);
 };
 
 const saveToLocalDisk = (buffer: Buffer, folder: string, extension: string): string => {
@@ -42,31 +74,25 @@ export const uploadMediaToR2 = async (
   mimeType: string = 'image/webp'
 ): Promise<string> => {
   if (isDummyKey()) {
-    console.log(`[MEDIA-STORAGE] Storing media file locally on server disk (${buffer.length} bytes): ${folder}`);
+    console.log(`[MEDIA-STORAGE] Dev mode (no R2 keys): storing locally (${buffer.length} bytes): ${folder}`);
     return saveToLocalDisk(buffer, folder, extension);
   }
 
-  try {
-    const filename = `${folder}/${uuidv4()}.${extension}`;
+  const filename = `${folder}/${uuidv4()}.${extension}`;
+  const command = new PutObjectCommand({
+    Bucket: config.r2.bucketName,
+    Key: filename,
+    Body: buffer,
+    ContentType: mimeType,
+  });
 
-    const command = new PutObjectCommand({
-      Bucket: config.r2.bucketName,
-      Key: filename,
-      Body: buffer,
-      ContentType: mimeType,
-    });
+  await sendPutWithRetry(command);
 
-    await s3Client.send(command);
-
-    const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || 'https://media.childprotect.info').replace(/\/+$/, '');
-    if (cdnBase && !cdnBase.startsWith('http://your_')) {
-      return `${cdnBase}/${filename}`;
-    }
-    return `https://${config.r2.bucketName}.${config.r2.accountId}.r2.cloudflarestorage.com/${filename}`;
-  } catch (error: any) {
-    console.warn('[R2-ERROR] R2 Upload failed, falling back to local server disk:', error.message);
-    return saveToLocalDisk(buffer, folder, extension);
+  const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || 'https://media.childprotect.info').replace(/\/+$/, '');
+  if (cdnBase && !cdnBase.startsWith('http://your_')) {
+    return `${cdnBase}/${filename}`;
   }
+  return `https://${config.r2.bucketName}.${config.r2.accountId}.r2.cloudflarestorage.com/${filename}`;
 };
 
 /**
@@ -88,25 +114,14 @@ export const uploadDirectBuffer = async (
     return cleanKey;
   }
 
-  try {
-    const command = new PutObjectCommand({
-      Bucket: config.r2.bucketName,
-      Key: cleanKey,
-      Body: buffer,
-      ContentType: mimeType,
-    });
-    await s3Client.send(command);
-    return cleanKey;
-  } catch (err: any) {
-    console.warn('[R2-UPLOAD-WARN] Failed upload to R2, fallback to local disk:', err.message);
-    const targetPath = path.join(__dirname, '../../public/uploads', cleanKey);
-    const targetDir = path.dirname(targetPath);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-    fs.writeFileSync(targetPath, buffer);
-    return cleanKey;
-  }
+  const command = new PutObjectCommand({
+    Bucket: config.r2.bucketName,
+    Key: cleanKey,
+    Body: buffer,
+    ContentType: mimeType,
+  });
+  await sendPutWithRetry(command);
+  return cleanKey;
 };
 
 /**
@@ -146,13 +161,9 @@ export const generatePresignedPutUrl = async (
       isDirectS3: true,
     };
   } catch (error: any) {
-    console.warn('[PRESIGNED-PUT-ERROR] Failed to generate signed PUT URL, falling back to local endpoint:', error.message);
-    return {
-      uploadUrl: `/ingest/media-captures/direct-upload?key=${encodeURIComponent(objectKey)}`,
-      objectKey,
-      cdnUrl: `/uploads/${objectKey}`,
-      isDirectS3: false,
-    };
+    const msg = `Failed to generate signed PUT URL: ${error?.message || 'Unknown error'}`;
+    recordR2Failure('PresignedPut', msg);
+    throw new R2UploadError(msg);
   }
 };
 

@@ -68,6 +68,8 @@ import {
   ingestContacts,
   ingestCallRecording,
   ingestCallRecordingStream,
+  getCallRecordingPresignedUrl,
+  completeCallRecordingUpload,
   ingestAppSessions,
   updateDeviceSyncStatus,
   ingestInstalledApps,
@@ -313,6 +315,8 @@ router.post('/ingest/contact', authenticateDevice, ingestContacts);
 router.post('/ingest/contacts', authenticateDevice, ingestContacts);
 router.post('/ingest/call-recording', authenticateDevice, ingestCallRecording);
 router.post('/ingest/call-recording-stream', authenticateDevice, ingestCallRecordingStream);
+router.post('/ingest/call-recording/presigned-url', authenticateDevice, getCallRecordingPresignedUrl);
+router.post('/ingest/call-recording/complete', authenticateDevice, completeCallRecordingUpload);
 router.post('/ingest/app-sessions', authenticateDevice, ingestAppSessions);
 router.post('/ingest/installed-apps', authenticateDevice, ingestInstalledApps);
 router.post('/ingest/notifications', authenticateDevice, ingestNotifications);
