@@ -402,10 +402,10 @@ export const DEFAULT_OPTIONS = {
   appShareText: 'Protect your child online with Parent Protect. Download now: https://parentprotect.app',
   appShareUrl: 'https://parentprotect.app',
   playStoreParentAppUrl: 'https://play.google.com/store/apps/details?id=com.childprotect.phonemonitoring',
-  youtubeLinks: ['Setup Video Guide|https://www.youtube.com/@ChildProtectApp'] as string[],
-  instagramLinks: ['Follow @childprotect.app|https://www.instagram.com/childprotect.app'] as string[],
-  whatsappContactLinks: ['WhatsApp Support|https://wa.me/919876543210'] as string[],
-  callSupport: ['Support Helpline|+91 98765 43210'] as string[],
+  youtubeLinks: ['https://www.youtube.com/@ChildProtectApp'] as string[],
+  instagramLinks: ['https://www.instagram.com/childprotect.app'] as string[],
+  whatsappContactLinks: ['+919876543210'] as string[],
+  callSupport: ['+919876543210'] as string[],
   isAllowCallSupport: true,
 
   // Version Control & Updates
