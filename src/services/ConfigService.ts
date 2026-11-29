@@ -619,15 +619,32 @@ export class ConfigService {
         dbMap[item.key] = item.value;
       }
 
+      // Helper: repair string values previously corrupted into char-index objects ({ "0": "h", "1": "t", ... })
+      const repairCharMapToString = (val: any): any => {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) return val;
+        const keys = Object.keys(val);
+        if (keys.length === 0) return val;
+        const isCharMap = keys.every((key, i) => key === String(i) && typeof val[key] === 'string' && val[key].length === 1);
+        return isCharMap ? keys.map((key) => val[key]).join('') : val;
+      };
+
+      const isPlainOptionObject = (val: any): val is Record<string, any> =>
+        Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+
       // Ensure i18n maps from DEFAULT_OPTIONS overlay onto DB values for known option arrays
       for (const [k, defVal] of Object.entries(DEFAULT_OPTIONS)) {
         if (Array.isArray(defVal) && Array.isArray(dbMap[k])) {
-          dbMap[k] = dbMap[k].map((item: any, idx: number) => {
+          dbMap[k] = dbMap[k].map((rawItem: any, idx: number) => {
+            const item = repairCharMapToString(rawItem);
+            if (!isPlainOptionObject(item)) return item;
+
             const defItem = (defVal as any[]).find((d: any) =>
-              (d.key && item.key && d.key === item.key) ||
-              (d.seconds !== undefined && item.seconds !== undefined && d.seconds === item.seconds) ||
-              (d.minutes !== undefined && item.minutes !== undefined && d.minutes === item.minutes)
-            ) || (defVal as any[])[idx];
+              isPlainOptionObject(d) && (
+                (d.key && item.key && d.key === item.key) ||
+                (d.seconds !== undefined && item.seconds !== undefined && d.seconds === item.seconds) ||
+                (d.minutes !== undefined && item.minutes !== undefined && d.minutes === item.minutes)
+              )
+            ) || (isPlainOptionObject((defVal as any[])[idx]) ? (defVal as any[])[idx] : null);
 
             if (defItem) {
               const enriched = { ...item };
@@ -645,7 +662,7 @@ export class ConfigService {
       }
 
       // ── Persist i18n maps back into DB docs so DB is editable source of truth ──
-      // Only runs for array-type option docs where the DB value is missing i18n.
+      // Only runs for array-type option docs where the DB value is missing i18n (or needs char-map repair).
       // Uses bulkWrite for efficiency (single round-trip).
       try {
         const arrayOptionKeys = Object.entries(DEFAULT_OPTIONS)
@@ -660,13 +677,18 @@ export class ConfigService {
           if (!dbDoc) continue;
           const dbArr: any[] = Array.isArray(dbDoc.value) ? dbDoc.value : [];
 
-          // Build updated array with i18n maps merged in
-          const updatedArr = dbArr.map((item: any, idx: number) => {
+          // Build updated array with i18n maps merged in (and any char-map corrupted strings repaired)
+          const updatedArr = dbArr.map((rawItem: any, idx: number) => {
+            const item = repairCharMapToString(rawItem);
+            if (!isPlainOptionObject(item)) return item;
+
             const defItem = defArr.find((d: any) =>
-              (d.key && item.key && d.key === item.key) ||
-              (d.seconds !== undefined && item.seconds !== undefined && d.seconds === item.seconds) ||
-              (d.minutes !== undefined && item.minutes !== undefined && d.minutes === item.minutes)
-            ) || defArr[idx];
+              isPlainOptionObject(d) && (
+                (d.key && item.key && d.key === item.key) ||
+                (d.seconds !== undefined && item.seconds !== undefined && d.seconds === item.seconds) ||
+                (d.minutes !== undefined && item.minutes !== undefined && d.minutes === item.minutes)
+              )
+            ) || (isPlainOptionObject(defArr[idx]) ? defArr[idx] : null);
             if (!defItem) return item;
             const enriched = { ...item };
             if (defItem.label_i18n) {

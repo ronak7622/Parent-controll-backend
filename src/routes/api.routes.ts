@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { mediaRateLimiter, ingestRateLimiter } from '../middleware/rateLimiter';
+import { getPublicReviews, createReview, getPublicFaqs } from '../controllers/public.controller';
 import {
   authenticateFirebase,
   authRateLimiter,
@@ -198,6 +199,11 @@ router.use('/', recordingRoutes);
 router.get('/config/remote', getRemoteConfig);
 router.get('/config/options', getOptionsConfig);
 router.get('/config/permission-catalog', getPermissionCatalog);
+
+// Public Reviews & Multi-language FAQs
+router.get('/reviews', optionalAuthenticateJwt, getPublicReviews);
+router.post('/reviews', authenticateJwt, createReview);
+router.get('/faqs', getPublicFaqs);
 
 // Online Payment Routes (Razorpay for Web, Google Play for App)
 router.post('/payment/razorpay/create', authenticateJwt, createRazorpayPayment);

@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/env';
 import { cacheService } from '../services/cache.service';
+import { User } from '../models/User';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -45,6 +46,28 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
               ? 'Session has been logged out. Please sign in again.'
               : 'Your account was signed in on another device or browser. You have been logged out.',
           });
+        }
+      } catch (_) {}
+    }
+
+    // 10M-scale Redis-cached User existence check (5-min TTL -> 0 DB hits for active users)
+    if (decoded.userId) {
+      try {
+        const existsKey = `user_exists_${decoded.userId}`;
+        const cachedExists = await cacheService.get(existsKey);
+        if (cachedExists === null) {
+          const exists = await User.exists({ _id: decoded.userId });
+          if (!exists) {
+            await cacheService.set(`user_session_${decoded.userId}`, 'revoked', 86400);
+            return res.status(401).json({
+              success: false,
+              code: 'SESSION_REVOKED',
+              sessionRevoked: true,
+              isRevoked: true,
+              message: 'Your account is no longer active. Please sign in again.',
+            });
+          }
+          await cacheService.set(existsKey, '1', 300);
         }
       } catch (_) {}
     }

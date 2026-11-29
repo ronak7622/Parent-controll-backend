@@ -1548,6 +1548,10 @@ export const deleteAccount = async (req: Request, res: Response) => {
           ...(phoneFilter ? [{ phoneNumber: phoneFilter }] : []),
         ],
       }),
+      ...uniqueParentUserIds.flatMap((uid) => [
+        cacheService.set(`user_session_${uid}`, 'revoked', 365 * 86400).catch(() => {}),
+        cacheService.del(`user_exists_${uid}`).catch(() => {}),
+      ]),
     ]);
 
     console.warn(`[DELETE-ACCOUNT] Permanently wiped all account, device, storage, purchase and user data for: ${parentUserId}`);
