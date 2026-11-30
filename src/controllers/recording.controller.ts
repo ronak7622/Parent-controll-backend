@@ -11,7 +11,8 @@ import { getISTDateString } from './parent.controller';
 import { getDayBounds, resolveTzOffsetMinutes } from '../utils/date.utils';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { DeletedRecording } from '../models/DeletedRecording';
-import { deleteMediaFromR2, bulkDeleteMediaFromR2, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2 } from '../services/r2.service';
+import { deleteMediaFromR2, bulkDeleteMediaFromR2, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, uploadDirectBuffer, isR2Configured } from '../services/r2.service';
+import { config } from '../config/env';
 import { checkQuotaBlocked } from './ingest.controller';
 
 // Format duration helper
@@ -570,7 +571,7 @@ export const deleteRecordings = async (req: Request, res: Response) => {
  */
 export const getRecordingPresignedUrl = async (req: Request, res: Response) => {
   try {
-    const { deviceId, recordingType = 'audio', extension = 'aac' } = req.body;
+    const { deviceId, recordingType = 'audio', extension = 'aac', sessionId, idempotencyKey } = req.body;
     if (!deviceId) return res.status(400).json({ success: false, message: 'deviceId is required' });
 
     if (await checkQuotaBlocked(deviceId)) {
@@ -581,7 +582,10 @@ export const getRecordingPresignedUrl = async (req: Request, res: Response) => {
       });
     }
 
-    const key = `recordings/${recordingType}/${deviceId}/${uuidv4()}.${extension}`;
+    const rawId = sessionId || idempotencyKey || '';
+    const safeId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+    const fileId = safeId || uuidv4();
+    const key = `recordings/${recordingType}/${deviceId}/${fileId}.${extension}`;
     const contentType =
       extension === 'mp4' ? 'video/mp4'
       : extension === 'aac' ? 'audio/aac'
@@ -591,7 +595,7 @@ export const getRecordingPresignedUrl = async (req: Request, res: Response) => {
     // Direct-to-R2 presigned PUT (zero-egress, 10M-scalable). generatePresignedPutUrl
     // gracefully falls back to a local direct-upload endpoint if R2 is not configured.
     const media = await generatePresignedPutUrl(key, contentType, 900);
-    const thumbKey = `recordings/thumbs/${deviceId}/${uuidv4()}.webp`;
+    const thumbKey = `recordings/thumbs/${deviceId}/${fileId}.webp`;
     const thumb = await generatePresignedPutUrl(thumbKey, 'image/webp', 900);
 
     return res.json({
@@ -622,8 +626,47 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'key parameter is required' });
     }
 
+    const cleanKey = key.replace(/^\/+/, '');
+    if (isR2Configured()) {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', async () => {
+        try {
+          const buffer = Buffer.concat(chunks);
+          const ext = path.extname(cleanKey).toLowerCase();
+          const mimeType =
+            ext === '.mp4' ? 'video/mp4'
+            : ext === '.aac' ? 'audio/aac'
+            : ext === '.m4a' ? 'audio/mp4'
+            : ext === '.webp' ? 'image/webp'
+            : 'application/octet-stream';
+          await uploadDirectBuffer(buffer, cleanKey, mimeType);
+          const publicBase = config.cdnPublicDomain
+            ? config.cdnPublicDomain.replace(/\/+$/, '')
+            : `https://${config.r2.bucketName}.${config.r2.accountId}.r2.cloudflarestorage.com`;
+          const cdnUrl = `${publicBase}/${cleanKey}`;
+          console.log(`[RECORDING-DIRECT-UPLOAD-R2-SUCCESS] Uploaded ${buffer.length} bytes to R2 key=${cleanKey}`);
+          return res.json({
+            success: true,
+            message: 'File uploaded successfully to R2',
+            key: cleanKey,
+            url: cdnUrl,
+            cdnUrl,
+          });
+        } catch (err: any) {
+          console.error('[RECORDING-DIRECT-UPLOAD-R2-ERROR]', err);
+          return res.status(500).json({ success: false, message: err?.message || 'R2 upload failed' });
+        }
+      });
+      req.on('error', (err) => {
+        console.error('[RECORDING-DIRECT-UPLOAD-STREAM-ERROR]', err);
+        return res.status(500).json({ success: false, message: err.message });
+      });
+      return;
+    }
+
     const uploadsDir = path.join(__dirname, '../../public/uploads');
-    const targetPath = path.join(uploadsDir, key);
+    const targetPath = path.join(uploadsDir, cleanKey);
 
     // Ensure target folder structure exists
     const parentDir = path.dirname(targetPath);
@@ -639,8 +682,8 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
       return res.json({
         success: true,
         message: 'File uploaded successfully',
-        key,
-        url: `/uploads/${key}`,
+        key: cleanKey,
+        url: `/uploads/${cleanKey}`,
       });
     });
 
@@ -689,6 +732,14 @@ export const completeRecording = async (req: Request, res: Response) => {
     // thumbnail's real bytes too. Falls back to the reported size on HEAD failure.
     if (mediaUrl && mediaUrl.trim().length > 0) {
       const r2Size = await headObjectSizeR2(mediaUrl);
+      if (isR2Configured() && r2Size <= 0) {
+        console.warn(`[RECORDING-COMPLETE] Missing R2 object for session=${sessionId}, mediaUrl=${mediaUrl}`);
+        return res.status(503).json({
+          success: false,
+          retryable: true,
+          message: 'Uploaded recording not found in storage yet',
+        });
+      }
       if (r2Size > 0) {
         numSize = r2Size;
         if (thumbnailUrl && thumbnailUrl.trim().length > 0 && thumbnailUrl !== mediaUrl) {

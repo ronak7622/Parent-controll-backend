@@ -961,7 +961,17 @@ export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
  */
 export const getPresignedUploadUrl = async (req: Request, res: Response) => {
   try {
-    const { deviceId, fileType = 'image/webp', captureType = 'screenshot', type = 'screenshot', extension = 'webp' } = req.body;
+    const {
+      deviceId,
+      fileType = 'image/webp',
+      captureType = 'screenshot',
+      type = 'screenshot',
+      extension = 'webp',
+      idempotencyKey,
+      reqId,
+      clientCaptureId,
+      timestamp,
+    } = req.body;
     if (!deviceId) return res.status(400).json({ success: false, message: 'deviceId is required' });
 
     if (await checkQuotaBlocked(deviceId)) {
@@ -973,7 +983,10 @@ export const getPresignedUploadUrl = async (req: Request, res: Response) => {
       });
     }
 
-    const key = `captures/${type}/${deviceId}/${uuidv4()}.${extension}`;
+    const rawId = idempotencyKey || reqId || clientCaptureId || (timestamp ? String(timestamp) : '');
+    const safeId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+    const fileId = safeId || uuidv4();
+    const key = `captures/${type}/${deviceId}/${fileId}.${extension}`;
     const presigned = await generatePresignedPutUrl(key, fileType, 900);
 
     return res.json({
@@ -1028,6 +1041,13 @@ export const registerMediaMetadata = async (req: Request, res: Response) => {
     // wrong/0). HEAD the object so stored size == real R2 bytes; add thumbnail.
     let finalSizeBytes = Number(fileSizeBytes) || 0;
     const r2Size = await headObjectSizeR2(finalMediaUrl);
+    if (isR2Configured() && r2Size <= 0) {
+      return res.status(503).json({
+        success: false,
+        retryable: true,
+        message: 'Uploaded media not found in storage yet',
+      });
+    }
     if (r2Size > 0) {
       finalSizeBytes = r2Size;
       if (finalThumbUrl && finalThumbUrl !== finalMediaUrl) {
@@ -1728,7 +1748,7 @@ export const ingestCallRecordingStream = async (req: Request, res: Response) => 
  */
 export const getCallRecordingPresignedUrl = async (req: Request, res: Response) => {
   try {
-    const { deviceId } = req.body;
+    const { deviceId, idempotencyKey, sessionId, timestamp } = req.body;
     if (!deviceId) {
       return res.status(400).json({ success: false, message: 'deviceId is required' });
     }
@@ -1742,7 +1762,10 @@ export const getCallRecordingPresignedUrl = async (req: Request, res: Response) 
       });
     }
 
-    const objectKey = `recordings/${deviceId}/${uuidv4()}.m4a`;
+    const rawId = idempotencyKey || sessionId || (timestamp ? String(timestamp) : '');
+    const safeId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+    const fileId = safeId || uuidv4();
+    const objectKey = `recordings/${deviceId}/${fileId}.m4a`;
     const presigned = await generatePresignedPutUrl(objectKey, 'audio/mp4', 900);
 
     return res.json({
