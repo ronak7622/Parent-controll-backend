@@ -677,24 +677,11 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
       ],
     };
 
-    if (search) {
-      const searchStr = (search as string).trim();
-      const regex = new RegExp(searchStr, 'i');
-      query.$and = [
-        { $or: [{ deviceId }, { deviceId: targetDeviceId }] },
-        {
-          $or: [
-            { name: regex },
-            { phoneNumber: regex },
-            { emails: regex },
-            { additionalPhoneNumbers: regex },
-          ],
-        },
-      ];
-      delete query.$or;
-    }
+    const searchStr = search ? (search as string).trim() : '';
 
-    // Support optional pagination while maintaining backward compatibility
+    // Support optional pagination while maintaining backward compatibility.
+    // Note: Contact fields are encrypted in MongoDB, so when `search` is provided
+    // we must decrypt all device contacts first, filter in memory, and then paginate.
     let contactsQuery = Contact.find(query).sort({ name: 1 });
     let total = 0;
     let pageNum = 1;
@@ -703,13 +690,15 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
     if (page || limit) {
       pageNum = Math.max(1, parseInt(page as string, 10) || 1);
       limitNum = Math.min(10000, Math.max(1, parseInt(limit as string, 10) || 5000));
-      const skip = (pageNum - 1) * limitNum;
-      contactsQuery = contactsQuery.skip(skip).limit(limitNum);
-      total = await Contact.countDocuments(query);
+      if (!searchStr) {
+        const skip = (pageNum - 1) * limitNum;
+        contactsQuery = contactsQuery.skip(skip).limit(limitNum);
+        total = await Contact.countDocuments(query);
+      }
     }
 
     const contacts = await contactsQuery;
-    if (!total) total = contacts.length;
+    if (!total && !searchStr) total = contacts.length;
 
     const targetDev = await Device.findOne({ deviceId: { $in: [deviceId, targetDeviceId] } });
     const blockedIncomingSet = new Set((targetDev?.blockedPhoneNumbers || []).map((n: string) => {
@@ -764,9 +753,38 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
       })
     );
 
+    let finalContacts = sanitizedContacts;
+    if (searchStr) {
+      const qLower = searchStr.toLowerCase();
+      const qDigits = searchStr.replace(/[^0-9]/g, '');
+      finalContacts = sanitizedContacts.filter((c: any) => {
+        const textMatch =
+          (c.name || '').toLowerCase().includes(qLower) ||
+          (c.firstName || '').toLowerCase().includes(qLower) ||
+          (c.lastName || '').toLowerCase().includes(qLower) ||
+          (c.phoneNumber || '').toLowerCase().includes(qLower) ||
+          (c.emails || []).some((e: string) => (e || '').toLowerCase().includes(qLower)) ||
+          (c.additionalPhoneNumbers || []).some((p: string) => (p || '').toLowerCase().includes(qLower));
+        if (textMatch) return true;
+        if (qDigits.length >= 4) {
+          const pDigits = (c.phoneNumber || '').replace(/[^0-9]/g, '');
+          if (pDigits.includes(qDigits)) return true;
+          if ((c.additionalPhoneNumbers || []).some((p: string) => (p || '').replace(/[^0-9]/g, '').includes(qDigits))) {
+            return true;
+          }
+        }
+        return false;
+      });
+      total = finalContacts.length;
+      if (limitNum > 0) {
+        const skip = (pageNum - 1) * limitNum;
+        finalContacts = finalContacts.slice(skip, skip + limitNum);
+      }
+    }
+
     return res.json({
       success: true,
-      contacts: sanitizedContacts,
+      contacts: finalContacts,
       total,
       page: pageNum,
       totalPages: limitNum > 0 ? Math.ceil(total / limitNum) : 1,

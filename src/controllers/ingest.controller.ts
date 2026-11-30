@@ -537,7 +537,8 @@ export const ingestBrowserHistory = async (req: Request, res: Response) => {
 };
 
 async function sendBlockedUrlPush(deviceId: string, doc: any) {
-  const target = doc.url || doc.domain || 'a website';
+  const rawTarget = doc.url || doc.domain || '';
+  const target = rawTarget ? (decryptText(String(rawTarget), deviceId) || 'a website') : 'a website';
   const cleanTarget = String(target).toLowerCase().trim();
   const cacheKey = `${deviceId}:${cleanTarget}`;
 
