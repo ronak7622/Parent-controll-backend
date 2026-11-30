@@ -192,143 +192,61 @@ export const DEFAULT_OPTIONS = {
   autoDeleteDayOptions: [
     {
       minutes: 2,
-      label: '2 Minutes (2 min)',
-      label_i18n: { en: '2 Minutes (2 min)', hi: '2 मिनट (2 min)', gu: '2 મિનિટ (2 min)', es: '2 minutos (2 min)', fr: '2 minutes (2 min)' },
+      label: '2 Minutes',
+      label_i18n: { en: '2 Minutes', hi: '2 मिनट', gu: '2 મિનિટ', es: '2 minutos', fr: '2 minutes' },
     },
     {
       minutes: 5,
-      label: '5 Minutes (5 min)',
-      label_i18n: { en: '5 Minutes (5 min)', hi: '5 मिनट (5 min)', gu: '5 મિનિટ (5 min)', es: '5 minutes (5 min)', fr: '5 minutes (5 min)' },
+      label: '5 Minutes',
+      label_i18n: { en: '5 Minutes', hi: '5 मिनट', gu: '5 મિનિટ', es: '5 minutos', fr: '5 minutes' },
     },
     {
       minutes: 15,
-      label: '15 Minutes (15 min)',
-      label_i18n: { en: '15 Minutes (15 min)', hi: '15 मिनट (15 min)', gu: '15 મિનિટ (15 min)', es: '15 minutos (15 min)', fr: '15 minutes (15 min)' },
+      label: '15 Minutes',
+      label_i18n: { en: '15 Minutes', hi: '15 मिनट', gu: '15 મિનિટ', es: '15 minutos', fr: '15 minutes' },
     },
     {
       minutes: 30,
-      label: '30 Minutes (30 min)',
-      label_i18n: { en: '30 Minutes (30 min)', hi: '30 मिनट (30 min)', gu: '30 મિનિટ (30 min)', es: '30 minutos (30 min)', fr: '30 minutes (30 min)' },
+      label: '30 Minutes',
+      label_i18n: { en: '30 Minutes', hi: '30 मिनट', gu: '30 મિનિટ', es: '30 minutos', fr: '30 minutes' },
     },
     {
       minutes: 60,
-      label: '1 Hour (60 min)',
-      label_i18n: { en: '1 Hour (60 min)', hi: '1 घंटा (60 मिनट)', gu: '1 કલાક (60 મિનિટ)', es: '1 hora (60 min)', fr: '1 heure (60 min)' },
+      label: '1 Hour',
+      label_i18n: { en: '1 Hour', hi: '1 घंटा', gu: '1 કલાક', es: '1 hora', fr: '1 heure' },
     },
     {
       minutes: 180,
-      label: '3 Hours (180 min)',
-      label_i18n: { en: '3 Hours (180 min)', hi: '3 घंटे (180 मिनट)', gu: '3 કલાક (180 મિનિટ)', es: '3 horas (180 min)', fr: '3 heures (180 min)' },
+      label: '3 Hours',
+      label_i18n: { en: '3 Hours', hi: '3 घंटे', gu: '3 કલાક', es: '3 horas', fr: '3 heures' },
     },
     {
       minutes: 720,
-      label: '12 Hours (720 min)',
-      label_i18n: { en: '12 Hours (720 min)', hi: '12 घंटे (720 मिनट)', gu: '12 કલાક (720 મિનિટ)', es: '12 horas (720 min)', fr: '12 heures (720 min)' },
+      label: '12 Hours',
+      label_i18n: { en: '12 Hours', hi: '12 घंटे', gu: '12 કલાક', es: '12 horas', fr: '12 heures' },
     },
     {
       minutes: 1440,
-      label: '24 Hours (1 Day)',
-      label_i18n: { en: '24 Hours (1 Day)', hi: '24 घंटे (1 दिन)', gu: '24 કલાક (1 દિવસ)', es: '24 horas (1 día)', fr: '24 heures (1 jour)' },
+      label: '1 Day',
+      label_i18n: { en: '1 Day', hi: '1 दिन', gu: '1 દિવસ', es: '1 día', fr: '1 jour' },
     },
     {
       minutes: 4320,
-      label: '3 Days (4320 min)',
-      label_i18n: { en: '3 Days (4320 min)', hi: '3 दिन (4320 मिनट)', gu: '3 દિવસ (4320 મિનિટ)', es: '3 días (4320 min)', fr: '3 jours (4320 min)' },
+      label: '3 Days',
+      label_i18n: { en: '3 Days', hi: '3 दिन', gu: '3 દિવસ', es: '3 días', fr: '3 jours' },
     },
     {
       minutes: 10080,
-      label: '7 Days (10080 min)',
-      label_i18n: { en: '7 Days (10080 min)', hi: '7 दिन (10080 मिनट)', gu: '7 દિવસ (10080 મિનિટ)', es: '7 días (10080 min)', fr: '7 jours (10080 min)' },
+      label: '7 Days',
+      label_i18n: { en: '7 Days', hi: '7 दिन', gu: '7 દિવસ', es: '7 días', fr: '7 jours' },
     },
     {
       minutes: 43200,
-      label: '30 Days (43200 min)',
-      label_i18n: { en: '30 Days (43200 min)', hi: '30 दिन (43200 मिनट)', gu: '30 દિવસ (43200 મિનિટ)', es: '30 días (43200 min)', fr: '30 jours (43200 min)' },
+      label: '30 Days',
+      label_i18n: { en: '30 Days', hi: '30 दिन', gu: '30 દિવસ', es: '30 días', fr: '30 jours' },
     },
   ],
   defaultAutoDeleteMinutes: 10080,
-
-  autoDeleteCategories: [
-    {
-      key: 'all',
-      label: 'All Media & Logs',
-      label_i18n: { en: 'All Media & Logs', hi: 'सभी मीडिया और लॉग', gu: 'બધા મીડિયા અને લૉગ્સ', es: 'Todos los medios y registros', fr: 'Tous les médias et journaux' },
-      description: 'Clears all photos, screenshots, videos, call & mic audio, text logs, and social chats (keeps app rules & limits safe).',
-      description_i18n: {
-        en: 'Clears all photos, screenshots, videos, call & mic audio, text logs, and social chats (keeps app rules & limits safe).',
-        hi: 'सभी फोटो, स्क्रीनशॉट, वीडियो, कॉल व माइक ऑडियो, टेक्स्ट लॉग और सोशल चैट हटाता है (ऐप नियम सुरक्षित रहते हैं)।',
-        gu: 'બધા ફોટા, સ્ક્રીનશૉટ્સ, વિડિઓ, કૉલ અને માઇક ઑડિઓ, ટેક્સ્ટ લૉગ્સ અને સોશિયલ ચેટ્સ સાફ કરે છે (નિયમો સલામત રહે છે).',
-        es: 'Elimina fotos, capturas, videos, audio, registros y chats sociales (mantiene tus reglas de apps seguras).',
-        fr: 'Supprime photos, captures, vidéos, audio, journaux et discussions sociales (conserve vos règles d\'apps).',
-      },
-    },
-    {
-      key: 'photos',
-      label: 'Photos & Screenshots',
-      label_i18n: { en: 'Photos & Screenshots', hi: 'तस्वीरें और स्क्रीनशॉट', gu: 'ફોટા અને સ્ક્રીનશૉટ્સ', es: 'Fotos y capturas de pantalla', fr: 'Photos et captures d\'écran' },
-      description: 'Scheduled screenshots, manual silent screenshots, front & back camera captured photos, and thumbnails.',
-      description_i18n: {
-        en: 'Scheduled screenshots, manual silent screenshots, front & back camera captured photos, and thumbnails.',
-        hi: 'शेड्यूल स्क्रीनशॉट, मैनुअल साइलेंट स्क्रीनशॉट, फ्रंट व बैक कैमरा फोटो और थंबनेल।',
-        gu: 'શેડ્યૂલ સ્ક્રીનશૉટ્સ, મેન્યુઅલ સાઇલન્ટ સ્ક્રીનશૉટ્સ, ફ્રન્ટ અને બેક કેમેરા ફોટા તથા થમ્બનેલ્સ.',
-        es: 'Capturas programadas, capturas manuales, fotos de cámara frontal/trasera y miniaturas.',
-        fr: 'Captures planifiées, captures manuelles, photos caméra avant/arrière et miniatures.',
-      },
-    },
-    {
-      key: 'videos',
-      label: 'Videos & Screen Captures',
-      label_i18n: { en: 'Videos & Screen Captures', hi: 'वीडियो और स्क्रीन रिकॉर्डिंग', gu: 'વિડિઓ અને સ્ક્રીન કૅપ્ચર', es: 'Videos y grabaciones de pantalla', fr: 'Vidéos et captures d\'écran' },
-      description: 'Scheduled & manual screen recordings, front/rear camera video recordings, and video thumbnails.',
-      description_i18n: {
-        en: 'Scheduled & manual screen recordings, front/rear camera video recordings, and video thumbnails.',
-        hi: 'शेड्यूल और मैनुअल स्क्रीन रिकॉर्डिंग, फ्रंट/रियर कैमरा वीडियो रिकॉर्डिंग और थंबनेल।',
-        gu: 'શેડ્યૂલ અને મેન્યુઅલ સ્ક્રીન રેકોર્ડિંગ્સ, ફ્રન્ટ/રીઅર કેમેરા વિડિઓ રેકોર્ડિંગ્સ અને થમ્બનેલ્સ.',
-        es: 'Grabaciones de pantalla programadas/manuales, videos de cámara y miniaturas.',
-        fr: 'Enregistrements d\'écran planifiés/manuels, vidéos caméra et miniatures.',
-      },
-    },
-    {
-      key: 'audio',
-      label: 'Call & Mic Audio',
-      label_i18n: { en: 'Call & Mic Audio', hi: 'कॉल और माइक ऑडियो', gu: 'કૉલ અને માઇક ઑડિઓ', es: 'Audio de llamada y micrófono', fr: 'Audio d\'appel et microphone' },
-      description: 'Auto call recordings and scheduled or manual ambient microphone audio recordings.',
-      description_i18n: {
-        en: 'Auto call recordings and scheduled or manual ambient microphone audio recordings.',
-        hi: 'ऑटो कॉल रिकॉर्डिंग और शेड्यूल या मैनुअल एम्बिएंट माइक्रोफोन ऑडियो रिकॉर्डिंग।',
-        gu: 'ઑટો કૉલ રેકોર્ડિંગ્સ અને શેડ્યૂલ અથવા મેન્યુઅલ એમ્બિયન્ટ માઇક્રોફોન ઑડિઓ રેકોર્ડિંગ્સ.',
-        es: 'Grabaciones automáticas de llamadas y grabaciones de audio ambiental del micrófono.',
-        fr: 'Enregistrements d\'appels automatiques et enregistrements audio ambiants du microphone.',
-      },
-    },
-    {
-      key: 'text',
-      label: 'Text & Database Logs',
-      label_i18n: { en: 'Text & Database Logs', hi: 'टेक्स्ट और डेटाबेस लॉग', gu: 'ટેક્સ્ટ અને ડેટાબેઝ લૉગ્સ', es: 'Registros de texto y base de datos', fr: 'Journaux texte et base de données' },
-      description: 'Call logs, SMS & MMS images, Notifications & images, Keylogger screenshots, Browser, YouTube, Location, Driving, App Usage, Wi-Fi & Internet logs.',
-      description_i18n: {
-        en: 'Call logs, SMS & MMS images, Notifications & images, Keylogger screenshots, Browser, YouTube, Location, Driving, App Usage, Wi-Fi & Internet logs.',
-        hi: 'कॉल लॉग, SMS व इमेज, नोटिफिकेशन, कीलॉगर स्क्रीनशॉट, ब्राउज़र, YouTube, लोकेशन, ड्राइविंग, ऐप उपयोग, Wi-Fi व इंटरनेट लॉग।',
-        gu: 'કૉલ લૉગ્સ, SMS અને ઇમેજ, નોટિફિકેશન્સ, કીલૉગર સ્ક્રીનશૉટ્સ, બ્રાઉઝર, YouTube, લોકેશન, ડ્રાઇવિંગ, ઍપ વપરાશ, Wi-Fi અને ઇન્ટરનેટ લૉગ્સ.',
-        es: 'Llamadas, SMS, notificaciones, capturas de teclado, navegador, YouTube, ubicación, conducción, uso de apps, Wi-Fi e Internet.',
-        fr: 'Appels, SMS, notifications, captures clavier, navigateur, YouTube, position, conduite, utilisation d\'apps, Wi-Fi et Internet.',
-      },
-    },
-    {
-      key: 'chat',
-      label: 'Chat History',
-      label_i18n: { en: 'Chat History', hi: 'चैट इतिहास', gu: 'ચેટ ઇતિહાસ', es: 'Historial de chat', fr: 'Historique des discussions' },
-      description: 'WhatsApp, WhatsApp Business, Instagram, Snapchat, and Facebook Messenger chat history.',
-      description_i18n: {
-        en: 'WhatsApp, WhatsApp Business, Instagram, Snapchat, and Facebook Messenger chat history.',
-        hi: 'WhatsApp, WhatsApp Business, Instagram, Snapchat और Facebook Messenger चैट इतिहास।',
-        gu: 'WhatsApp, WhatsApp Business, Instagram, Snapchat અને Facebook Messenger ચેટ ઇતિહાસ.',
-        es: 'Historial de chats de WhatsApp, WhatsApp Business, Instagram, Snapchat y Messenger.',
-        fr: 'Historique des discussions WhatsApp, WhatsApp Business, Instagram, Snapchat et Messenger.',
-      },
-    },
-  ],
-  defaultAutoDeleteCategory: 'all',
 
   syncIntervalMs: 3600000, // 60 minutes
   jitterWindowMs: 15000,
@@ -745,9 +663,6 @@ export class ConfigService {
       if (Array.isArray(dbMap.autoDeleteDayOptions)) {
         dbMap.autoDeleteDayOptions = dedupeBy(dbMap.autoDeleteDayOptions, (d: any) =>
           d?.minutes ?? (d?.days !== undefined ? d.days * 1440 : undefined));
-      }
-      if (Array.isArray(dbMap.autoDeleteCategories)) {
-        dbMap.autoDeleteCategories = dedupeBy(dbMap.autoDeleteCategories, (d: any) => d?.key);
       }
 
       this.cachedConfig = { ...DEFAULT_OPTIONS, ...dbMap };

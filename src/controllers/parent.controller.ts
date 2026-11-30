@@ -463,6 +463,9 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
           const obj = kb.toObject ? kb.toObject() : kb;
           const rawMedia = obj.screenshotKey || obj.screenshotUrl || '';
           const signedUrl = rawMedia ? await generatePresignedGetUrl(rawMedia, 900) : '';
+          const decKeyword = obj.matchedKeyword
+            ? (decryptDeterministic(obj.matchedKeyword, deviceId) || obj.matchedKeyword)
+            : '';
           return {
             _id: `kb_${obj._id}`,
             id: `kb_${obj._id}`,
@@ -472,9 +475,9 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
             sourceType: 'keyboard_log',
             appName: obj.appName || '',
             packageName: obj.packageName || '',
-            matchedKeyword: obj.matchedKeyword || '',
-            title: obj.matchedKeyword
-              ? `Keyword: ${obj.matchedKeyword}`
+            matchedKeyword: decKeyword,
+            title: decKeyword
+              ? `Keyword: ${decKeyword}`
               : (obj.appName || 'Keyword Tracker'),
             mediaUrl: signedUrl,
             thumbnailUrl: signedUrl,
@@ -773,6 +776,55 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
   }
 };
 
+const buildContactPhotoLookup = async (deviceIds: string[], targetDeviceId: string) => {
+  const contactsWithPhotos = await Contact.find({
+    deviceId: { $in: deviceIds },
+    $or: [
+      { photoKey: { $exists: true, $nin: [null, ''] } },
+      { photoUri: { $exists: true, $nin: [null, ''] } },
+    ],
+  })
+    .select('phoneNumber additionalPhoneNumbers photoKey photoUri')
+    .lean();
+
+  const rawByKey = new Map<string, string>();
+  const addKey = (rawPhone: string | undefined, rawPhoto: string) => {
+    if (!rawPhone || !rawPhoto) return;
+    const dec = decryptDeterministic(rawPhone, targetDeviceId) || rawPhone;
+    const digits = dec.replace(/[^0-9]/g, '');
+    if (digits.length >= 7) {
+      rawByKey.set(digits.slice(-10), rawPhoto);
+    } else if (digits.length > 0) {
+      rawByKey.set(digits, rawPhoto);
+    }
+  };
+
+  for (const c of contactsWithPhotos as any[]) {
+    const rawPhoto = c.photoKey || c.photoUri || '';
+    if (!rawPhoto) continue;
+    addKey(c.phoneNumber, rawPhoto);
+    if (Array.isArray(c.additionalPhoneNumbers)) {
+      for (const extra of c.additionalPhoneNumbers) {
+        addKey(extra, rawPhoto);
+      }
+    }
+  }
+
+  const presignCache = new Map<string, string>();
+  return async (decPhone: string): Promise<string> => {
+    if (!decPhone || rawByKey.size === 0) return '';
+    const digits = decPhone.replace(/[^0-9]/g, '');
+    const lookupKey = digits.length >= 7 ? digits.slice(-10) : digits;
+    if (!lookupKey) return '';
+    const rawPhoto = rawByKey.get(lookupKey);
+    if (!rawPhoto) return '';
+    if (presignCache.has(rawPhoto)) return presignCache.get(rawPhoto)!;
+    const resolved = rawPhoto.startsWith('data:') ? rawPhoto : await generatePresignedGetUrl(rawPhoto, 900);
+    presignCache.set(rawPhoto, resolved);
+    return resolved;
+  };
+};
+
 /**
  * Fetch Call Logs with filtering, search, date range, and pagination
  */
@@ -919,31 +971,37 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const sanitizedLogs = logs.map((l: any) => {
-      const obj = l.toObject ? l.toObject() : l;
-      const decPhone = decryptDeterministic(obj.phoneNumber, targetDeviceId);
-      const decName = decryptText(obj.contactName, targetDeviceId);
-      const clean = (decPhone || '').replace(/[^0-9]/g, '');
-      const last10 = clean.length >= 7 ? clean.slice(-10) : clean;
-      const isTrulyBlocked = obj.isBlocked === true ||
-        (clean.length >= 7 && blockedLast10Set.has(last10)) ||
-        blockedPhoneList.includes(decPhone);
-      const isOutgoingBlocked = obj.isOutgoingBlocked === true ||
-        (clean.length >= 7 && blockedOutgoingLast10Set.has(last10)) ||
-        blockedOutgoingList.includes(decPhone);
+    const resolvePhotoUri = await buildContactPhotoLookup([deviceId, targetDeviceId], targetDeviceId);
 
-      // Preserve actual call direction (incoming, outgoing, missed) instead of overwriting with 'blocked'
-      const resolvedType = (obj.callType === 'blocked') ? 'incoming' : (obj.callType || 'incoming');
+    const sanitizedLogs = await Promise.all(
+      logs.map(async (l: any) => {
+        const obj = l.toObject ? l.toObject() : l;
+        const decPhone = decryptDeterministic(obj.phoneNumber, targetDeviceId);
+        const decName = decryptText(obj.contactName, targetDeviceId);
+        const clean = (decPhone || '').replace(/[^0-9]/g, '');
+        const last10 = clean.length >= 7 ? clean.slice(-10) : clean;
+        const isTrulyBlocked = obj.isBlocked === true ||
+          (clean.length >= 7 && blockedLast10Set.has(last10)) ||
+          blockedPhoneList.includes(decPhone);
+        const isOutgoingBlocked = obj.isOutgoingBlocked === true ||
+          (clean.length >= 7 && blockedOutgoingLast10Set.has(last10)) ||
+          blockedOutgoingList.includes(decPhone);
 
-      return {
-        ...obj,
-        phoneNumber: decPhone,
-        contactName: decName,
-        isBlocked: isTrulyBlocked,
-        isOutgoingBlocked: isOutgoingBlocked,
-        callType: resolvedType,
-      };
-    });
+        // Preserve actual call direction (incoming, outgoing, missed) instead of overwriting with 'blocked'
+        const resolvedType = (obj.callType === 'blocked') ? 'incoming' : (obj.callType || 'incoming');
+        const photoUri = await resolvePhotoUri(decPhone);
+
+        return {
+          ...obj,
+          phoneNumber: decPhone,
+          contactName: decName,
+          photoUri,
+          isBlocked: isTrulyBlocked,
+          isOutgoingBlocked: isOutgoingBlocked,
+          callType: resolvedType,
+        };
+      })
+    );
 
     const formattedRecordings = await Promise.all(
       recordings.map(async (r: any) => {
@@ -1325,8 +1383,12 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
       $or: [{ deviceId }, { deviceId: targetDeviceId }],
     });
 
-    const devBlockedIncoming: string[] = targetDev?.blockedPhoneNumbers || [];
-    const devBlockedOutgoing: string[] = targetDev?.blockedOutgoingPhoneNumbers || [];
+    const devBlockedIncoming: string[] = (targetDev?.blockedPhoneNumbers || []).map(
+      (n: string) => decryptDeterministic(n, targetDeviceId) || n
+    );
+    const devBlockedOutgoing: string[] = (targetDev?.blockedOutgoingPhoneNumbers || []).map(
+      (n: string) => decryptDeterministic(n, targetDeviceId) || n
+    );
 
     // Also query Contact collection for blocked flags
     const blockedContacts = await Contact.find({
@@ -1345,14 +1407,29 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
       deviceId: { $in: [deviceId, targetDeviceId] },
     });
 
+    const decryptContactFields = (c: any) => ({
+      ...c.toObject ? c.toObject() : c,
+      name: decryptText(c.name, targetDeviceId) || c.name || '',
+      phoneNumber: decryptDeterministic(c.phoneNumber, targetDeviceId) || c.phoneNumber || '',
+    });
+
     // Contact map for matching (by clean number and last 10 digits)
     const contactMap = new Map<string, any>();
-    for (const c of allContacts) {
-      const clean = (c.phoneNumber || '').replace(/[^0-9]/g, '');
-      if (clean) {
-        contactMap.set(clean, c);
-        if (clean.length >= 10) {
-          contactMap.set(clean.slice(-10), c);
+    for (const rawC of allContacts) {
+      const c = decryptContactFields(rawC);
+      const addContactKey = (rawNum: string) => {
+        const clean = (rawNum || '').replace(/[^0-9]/g, '');
+        if (clean) {
+          contactMap.set(clean, c);
+          if (clean.length >= 10) {
+            contactMap.set(clean.slice(-10), c);
+          }
+        }
+      };
+      addContactKey(c.phoneNumber);
+      if (Array.isArray(rawC.additionalPhoneNumbers)) {
+        for (const extra of rawC.additionalPhoneNumbers) {
+          addContactKey(decryptDeterministic(extra, targetDeviceId) || extra);
         }
       }
     }
@@ -1360,8 +1437,10 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
     // Call log map for names of unsaved numbers
     const callLogMap = new Map<string, string>();
     for (const log of blockedCallLogs) {
-      const clean = (log.phoneNumber || '').replace(/[^0-9]/g, '');
-      const name = (log as any).name || (log as any).contactName;
+      const decPhone = decryptDeterministic(log.phoneNumber, targetDeviceId) || log.phoneNumber || '';
+      const clean = decPhone.replace(/[^0-9]/g, '');
+      const rawName = (log as any).name || (log as any).contactName || '';
+      const name = decryptText(rawName, targetDeviceId) || rawName;
       if (clean && name && typeof name === 'string' && name.trim().length > 0 && !callLogMap.has(clean)) {
         callLogMap.set(clean, name.trim());
         if (clean.length >= 10) {
@@ -1415,8 +1494,9 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    for (const c of blockedContacts) {
-      if (c.isBlocked) {
+    for (const rawC of blockedContacts) {
+      if (rawC.isBlocked) {
+        const c = decryptContactFields(rawC);
         const clean = (c.phoneNumber || '').replace(/[^0-9]/g, '');
         const key = clean.length >= 10 ? clean.slice(-10) : clean;
         if (key && !incomingMap.has(key)) {
@@ -1439,10 +1519,11 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
 
     for (const l of blockedCallLogs) {
       if (l.isBlocked) {
-        const clean = (l.phoneNumber || '').replace(/[^0-9]/g, '');
+        const decPhone = decryptDeterministic(l.phoneNumber, targetDeviceId) || l.phoneNumber || '';
+        const clean = decPhone.replace(/[^0-9]/g, '');
         const key = clean.length >= 10 ? clean.slice(-10) : clean;
         if (key && !incomingMap.has(key)) {
-          const info = resolveNumberInfo(l.phoneNumber);
+          const info = resolveNumberInfo(decPhone);
           incomingMap.set(key, { ...info, isBlocked: true, isOutgoingBlocked: !!l.isOutgoingBlocked });
         }
       }
@@ -1460,8 +1541,9 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    for (const c of blockedContacts) {
-      if (c.isOutgoingBlocked) {
+    for (const rawC of blockedContacts) {
+      if (rawC.isOutgoingBlocked) {
+        const c = decryptContactFields(rawC);
         const clean = (c.phoneNumber || '').replace(/[^0-9]/g, '');
         const key = clean.length >= 10 ? clean.slice(-10) : clean;
         if (key && !outgoingMap.has(key)) {
@@ -1484,10 +1566,11 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
 
     for (const l of blockedCallLogs) {
       if (l.isOutgoingBlocked) {
-        const clean = (l.phoneNumber || '').replace(/[^0-9]/g, '');
+        const decPhone = decryptDeterministic(l.phoneNumber, targetDeviceId) || l.phoneNumber || '';
+        const clean = decPhone.replace(/[^0-9]/g, '');
         const key = clean.length >= 10 ? clean.slice(-10) : clean;
         if (key && !outgoingMap.has(key)) {
-          const info = resolveNumberInfo(l.phoneNumber);
+          const info = resolveNumberInfo(decPhone);
           outgoingMap.set(key, { ...info, isBlocked: !!l.isBlocked, isOutgoingBlocked: true });
         }
       }
@@ -1912,6 +1995,8 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
     const host = req.get('host') || 'localhost:5000';
     const baseUrl = `${req.protocol}://${host}`;
 
+    const resolvePhotoUri = await buildContactPhotoLookup([deviceId, targetDeviceId], targetDeviceId);
+
     const formattedRecordings = await Promise.all(
       recordings.map(async (r: any) => {
         const obj = r.toObject ? r.toObject() : r;
@@ -1920,6 +2005,7 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
         }
         obj.phoneNumber = cleanPhone(decryptDeterministic(obj.phoneNumber, deviceId));
         obj.contactName = cleanName(decryptText(obj.contactName, deviceId));
+        obj.photoUri = await resolvePhotoUri(obj.phoneNumber);
         return obj;
       })
     );

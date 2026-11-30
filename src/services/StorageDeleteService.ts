@@ -192,7 +192,7 @@ export class StorageDeleteService {
 
         const mediaUrlsToDelete: string[] = [];
 
-        // 1. Photos & Screenshots (MediaCapture)
+        // 1. Photos & Screenshots (MediaCapture + KeyboardLog R2 screenshots)
         if (isAll || categories.includes('photos')) {
           const photoDocs = await MediaCapture.find({
             deviceId: devId,
@@ -208,6 +208,29 @@ export class StorageDeleteService {
 
           if (photoDocs.length > 0) {
             await MediaCapture.deleteMany({ _id: { $in: photoDocs.map((d) => d._id) } });
+          }
+
+          const kbPhotoDocs = await KeyboardLog.find({
+            deviceId: devId,
+            $and: [
+              {
+                $or: [
+                  { screenshotUrl: { $exists: true, $nin: [null, ''] } },
+                  { screenshotKey: { $exists: true, $nin: [null, ''] } },
+                ],
+              },
+              dateQuery,
+            ],
+          }).select('_id screenshotUrl screenshotKey');
+          for (const doc of kbPhotoDocs) {
+            if ((doc as any).screenshotKey) mediaUrlsToDelete.push((doc as any).screenshotKey);
+            else if ((doc as any).screenshotUrl) mediaUrlsToDelete.push((doc as any).screenshotUrl);
+          }
+          if (kbPhotoDocs.length > 0 && !isAll && !categories.includes('text')) {
+            await KeyboardLog.updateMany(
+              { _id: { $in: kbPhotoDocs.map((d) => d._id) } },
+              { $unset: { screenshotUrl: 1, screenshotKey: 1 }, $set: { fileSizeBytes: 0 } }
+            );
           }
         }
 
@@ -277,25 +300,26 @@ export class StorageDeleteService {
           }
         }
 
-        // 3b. Small R2 Images aligned strictly with DB deletions:
-        // - 'text' / 'all': KeyboardLog screenshots, ChildMessage images/contact photos, ChildNotification images, Contact photos
-        // - 'messages': ChildMessage images/contact photos
+        // 3b. Small R2 Images aligned strictly with Text History & App Logs deletions:
+        // - 'text' / 'all': ChildMessage images/contact photos, ChildNotification images, Contact photos, plus any remaining KeyboardLog screenshots if text deletes the row
         if (isAll || categories.includes('text')) {
-          const kbDocs = await KeyboardLog.find({
-            deviceId: devId,
-            $and: [
-              {
-                $or: [
-                  { screenshotUrl: { $exists: true, $nin: [null, ''] } },
-                  { screenshotKey: { $exists: true, $nin: [null, ''] } },
-                ],
-              },
-              dateQuery,
-            ],
-          }).select('_id screenshotUrl screenshotKey');
-          for (const doc of kbDocs) {
-            if ((doc as any).screenshotKey) mediaUrlsToDelete.push((doc as any).screenshotKey);
-            else if ((doc as any).screenshotUrl) mediaUrlsToDelete.push((doc as any).screenshotUrl);
+          if (!categories.includes('photos')) {
+            const kbDocs = await KeyboardLog.find({
+              deviceId: devId,
+              $and: [
+                {
+                  $or: [
+                    { screenshotUrl: { $exists: true, $nin: [null, ''] } },
+                    { screenshotKey: { $exists: true, $nin: [null, ''] } },
+                  ],
+                },
+                dateQuery,
+              ],
+            }).select('_id screenshotUrl screenshotKey');
+            for (const doc of kbDocs) {
+              if ((doc as any).screenshotKey) mediaUrlsToDelete.push((doc as any).screenshotKey);
+              else if ((doc as any).screenshotUrl) mediaUrlsToDelete.push((doc as any).screenshotUrl);
+            }
           }
 
           const notifDocs = await ChildNotification.find({
@@ -355,7 +379,7 @@ export class StorageDeleteService {
           ...dateQuery,
         };
 
-        if (isAll || categories.includes('text') || categories.includes('audio')) {
+        if (isAll || categories.includes('text')) {
           await CallLog.deleteMany(logFilter);
         }
 
