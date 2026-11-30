@@ -122,8 +122,9 @@ export class StorageAccountingService {
       }
 
       // 3. MediaCaptures (photos / screenshots)
+      const PHOTO_CAPTURE_TYPES = ['screenshot', 'front_photo', 'back_photo', 'photo', 'manual_photo'];
       const mediaAgg = await MediaCapture.aggregate([
-        { $match: { deviceId: { $in: deviceIds } } },
+        { $match: { deviceId: { $in: deviceIds }, type: { $in: PHOTO_CAPTURE_TYPES } } },
         { $group: { _id: '$deviceId', totalBytes: { $sum: '$fileSizeBytes' } } },
       ]);
 
@@ -154,29 +155,26 @@ export class StorageAccountingService {
       }
 
       // 3c. SMS/MMS images, Notification images, and Contact photos stored in R2
+      //     Counted under Text History & App Logs (textBytes) alongside their text records.
       const [msgImgAgg, notifImgAgg, contactImgAgg] = await Promise.all([
         ChildMessage.aggregate([
           { $match: { deviceId: { $in: deviceIds }, $or: [{ imageSizeBytes: { $gt: 0 } }, { contactPhotoSizeBytes: { $gt: 0 } }] } },
           { $group: { _id: '$deviceId', totalBytes: { $sum: { $add: [{ $ifNull: ['$imageSizeBytes', 0] }, { $ifNull: ['$contactPhotoSizeBytes', 0] }] } } } },
         ]),
         ChildNotification.aggregate([
-          { $match: { deviceId: { $in: deviceIds }, imageSizeBytes: { $gt: 0 } } },
-          { $group: { _id: '$deviceId', totalBytes: { $sum: '$imageSizeBytes' } } },
+          { $match: { deviceId: { $in: deviceIds }, $or: [{ imageSizeBytes: { $gt: 0 } }, { contactPhotoSizeBytes: { $gt: 0 } }] } },
+          { $group: { _id: '$deviceId', totalBytes: { $sum: { $add: [{ $ifNull: ['$imageSizeBytes', 0] }, { $ifNull: ['$contactPhotoSizeBytes', 0] }] } } } },
         ]),
         Contact.aggregate([
           { $match: { deviceId: { $in: deviceIds }, photoSizeBytes: { $gt: 0 } } },
           { $group: { _id: '$deviceId', totalBytes: { $sum: '$photoSizeBytes' } } },
         ]),
       ]);
+      const textImgBytesByDevice: Record<string, number> = {};
       for (const agg of [msgImgAgg, notifImgAgg, contactImgAgg]) {
         for (const item of agg as any[]) {
           const dId = item._id;
-          const bytes = item.totalBytes || 0;
-          if (!perDeviceMap[dId]) {
-            perDeviceMap[dId] = { videoBytes: 0, audioBytes: 0, photoBytes: 0, textBytes: 0, chatBytes: 0, totalBytes: 0 };
-          }
-          perDeviceMap[dId].photoBytes += bytes;
-          parentTotalPhoto += bytes;
+          textImgBytesByDevice[dId] = (textImgBytesByDevice[dId] || 0) + (item.totalBytes || 0);
         }
       }
 
@@ -228,7 +226,8 @@ export class StorageAccountingService {
           notifCount * 400 +
           keylogCount * 250 +
           locCount * 200 +
-          drivingCount * 500;
+          drivingCount * 500 +
+          (textImgBytesByDevice[dId] || 0);
 
         const chatSum = chatCount * 300;
 
@@ -407,8 +406,8 @@ export class StorageAccountingService {
         { $group: { _id: null, totalBytes: { $sum: { $add: [{ $ifNull: ['$imageSizeBytes', 0] }, { $ifNull: ['$contactPhotoSizeBytes', 0] }] } } } },
       ]),
       ChildNotification.aggregate([
-        { $match: { ...queryFilter, imageSizeBytes: { $gt: 0 } } },
-        { $group: { _id: null, totalBytes: { $sum: '$imageSizeBytes' } } },
+        { $match: { ...queryFilter, $or: [{ imageSizeBytes: { $gt: 0 } }, { contactPhotoSizeBytes: { $gt: 0 } }] } },
+        { $group: { _id: null, totalBytes: { $sum: { $add: [{ $ifNull: ['$imageSizeBytes', 0] }, { $ifNull: ['$contactPhotoSizeBytes', 0] }] } } } },
       ]),
     ]);
 
@@ -462,7 +461,7 @@ export class StorageAccountingService {
       },
       {
         category: 'call_history',
-        label: 'Call History',
+        label: 'Call History & Contacts',
         count: callCount + contactCount,
         bytes: (callCount + contactCount) * 250 + contactImgBytes,
         icon: 'phone',
@@ -485,7 +484,7 @@ export class StorageAccountingService {
         category: 'keyword_tracker_history',
         label: 'Keyword Tracker History',
         count: keylogCount,
-        bytes: keylogCount * 250 + keylogImgBytes, // row metadata estimate + real R2 screenshot bytes
+        bytes: keylogCount * 250, // screenshots are counted under Photos (Screenshots)
         icon: 'keyboard',
       },
       {
@@ -547,6 +546,41 @@ export class StorageAccountingService {
 
     const f = buildFilter();
 
+    const deleteContactR2Images = async () => {
+      const docs = await Contact.find({
+        ...f,
+        $or: [{ photoKey: { $exists: true, $nin: [null, ''] } }, { photoUrl: { $exists: true, $nin: [null, ''] } }],
+      }).select('photoKey photoUrl');
+      const keys = docs.flatMap((d: any) => [d.photoKey, d.photoUrl]).filter(Boolean);
+      if (keys.length > 0) await bulkDeleteMediaFromR2(Array.from(new Set(keys))).catch(() => {});
+    };
+
+    const deleteMessageR2Images = async () => {
+      const docs = await ChildMessage.find({
+        ...f,
+        $or: [
+          { imageKey: { $exists: true, $nin: [null, ''] } },
+          { imageUrl: { $exists: true, $nin: [null, ''] } },
+          { contactPhotoKey: { $exists: true, $nin: [null, ''] } },
+        ],
+      }).select('imageKey imageUrl contactPhotoKey');
+      const keys = docs.flatMap((d: any) => [d.imageKey, d.imageUrl, d.contactPhotoKey]).filter(Boolean);
+      if (keys.length > 0) await bulkDeleteMediaFromR2(Array.from(new Set(keys))).catch(() => {});
+    };
+
+    const deleteNotificationR2Images = async () => {
+      const docs = await ChildNotification.find({
+        ...f,
+        $or: [
+          { imageKey: { $exists: true, $nin: [null, ''] } },
+          { imageUrl: { $exists: true, $nin: [null, ''] } },
+          { contactPhotoKey: { $exists: true, $nin: [null, ''] } },
+        ],
+      }).select('imageKey imageUrl contactPhotoKey');
+      const keys = docs.flatMap((d: any) => [d.imageKey, d.imageUrl, d.contactPhotoKey]).filter(Boolean);
+      if (keys.length > 0) await bulkDeleteMediaFromR2(Array.from(new Set(keys))).catch(() => {});
+    };
+
     switch (category) {
       case 'browser_history':
         await BrowserHistory.deleteMany(f);
@@ -570,15 +604,18 @@ export class StorageAccountingService {
         await AppSession.deleteMany(f);
         break;
       case 'call_history':
+        await deleteContactR2Images();
         await Promise.all([
           CallLog.deleteMany(f),
           Contact.deleteMany(f),
         ]);
         break;
       case 'sms_history':
+        await deleteMessageR2Images();
         await ChildMessage.deleteMany(f);
         break;
       case 'notification_history':
+        await deleteNotificationR2Images();
         await ChildNotification.deleteMany(f);
         break;
       case 'keyword_tracker_history': {
@@ -599,7 +636,12 @@ export class StorageAccountingService {
       default: {
         const kbDocs = await KeyboardLog.find({ ...f, screenshotUrl: { $exists: true, $nin: [null, ''] } }).select('_id screenshotUrl');
         const kbUrls = kbDocs.map((d: any) => d.screenshotUrl).filter(Boolean);
-        if (kbUrls.length > 0) { await bulkDeleteMediaFromR2(Array.from(new Set(kbUrls))).catch(() => {}); }
+        await Promise.all([
+          kbUrls.length > 0 ? bulkDeleteMediaFromR2(Array.from(new Set(kbUrls))).catch(() => {}) : Promise.resolve(),
+          deleteContactR2Images(),
+          deleteMessageR2Images(),
+          deleteNotificationR2Images(),
+        ]);
         await Promise.all([
           BrowserHistory.deleteMany(f),
           InternetLog.deleteMany(f),

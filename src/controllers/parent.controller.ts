@@ -380,14 +380,22 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
     const { deviceId } = req.params;
     const { type, captureType, date, packageName, limit = 100 } = req.query;
 
+    const PHOTO_TYPES = ['screenshot', 'front_photo', 'back_photo', 'photo', 'manual_photo'];
+    const includeAllPhotos = type === 'all_photos' || (!type && !captureType && !packageName);
+
     const query: any = { deviceId };
-    if (type) query.type = type;
+    if (includeAllPhotos) {
+      query.type = { $in: PHOTO_TYPES };
+    } else if (type) {
+      query.type = type;
+    }
     if (captureType) query.captureType = captureType;
     if (packageName) query.packageName = packageName;
+    let dateBounds: { start: Date; end: Date } | null = null;
     if (date) {
-      const bounds = getDayBounds(date as string, resolveTzOffsetMinutes(req));
-      if (bounds) {
-        query.timestamp = { $gte: bounds.start, $lte: bounds.end };
+      dateBounds = getDayBounds(date as string, resolveTzOffsetMinutes(req));
+      if (dateBounds) {
+        query.timestamp = { $gte: dateBounds.start, $lte: dateBounds.end };
       }
     }
 
@@ -434,6 +442,55 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
         return obj;
       })
     );
+
+    if (includeAllPhotos) {
+      const kbQuery: any = {
+        deviceId,
+        $or: [
+          { screenshotUrl: { $exists: true, $nin: [null, ''] } },
+          { screenshotKey: { $exists: true, $nin: [null, ''] } },
+        ],
+      };
+      if (dateBounds) {
+        kbQuery.timestamp = { $gte: dateBounds.start, $lte: dateBounds.end };
+      }
+      const kbDocs = await KeyboardLog.find(kbQuery)
+        .sort({ timestamp: -1 })
+        .limit(fetchLimit);
+
+      const formattedKb = await Promise.all(
+        kbDocs.map(async (kb: any) => {
+          const obj = kb.toObject ? kb.toObject() : kb;
+          const rawMedia = obj.screenshotKey || obj.screenshotUrl || '';
+          const signedUrl = rawMedia ? await generatePresignedGetUrl(rawMedia, 900) : '';
+          return {
+            _id: `kb_${obj._id}`,
+            id: `kb_${obj._id}`,
+            deviceId: obj.deviceId,
+            type: 'keyword_screenshot',
+            captureType: 'keyword_tracker',
+            sourceType: 'keyboard_log',
+            appName: obj.appName || '',
+            packageName: obj.packageName || '',
+            matchedKeyword: obj.matchedKeyword || '',
+            title: obj.matchedKeyword
+              ? `Keyword: ${obj.matchedKeyword}`
+              : (obj.appName || 'Keyword Tracker'),
+            mediaUrl: signedUrl,
+            thumbnailUrl: signedUrl,
+            fileSizeBytes: obj.fileSizeBytes || 0,
+            timestamp: obj.timestamp || obj.createdAt,
+            createdAt: obj.createdAt || obj.timestamp,
+          };
+        })
+      );
+
+      const combined = [...formattedItems, ...formattedKb]
+        .sort((a: any, b: any) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
+        .slice(0, fetchLimit);
+
+      return res.json({ success: true, items: combined, captures: combined });
+    }
 
     return res.json({ success: true, items: formattedItems, captures: formattedItems });
   } catch (error: any) {
@@ -493,14 +550,42 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
     const { deviceId } = req.params;
     const { id, date, all, deleteAll, packageName, type } = req.query;
 
+    if (typeof id === 'string' && id.startsWith('kb_')) {
+      const kbId = id.slice(3);
+      const kbDoc: any = await KeyboardLog.findOne({ _id: kbId, deviceId }).select('_id screenshotUrl screenshotKey fileSizeBytes');
+      if (!kbDoc) {
+        return res.json({ success: true, deletedCount: 0 });
+      }
+      const urls = [kbDoc.screenshotKey, kbDoc.screenshotUrl].filter(Boolean) as string[];
+      if (urls.length > 0) {
+        bulkDeleteMediaFromR2(Array.from(new Set(urls))).catch((err) =>
+          console.warn('[KB-SCREENSHOT-DELETE-R2-ERROR]', err?.message)
+        );
+      }
+      const freed = kbDoc.fileSizeBytes || 0;
+      await KeyboardLog.updateOne(
+        { _id: kbId, deviceId },
+        { $unset: { screenshotUrl: 1, screenshotKey: 1 }, $set: { fileSizeBytes: 0 } }
+      );
+      const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
+      if (parentUserId && freed > 0) {
+        StorageAccountingService.updateStorage(parentUserId, deviceId, 'photo', -Math.abs(freed)).catch(() => {});
+      }
+      return res.json({ success: true, deletedCount: 1 });
+    }
+
+    const PHOTO_TYPES = ['screenshot', 'front_photo', 'back_photo', 'photo', 'manual_photo'];
+    const isAllPhotosScope = type === 'all_photos' || (!type && !id && !packageName && (all === 'true' || deleteAll === 'true' || !!date));
+
     const query: any = { deviceId };
+    let dateBounds: { start: Date; end: Date } | null = null;
 
     if (id) {
       query._id = id;
     } else if (date) {
-      const bounds = getDayBounds(date as string, resolveTzOffsetMinutes(req));
-      if (bounds) {
-        query.timestamp = { $gte: bounds.start, $lte: bounds.end };
+      dateBounds = getDayBounds(date as string, resolveTzOffsetMinutes(req));
+      if (dateBounds) {
+        query.timestamp = { $gte: dateBounds.start, $lte: dateBounds.end };
       }
     } else if (all !== 'true' && deleteAll !== 'true') {
       return res.status(400).json({ success: false, message: 'Specify id, date, or all=true' });
@@ -509,12 +594,15 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
     if (packageName && typeof packageName === 'string' && packageName.trim().length > 0) {
       query.packageName = packageName.trim();
     }
-    if (type && typeof type === 'string' && type.trim().length > 0) {
+    if (isAllPhotosScope) {
+      query.type = { $in: PHOTO_TYPES };
+    } else if (type && typeof type === 'string' && type.trim().length > 0) {
       query.type = type.trim();
     }
 
     // Clean up R2 media & storage accounting before/alongside Mongo doc deletion
     const docs = await MediaCapture.find(query).select('_id mediaUrl thumbnailUrl fileSizeBytes type deviceId');
+    let totalBytes = docs.reduce((acc, d) => acc + ((d as any).fileSizeBytes || 0), 0);
     if (docs.length > 0) {
       const mediaUrls = docs.flatMap((d) => [d.mediaUrl, d.thumbnailUrl]).filter(Boolean) as string[];
       if (mediaUrls.length > 0) {
@@ -522,15 +610,42 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
           console.warn('[MEDIA-CAPTURE-DELETE-R2-ERROR]', err?.message)
         );
       }
-      const totalBytes = docs.reduce((acc, d) => acc + ((d as any).fileSizeBytes || 0), 0);
-      const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
-      if (parentUserId && totalBytes > 0) {
-        StorageAccountingService.updateStorage(parentUserId, deviceId, 'photo', -Math.abs(totalBytes)).catch(() => {});
-      }
     }
 
     const result = await MediaCapture.deleteMany(query);
-    return res.json({ success: true, deletedCount: result.deletedCount || docs.length });
+    let deletedCount = result.deletedCount || docs.length;
+
+    if (isAllPhotosScope) {
+      const kbQuery: any = {
+        deviceId,
+        $or: [
+          { screenshotUrl: { $exists: true, $nin: [null, ''] } },
+          { screenshotKey: { $exists: true, $nin: [null, ''] } },
+        ],
+      };
+      if (dateBounds) {
+        kbQuery.timestamp = { $gte: dateBounds.start, $lte: dateBounds.end };
+      }
+      const kbDocs = await KeyboardLog.find(kbQuery).select('_id screenshotUrl screenshotKey fileSizeBytes');
+      if (kbDocs.length > 0) {
+        const kbUrls = kbDocs.flatMap((d: any) => [d.screenshotKey, d.screenshotUrl]).filter(Boolean) as string[];
+        if (kbUrls.length > 0) {
+          bulkDeleteMediaFromR2(Array.from(new Set(kbUrls))).catch((err) =>
+            console.warn('[KB-SCREENSHOT-BULK-DELETE-R2-ERROR]', err?.message)
+          );
+        }
+        totalBytes += kbDocs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
+        await KeyboardLog.updateMany(kbQuery, { $unset: { screenshotUrl: 1, screenshotKey: 1 }, $set: { fileSizeBytes: 0 } });
+        deletedCount += kbDocs.length;
+      }
+    }
+
+    const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
+    if (parentUserId && totalBytes > 0) {
+      StorageAccountingService.updateStorage(parentUserId, deviceId, 'photo', -Math.abs(totalBytes)).catch(() => {});
+    }
+
+    return res.json({ success: true, deletedCount });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
