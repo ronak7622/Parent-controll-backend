@@ -112,6 +112,9 @@ export const validateFcmTokenUnregistered = async (fcmToken: string): Promise<bo
   }
 };
 
+const makeUniqueNotifTag = (): string =>
+  `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
 export const sendFcmDirectNotification = async (
   fcmToken: string,
   title: string,
@@ -139,6 +142,7 @@ export const sendFcmDirectNotification = async (
       android: {
         priority: 'high',
         notification: {
+          tag: makeUniqueNotifTag(),
           sound: 'default',
           channelId: 'high_importance_channel',
           priority: 'max',
@@ -195,6 +199,7 @@ export const sendFcmTopicNotification = async (
       android: {
         priority: 'high',
         notification: {
+          tag: makeUniqueNotifTag(),
           sound: 'default',
           channelId: 'high_importance_channel',
           priority: 'max',

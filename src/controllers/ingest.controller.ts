@@ -830,19 +830,20 @@ export const uploadCapturedMedia = async (req: Request, res: Response) => {
     }
 
     const buffer = Buffer.from(imageBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
-    const folderName = `captures/${type}/${deviceId}`;
-    const mediaUrl = await uploadMediaToR2(buffer, folderName, 'webp', 'image/webp');
+    const rawId = req.body.idempotencyKey || req.body.reqId || req.body.clientCaptureId || req.body.sessionId || timestamp;
+    const fileId = (rawId && String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
+      crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
+    const mediaUrl = await uploadDirectBuffer(buffer, `captures/${type}/${deviceId}/${fileId}.webp`, 'image/webp');
 
     let thumbnailUrl: string | undefined;
     let thumbBytes = 0;
     if (req.body.thumbnailBase64) {
       const thumbBuffer = Buffer.from(req.body.thumbnailBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
       thumbBytes = thumbBuffer.length;
-      const thumbFolder = `captures/thumbs/${deviceId}`;
-      thumbnailUrl = await uploadMediaToR2(thumbBuffer, thumbFolder, 'webp', 'image/webp');
+      thumbnailUrl = await uploadDirectBuffer(thumbBuffer, `captures/thumbs/${deviceId}/${fileId}.webp`, 'image/webp');
     }
 
-    const capture = new MediaCapture({
+    const captureDoc = {
       deviceId,
       type: type === 'front_photo' || type === 'back_photo' ? type : 'screenshot',
       captureType: captureType === 'schedule' ? 'schedule' : 'manual',
@@ -853,9 +854,13 @@ export const uploadCapturedMedia = async (req: Request, res: Response) => {
       fileSizeBytes: buffer.length + thumbBytes,
       mimeType: 'image/webp',
       timestamp: timestamp ? new Date(timestamp) : new Date(),
-    });
+    };
 
-    await capture.save();
+    const capture = await MediaCapture.findOneAndUpdate(
+      { deviceId, mediaUrl },
+      { $set: captureDoc },
+      { upsert: true, new: true }
+    );
 
     console.log(`[MEDIA-UPLOAD] Captured ${type} uploaded for device ${deviceId}: ${mediaUrl}`);
 
@@ -911,16 +916,17 @@ export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
       if (!imageBase64) continue;
 
       const buffer = Buffer.from(imageBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
-      const folderName = `captures/screenshot/${deviceId}`;
-      const mediaUrl = await uploadMediaToR2(buffer, folderName, 'webp', 'image/webp');
+      const rawId = item.idempotencyKey || item.reqId || item.clientCaptureId || item.timestamp;
+      const fileId = (rawId && String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
+        crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
+      const mediaUrl = await uploadDirectBuffer(buffer, `captures/screenshot/${deviceId}/${fileId}.webp`, 'image/webp');
 
       let thumbnailUrl: string | undefined;
       let thumbBytes = 0;
       if (item.thumbnailBase64) {
         const thumbBuffer = Buffer.from(item.thumbnailBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
         thumbBytes = thumbBuffer.length;
-        const thumbFolder = `captures/thumbs/${deviceId}`;
-        thumbnailUrl = await uploadMediaToR2(thumbBuffer, thumbFolder, 'webp', 'image/webp');
+        thumbnailUrl = await uploadDirectBuffer(thumbBuffer, `captures/thumbs/${deviceId}/${fileId}.webp`, 'image/webp');
       }
 
       docs.push({
@@ -1056,7 +1062,7 @@ export const registerMediaMetadata = async (req: Request, res: Response) => {
       }
     }
 
-    const capture = new MediaCapture({
+    const captureDoc = {
       deviceId,
       type: type === 'front_photo' || type === 'back_photo' ? type : 'screenshot',
       captureType: captureType === 'schedule' || captureType === 'SCHEDULE' ? 'schedule' : 'manual',
@@ -1067,9 +1073,13 @@ export const registerMediaMetadata = async (req: Request, res: Response) => {
       fileSizeBytes: finalSizeBytes,
       mimeType,
       timestamp: timestamp ? new Date(timestamp) : new Date(),
-    });
+    };
 
-    await capture.save();
+    const capture = await MediaCapture.findOneAndUpdate(
+      { deviceId, mediaUrl: finalMediaUrl },
+      { $set: captureDoc },
+      { upsert: true, new: true }
+    );
     return res.json({ success: true, captureId: capture._id, mediaUrl: finalMediaUrl });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -1581,8 +1591,10 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
     const cleanBase64 = base64Data.replace(/^data:audio\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
 
-    const folderName = `recordings/${deviceId}`;
-    const audioUrl = await uploadMediaToR2(buffer, folderName, 'm4a', 'audio/mp4');
+    const callRawId = req.body.idempotencyKey || req.body.sessionId || timestamp;
+    const callFileId = (callRawId && String(callRawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
+      crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
+    const audioUrl = await uploadDirectBuffer(buffer, `recordings/${deviceId}/${callFileId}.m4a`, 'audio/mp4');
 
     const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
 
@@ -1691,8 +1703,10 @@ export const ingestCallRecordingStream = async (req: Request, res: Response) => 
           return res.status(400).json({ success: false, message: 'Empty audio stream' });
         }
 
-        const folderName = `recordings/${deviceId}`;
-        const audioUrl = await uploadMediaToR2(buffer, folderName, 'm4a', 'audio/mp4');
+        const streamRawId = req.headers['x-idempotency-key'] || timestampMs;
+        const streamFileId = (streamRawId && String(streamRawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
+          crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
+        const audioUrl = await uploadDirectBuffer(buffer, `recordings/${deviceId}/${streamFileId}.m4a`, 'audio/mp4');
 
         let fileSizeBytes = buffer.length;
         if (audioUrl && audioUrl.startsWith('http')) {
@@ -1936,7 +1950,8 @@ export const ingestNotifications = async (req: Request, res: Response) => {
           const cleanB64 = n.imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
           const buf = Buffer.from(cleanB64, 'base64');
           if (buf.length > 0 && buf.length <= 10 * 1024 * 1024) {
-            imageKey = await uploadDirectBuffer(buf, `notifications/${deviceId}/${uuidv4()}.jpg`, 'image/jpeg');
+            const notifHash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
+            imageKey = await uploadDirectBuffer(buf, `notifications/${deviceId}/${notifHash}.jpg`, 'image/jpeg');
             imageSizeBytes = buf.length;
           }
         } catch (e: any) {
@@ -2780,8 +2795,10 @@ export const ingestKeyboardLogs = async (req: Request, res: Response) => {
           const cleanBase64 = item.screenshotBase64.replace(/^data:image\/\w+;base64,/, '');
           const buffer = Buffer.from(cleanBase64, 'base64');
           screenshotBytes = buffer.length; // exact bytes stored in R2
-          const folderName = `keyboard-captures/${deviceId}`;
-          screenshotUrl = await uploadMediaToR2(buffer, folderName, 'webp', 'image/webp');
+          const kbRawId = item.idempotencyKey || item.reqId || item.timestamp;
+          const kbFileId = (kbRawId && String(kbRawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
+            crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
+          screenshotUrl = await uploadDirectBuffer(buffer, `keyboard-captures/${deviceId}/${kbFileId}.webp`, 'image/webp');
         } catch (e: any) {
           console.warn('[INGEST-KEYBOARD] R2 image upload warning:', e?.message);
         }

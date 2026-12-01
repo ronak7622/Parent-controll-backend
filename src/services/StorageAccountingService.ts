@@ -138,25 +138,13 @@ export class StorageAccountingService {
         parentTotalPhoto += bytes;
       }
 
-      // 3b. Keyboard screenshots (keyword-tracker captures stored in R2 as webp images).
-      //     Counted at their REAL R2 bytes under photo so accounting == actual R2 size.
-      const keyboardImgAgg = await KeyboardLog.aggregate([
-        { $match: { deviceId: { $in: deviceIds }, fileSizeBytes: { $gt: 0 } } },
-        { $group: { _id: '$deviceId', totalBytes: { $sum: '$fileSizeBytes' } } },
-      ]);
-      for (const item of keyboardImgAgg) {
-        const dId = item._id;
-        const bytes = item.totalBytes || 0;
-        if (!perDeviceMap[dId]) {
-          perDeviceMap[dId] = { videoBytes: 0, audioBytes: 0, photoBytes: 0, textBytes: 0, chatBytes: 0, totalBytes: 0 };
-        }
-        perDeviceMap[dId].photoBytes += bytes;
-        parentTotalPhoto += bytes;
-      }
-
-      // 3c. SMS/MMS images, Notification images, and Contact photos stored in R2
+      // 3b. Keyboard screenshots, SMS/MMS images, Notification images, and Contact photos stored in R2
       //     Counted under Text History & App Logs (textBytes) alongside their text records.
-      const [msgImgAgg, notifImgAgg, contactImgAgg] = await Promise.all([
+      const [keyboardImgAgg, msgImgAgg, notifImgAgg, contactImgAgg] = await Promise.all([
+        KeyboardLog.aggregate([
+          { $match: { deviceId: { $in: deviceIds }, fileSizeBytes: { $gt: 0 } } },
+          { $group: { _id: '$deviceId', totalBytes: { $sum: '$fileSizeBytes' } } },
+        ]),
         ChildMessage.aggregate([
           { $match: { deviceId: { $in: deviceIds }, $or: [{ imageSizeBytes: { $gt: 0 } }, { contactPhotoSizeBytes: { $gt: 0 } }] } },
           { $group: { _id: '$deviceId', totalBytes: { $sum: { $add: [{ $ifNull: ['$imageSizeBytes', 0] }, { $ifNull: ['$contactPhotoSizeBytes', 0] }] } } } },
@@ -171,7 +159,7 @@ export class StorageAccountingService {
         ]),
       ]);
       const textImgBytesByDevice: Record<string, number> = {};
-      for (const agg of [msgImgAgg, notifImgAgg, contactImgAgg]) {
+      for (const agg of [keyboardImgAgg, msgImgAgg, notifImgAgg, contactImgAgg]) {
         for (const item of agg as any[]) {
           const dId = item._id;
           textImgBytesByDevice[dId] = (textImgBytesByDevice[dId] || 0) + (item.totalBytes || 0);
@@ -484,7 +472,7 @@ export class StorageAccountingService {
         category: 'keyword_tracker_history',
         label: 'Keyword Tracker History',
         count: keylogCount,
-        bytes: keylogCount * 250, // screenshots are counted under Photos (Screenshots)
+        bytes: keylogCount * 250 + keylogImgBytes,
         icon: 'keyboard',
       },
       {
