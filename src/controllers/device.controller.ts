@@ -1732,7 +1732,7 @@ export const processPendingAppRemovals = async () => {
           lastFcmPresenceCheckMs.set(dev.deviceId, now);
           try {
             const rawFcmToken = decryptText(dev.fcmToken, dev.deviceId);
-            const isFcmUnregistered = await validateFcmTokenUnregistered(rawFcmToken);
+            const isFcmUnregistered = await validateFcmTokenUnregistered(rawFcmToken, dev.deviceId);
             if (isFcmUnregistered) {
               console.log(`[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED via FCM token registry check.`);
               await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');

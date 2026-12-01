@@ -74,7 +74,7 @@ export const sendFcmDataCommand = async (
   } catch (error: any) {
     console.error(`[FCM-ERROR] Failed to send FCM command '${commandType}':`, error);
     if (error?.code === 'messaging/registration-token-not-registered' || error?.code === 'messaging/invalid-registration-token') {
-      handleUnregisteredFcmToken(fcmToken).catch(() => {});
+      handleUnregisteredFcmToken(effectiveToken, deviceId).catch(() => {});
     }
     return false;
   }
@@ -86,17 +86,20 @@ export const sendFcmDataCommand = async (
  * Returns true IF the token is confirmed UNREGISTERED (app uninstalled).
  * Returns false IF the token is valid or cannot be determined.
  */
-export const validateFcmTokenUnregistered = async (fcmToken: string): Promise<boolean> => {
+export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: string): Promise<boolean> => {
   if (!isFirebaseInitialized || !fcmToken) return false;
   try {
     const message: admin.messaging.Message = {
       token: fcmToken,
       data: {
-        command: 'VALIDATE_PRESENCE',
+        command: 'PING_PRESENCE',
         timestamp: Date.now().toString(),
       },
+      android: {
+        priority: 'high',
+      },
     };
-    await admin.messaging().send(message, true); // dryRun = true
+    await admin.messaging().send(message);
     return false;
   } catch (error: any) {
     const isUnregistered =
@@ -105,7 +108,7 @@ export const validateFcmTokenUnregistered = async (fcmToken: string): Promise<bo
       error?.errorInfo?.code === 'messaging/registration-token-not-registered';
     if (isUnregistered) {
       console.log(`[FCM-VALIDATE] Token ${fcmToken.substring(0, 10)}... confirmed UNREGISTERED by Google FCM.`);
-      await handleUnregisteredFcmToken(fcmToken).catch(() => {});
+      await handleUnregisteredFcmToken(fcmToken, deviceId).catch(() => {});
       return true;
     }
     return false;
