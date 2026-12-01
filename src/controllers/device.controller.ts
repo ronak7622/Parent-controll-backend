@@ -449,6 +449,13 @@ export const pairChildDevice = async (req: any, res: Response) => {
       });
 
       if (codeRecord) {
+        if (codeRecord.deviceId && !codeRecord.deviceId.startsWith('session_') && codeRecord.deviceId !== deviceId) {
+          return res.status(403).json({
+            success: false,
+            code: 'DEVICE_MISMATCH',
+            message: `This reconnect code is for "${codeRecord.deviceName || 'another device'}". Please scan it on that same child device.`,
+          });
+        }
         if (codeRecord.parentUserId) {
           targetParentUserId = codeRecord.parentUserId;
         }
