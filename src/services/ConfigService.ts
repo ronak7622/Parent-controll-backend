@@ -96,6 +96,24 @@ export const DEFAULT_OPTIONS = {
   ],
   recordScreenDefaultQuality: '720',
 
+  // Dynamic WebRTC live stream quality profiles (editable in Config table)
+  liveVideo: {
+    defaultQuality: 'medium', // 'low' | 'medium' | 'high'
+    options: {
+      low: { width: 640, height: 480, fps: 20, maxBitrateBps: 500000, minBitrateBps: 200000, label: 'Low (480p)' },
+      medium: { width: 1280, height: 720, fps: 24, maxBitrateBps: 1200000, minBitrateBps: 300000, label: 'Medium (720p HD)' },
+      high: { width: 1920, height: 1080, fps: 30, maxBitrateBps: 2500000, minBitrateBps: 500000, label: 'High (1080p Full HD)' },
+    },
+  },
+  liveMirror: {
+    defaultQuality: 'medium', // 'low' | 'medium' | 'high'
+    options: {
+      low: { width: 540, height: 960, fps: 15, maxBitrateBps: 600000, minBitrateBps: 250000, label: 'Low (540p)' },
+      medium: { width: 720, height: 1280, fps: 20, maxBitrateBps: 1200000, minBitrateBps: 350000, label: 'Medium (720p HD)' },
+      high: { width: 1080, height: 1920, fps: 24, maxBitrateBps: 2500000, minBitrateBps: 600000, label: 'High (1080p Full HD)' },
+    },
+  },
+
   recordScreenIntervalOptions: [
     { seconds: 10,  label: '10 sec', label_i18n: { en: '10 sec',  hi: '10 सेकंड', gu: '10 સેકન્ડ', es: '10 seg', fr: '10 sec' } },
     { seconds: 15,  label: '15 sec', label_i18n: { en: '15 sec',  hi: '15 सेकंड', gu: '15 સેકન્ડ', es: '15 seg', fr: '15 sec' } },

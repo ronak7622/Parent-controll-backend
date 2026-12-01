@@ -804,36 +804,38 @@ export const completeRecording = async (req: Request, res: Response) => {
       console.warn('[RECORDING-COMPLETE-SOCKET-EMIT-ERROR]', sErr);
     }
 
-    // Trigger server-side Firebase push notification to Parent (Part 7 & Part 10)
-    const device = await Device.findOne({ deviceId });
-    if (device && device.parentUserId) {
-      const typeLabel =
-        recording.recordingType === 'audio'
-          ? 'Audio Recording'
-          : recording.recordingType === 'video'
-          ? 'Video Recording'
-          : 'Screen Recording';
+    // Trigger server-side Firebase push notification to Parent only when completed with > 0s duration
+    if (finalStatus === 'completed' && (recording.durationSeconds || 0) > 0) {
+      const device = await Device.findOne({ deviceId });
+      if (device && device.parentUserId) {
+        const typeLabel =
+          recording.recordingType === 'audio'
+            ? 'Audio Recording'
+            : recording.recordingType === 'video'
+            ? 'Video Recording'
+            : 'Screen Recording';
 
-      const childName = device.deviceName || 'Child Device';
-      const durationStr = formatDuration(recording.durationSeconds);
+        const childName = device.deviceName || 'Child Device';
+        const durationStr = formatDuration(recording.durationSeconds);
 
-      sendLocalizedFcmTopicNotification(
-        `parent_${device.parentUserId}`,
-        'RECORDING_COMPLETED',
-        {
-          typeLabel,
-          childName,
-          durationStr,
-        },
-        undefined,
-        {
-          type: 'RECORDING_COMPLETED',
-          deviceId,
-          recordingType: recording.recordingType,
-          sessionId: recording.sessionId,
-          durationSeconds: String(recording.durationSeconds),
-        }
-      ).catch((err) => console.warn('[FCM] Recording completion push error:', err?.message));
+        sendLocalizedFcmTopicNotification(
+          `parent_${device.parentUserId}`,
+          'RECORDING_COMPLETED',
+          {
+            typeLabel,
+            childName,
+            durationStr,
+          },
+          undefined,
+          {
+            type: 'RECORDING_COMPLETED',
+            deviceId,
+            recordingType: recording.recordingType,
+            sessionId: recording.sessionId,
+            durationSeconds: String(recording.durationSeconds),
+          }
+        ).catch((err) => console.warn('[FCM] Recording completion push error:', err?.message));
+      }
     }
 
     return res.json({

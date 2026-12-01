@@ -2380,13 +2380,31 @@ export const getAppUsage = async (req: AuthRequest, res: Response) => {
     const dev = await Device.findOne({ deviceId }).select('isSyncingPastUsage pastUsageSynced lastUsageSyncTime installedApps');
     const filteredInstalled = (dev?.installedApps || [])
       .filter((a: any) => a && a.packageName && !isIgnoredSystemPackage(a.packageName))
-      .map((a: any) => ({
-        packageName: a.packageName,
-        appName: a.appName?.trim() || a.packageName,
-        appIconUrl: buildAppIconUrl(req, a.packageName),
-        category: a.category || 'General',
-        isSystemApp: a.isSystemApp ?? false,
-      }))
+      .map((a: any) => {
+        const base: any = {
+          packageName: a.packageName,
+          appName: a.appName?.trim() || a.packageName,
+          appIconUrl: buildAppIconUrl(req, a.packageName),
+          category: a.category || 'General',
+          isSystemApp: a.isSystemApp ?? false,
+        };
+        if (packageName && a.packageName === packageName) {
+          base.versionName = a.versionName;
+          base.versionCode = a.versionCode;
+          base.permissions = a.permissions || [];
+          base.grantedPermissions = a.grantedPermissions || [];
+          base.targetSdkVersion = a.targetSdkVersion;
+          base.minSdkVersion = a.minSdkVersion;
+          base.installerPackage = a.installerPackage;
+          base.firstInstallTime = a.firstInstallTime;
+          base.lastUpdateTime = a.lastUpdateTime;
+          base.apkSizeBytes = a.apkSizeBytes;
+          base.apkDownloadSizeBytes = a.apkDownloadSizeBytes;
+          base.isInstalled = a.isInstalled ?? true;
+          base.uninstalledAt = a.uninstalledAt;
+        }
+        return base;
+      })
       .sort((a: any, b: any) => {
         const nameA = (a.appName?.trim() || a.packageName || '').toLowerCase();
         const nameB = (b.appName?.trim() || b.packageName || '').toLowerCase();

@@ -9,6 +9,7 @@ import { Device, enrichDeviceWithOnlineStatus } from '../models/Device';
 import { AppLimit } from '../models/AppLimit';
 import { AppBlockRule } from '../models/AppBlockRule';
 import { LiveUsageService } from '../services/LiveUsageService';
+import { ConfigService } from '../services/ConfigService';
 import { decryptDeterministic } from '../utils/crypto.utils';
 
 let signalingIo: any = null;
@@ -418,11 +419,38 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         console.error('[WEBRTC-REQUEST-DB-CHECK-ERROR]', dbErr?.message);
       }
 
-      socket.to(targetDeviceId).emit('remote-request', { ...data, deviceId: targetDeviceId });
-      socket.to(targetDeviceId).emit('request-stream', { ...data, deviceId: targetDeviceId });
+      // Resolve dynamic stream quality config (liveVideo / liveMirror) from Config table
+      let streamConfig: Record<string, any> | undefined;
+      try {
+        const reqType = String(data?.type || '').toLowerCase();
+        if (reqType === 'camera' || reqType === 'mirror') {
+          const opts = await ConfigService.getMergedOptions();
+          const cfgRoot = reqType === 'camera' ? opts?.liveVideo : opts?.liveMirror;
+          const fallbackProfile = reqType === 'camera'
+            ? { width: 1280, height: 720, fps: 24, maxBitrateBps: 1200000, minBitrateBps: 300000 }
+            : { width: 720, height: 1280, fps: 20, maxBitrateBps: 1200000, minBitrateBps: 350000 };
+          const qualityKey = String(data?.quality || cfgRoot?.defaultQuality || 'medium').toLowerCase();
+          const profile = cfgRoot?.options?.[qualityKey] || cfgRoot?.options?.medium || fallbackProfile;
+          streamConfig = {
+            quality: qualityKey,
+            width: Number(profile.width) || fallbackProfile.width,
+            height: Number(profile.height) || fallbackProfile.height,
+            fps: Number(profile.fps) || fallbackProfile.fps,
+            maxBitrateBps: Number(profile.maxBitrateBps) || fallbackProfile.maxBitrateBps,
+            minBitrateBps: Number(profile.minBitrateBps) || fallbackProfile.minBitrateBps,
+          };
+        }
+      } catch (_) {}
+
+      const forwardPayload = streamConfig
+        ? { ...data, streamConfig }
+        : data;
+
+      socket.to(targetDeviceId).emit('remote-request', { ...forwardPayload, deviceId: targetDeviceId });
+      socket.to(targetDeviceId).emit('request-stream', { ...forwardPayload, deviceId: targetDeviceId });
       if (inputDeviceId !== targetDeviceId) {
-        socket.to(inputDeviceId).emit('remote-request', data);
-        socket.to(inputDeviceId).emit('request-stream', data);
+        socket.to(inputDeviceId).emit('remote-request', forwardPayload);
+        socket.to(inputDeviceId).emit('request-stream', forwardPayload);
       }
     });
 
