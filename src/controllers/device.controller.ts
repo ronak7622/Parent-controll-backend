@@ -1645,16 +1645,26 @@ export const confirmDeviceAppRemoved = async (targetDeviceId: string, reason: st
   }
 };
 
+const lastFcmPresenceCheckMs = new Map<string, number>();
+
 /**
- * Periodically verify devices where admin was disabled or reported pending removal:
+ * Periodically verify devices where admin was disabled, pending removal, or silent >= 2 minutes:
  * - If child app is currently connected to socket, keep app installed (do not confirm removal).
- * - If child socket is disconnected and has sent zero heartbeat/activity for >= 60 seconds,
- *   confirm app removal.
+ * - If child socket is disconnected and silent >= 60s (admin off) or >= 2m (general silent device),
+ *   validate FCM token via dryRun (0 battery/data, 0 false positives) to catch quick uninstalls.
+ * - If Device Admin is disabled and silent for >= 90s, confirm app removal.
  */
 export const processPendingAppRemovals = async () => {
   try {
+    const now = Date.now();
+    const twoMinutesAgo = new Date(now - 2 * 60 * 1000);
+
+    if (lastFcmPresenceCheckMs.size > 10000) {
+      lastFcmPresenceCheckMs.clear();
+    }
+
     // Find paired devices that are not marked removed yet,
-    // where either admin was deactivated, pending removal flag is set, or critical permissions are off.
+    // where admin/critical permissions are off OR device has been silent >= 2 minutes with an FCM token.
     const candidates = await Device.find({
       appRemoved: { $ne: true },
       isPaired: { $ne: false },
@@ -1662,13 +1672,15 @@ export const processPendingAppRemovals = async () => {
         { 'grantedPermissions.DEVICE_ADMIN': false },
         { adminDisabledPendingRemoval: true },
         { criticalPermissionsOff: true },
+        {
+          fcmToken: { $exists: true, $nin: [null, ''] },
+          lastSeenAt: { $lt: twoMinutesAgo },
+        },
       ],
     }).limit(500);
 
-    const now = Date.now();
-
     for (const dev of candidates) {
-      // If child device re-enabled Device Admin and Accessibility:
+      // If child device re-enabled Device Admin and Accessibility, clear stale warning flags
       if (dev.grantedPermissions?.DEVICE_ADMIN === true && dev.grantedPermissions?.ACCESSIBILITY === true) {
         if (dev.adminDisabledPendingRemoval || dev.criticalPermissionsOff) {
           await Device.updateOne(
@@ -1683,49 +1695,58 @@ export const processPendingAppRemovals = async () => {
             }
           );
         }
-        continue;
       }
 
       // 1. Check if child is actively connected via signaling socket
       const isSocketLive = await isChildOnline(dev.deviceId, dev.pairingCode);
       if (isSocketLive) {
-        // Child app is actively connected right now on socket.
-        // It is STILL INSTALLED.
-        // DO NOT clear adminDisabledPendingRemoval while DEVICE_ADMIN is false!
-        // Parent continues to see Critical Permissions Disabled.
+        lastFcmPresenceCheckMs.delete(dev.deviceId);
         continue;
       }
 
-      // 2. Check silence duration: how long has it been since socket disconnect or last activity?
+      // 2. Check silence duration: how long has it been since last activity?
       const lastSeenMs = dev.lastSeenAt ? new Date(dev.lastSeenAt).getTime() : 0;
       const adminOffMs = dev.adminDisabledAt ? new Date(dev.adminDisabledAt).getTime() : 0;
-      const lastActivityMs = Math.max(lastSeenMs, 0);
-      const silenceDurationSec = (now - lastActivityMs) / 1000;
+      const silenceDurationSec = (now - lastSeenMs) / 1000;
 
+      const isAdminDisabled = dev.grantedPermissions?.DEVICE_ADMIN === false || dev.adminDisabledPendingRemoval === true;
+
+      // For normal silent devices (not admin-disabled), require >= 120s silence before FCM dryRun check
+      if (!isAdminDisabled && silenceDurationSec < 120) {
+        continue;
+      }
       // If active data arrived within the last 60 seconds, wait for next periodic scan
       if (silenceDurationSec < 60) {
         continue;
       }
 
-      // 3. Proactively validate FCM token if token exists (dryRun check against Google FCM registry)
-      // If the app was uninstalled, Google FCM returns messaging/registration-token-not-registered.
+      // 3. Proactively validate FCM token (dryRun = true against Google FCM registry).
+      // If the app was uninstalled (even via quick Deactivate -> Yes), Google FCM returns
+      // messaging/registration-token-not-registered. If phone is just off/offline, returns false.
       if (dev.fcmToken) {
-        try {
-          const rawFcmToken = decryptText(dev.fcmToken, dev.deviceId);
-          const isFcmUnregistered = await validateFcmTokenUnregistered(rawFcmToken);
-          if (isFcmUnregistered) {
-            console.log(`[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED via FCM token registry check.`);
-            await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
-            continue;
-          }
-        } catch (_) {}
+        const lastChecked = lastFcmPresenceCheckMs.get(dev.deviceId) || 0;
+        const checkIntervalMs = isAdminDisabled
+          ? 60_000
+          : (silenceDurationSec < 1800 ? 120_000 : 900_000);
+        if (now - lastChecked >= checkIntervalMs) {
+          lastFcmPresenceCheckMs.set(dev.deviceId, now);
+          try {
+            const rawFcmToken = decryptText(dev.fcmToken, dev.deviceId);
+            const isFcmUnregistered = await validateFcmTokenUnregistered(rawFcmToken);
+            if (isFcmUnregistered) {
+              console.log(`[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED via FCM token registry check.`);
+              await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
+              continue;
+            }
+          } catch (_) {}
+        }
       }
 
       // 4. If DEVICE_ADMIN is false (or adminDisabledPendingRemoval is true),
       // socket is disconnected, and zero activity for >= 90 seconds -> confirm removal!
       const adminDisabledDurationSec = adminOffMs > 0 ? (now - adminOffMs) / 1000 : silenceDurationSec;
       if (
-        (dev.grantedPermissions?.DEVICE_ADMIN === false || dev.adminDisabledPendingRemoval) &&
+        isAdminDisabled &&
         (silenceDurationSec >= 90 || adminDisabledDurationSec >= 90)
       ) {
         console.log(
