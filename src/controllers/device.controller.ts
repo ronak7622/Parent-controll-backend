@@ -1509,6 +1509,11 @@ export const confirmDeviceAppRemoved = async (targetDeviceId: string, reason: st
     });
     if (!dev) return null;
 
+    // Never mark a device as "App Removed" if initial permission setup was never completed
+    if (dev.isSetupComplete !== true) {
+      return null;
+    }
+
     // If device is ALREADY confirmed removed, return it without duplicate FCM blast
     if (dev.appRemoved === true) {
       return dev;
@@ -1670,11 +1675,12 @@ export const processPendingAppRemovals = async () => {
       lastFcmPresenceCheckMs.clear();
     }
 
-    // Find paired devices that are not marked removed yet,
+    // Find paired devices that have completed initial setup and are not marked removed yet,
     // where admin/critical permissions are off OR device has been silent >= 2 minutes with an FCM token.
     const candidates = await Device.find({
       appRemoved: { $ne: true },
       isPaired: { $ne: false },
+      isSetupComplete: true,
       $or: [
         { 'grantedPermissions.DEVICE_ADMIN': false },
         { adminDisabledPendingRemoval: true },
