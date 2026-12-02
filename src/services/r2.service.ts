@@ -18,6 +18,7 @@ const s3Client = new S3Client({
 
 const isDummyKey = (): boolean => {
   return (
+    !config.r2.accountId ||
     !config.r2.accessKeyId ||
     !config.r2.secretAccessKey ||
     config.r2.accessKeyId.startsWith('your_') ||
@@ -88,7 +89,7 @@ export const uploadMediaToR2 = async (
 
   await sendPutWithRetry(command);
 
-  const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || 'https://media.childprotect.info').replace(/\/+$/, '');
+  const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || '').replace(/\/+$/, '');
   if (cdnBase && !cdnBase.startsWith('http://your_')) {
     return `${cdnBase}/${filename}`;
   }
@@ -149,7 +150,7 @@ export const generatePresignedPutUrl = async (
     });
 
     const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: expiresInSeconds });
-    const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || 'https://media.childprotect.info').replace(/\/+$/, '');
+    const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || '').replace(/\/+$/, '');
     const cdnUrl = cdnBase && !cdnBase.startsWith('http://your_')
       ? `${cdnBase}/${objectKey}`
       : `https://${config.r2.bucketName}.${config.r2.accountId}.r2.cloudflarestorage.com/${objectKey}`;
