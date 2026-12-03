@@ -715,6 +715,10 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
               if (!existingDev?.criticalPermissionsOffAt) {
                 updateSet.criticalPermissionsOffAt = new Date();
               }
+              if (perms.DEVICE_ADMIN === false) {
+                updateSet.adminDisabledPendingRemoval = true;
+                updateSet.adminDisabledAt = new Date();
+              }
             } else if (perms.ACCESSIBILITY === true && perms.DEVICE_ADMIN === true) {
               updateSet.criticalPermissionsOff = false;
               updateSet.criticalPermissionsOffAt = null;
