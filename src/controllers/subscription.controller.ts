@@ -11,7 +11,7 @@ import { StorageUsage } from '../models/StorageUsage';
 import { LiveUsage } from '../models/LiveUsage';
 import { User } from '../models/User';
 import { runPricingMigration } from '../scripts/migratePricingToWebAndApp';
-import { deleteFirebaseUser, deleteFirebaseUserByEmail } from '../services/firebaseAuth.service';
+import { deleteFirebaseUser, deleteFirebaseUserByEmail, ensureFirebaseAdminInitialized, verifyFirebaseToken } from '../services/firebaseAuth.service';
 import { getCloudflareTurnIceServers } from '../services/cloudflareTurn.service';
 import { Device } from '../models/Device';
 import { Order } from '../models/Order';
@@ -1393,8 +1393,49 @@ export const deleteAccount = async (req: Request, res: Response) => {
 
     console.warn(`[DELETE-ACCOUNT] Starting permanent data & account wipe for parent: ${parentUserId}`);
 
-    // Resolve user record to get phone number and Mongo ObjectId
+    // Resolve user record to get phone number, email, firebaseUid, and Mongo ObjectId
     const user = await User.findById(parentUserId) || ((req as any).user?.phoneNumber ? await User.findOne({ phoneNumber: (req as any).user.phoneNumber }) : null);
+
+    // Require fresh Firebase re-authentication (<= 5 min) when Firebase identity exists
+    const firebaseIdToken = String(req.body?.firebaseIdToken || req.headers['x-firebase-id-token'] || '').trim();
+    if (ensureFirebaseAdminInitialized() && (user?.firebaseUid || user?.email)) {
+      if (!firebaseIdToken) {
+        return res.status(401).json({
+          success: false,
+          code: 'REAUTH_REQUIRED',
+          message: 'Please re-authenticate to confirm account deletion.',
+        });
+      }
+      try {
+        const decoded = await verifyFirebaseToken(firebaseIdToken);
+        const uidMatches = user?.firebaseUid ? decoded.uid === user.firebaseUid : false;
+        const emailMatches = user?.email && decoded.email
+          ? decoded.email.toLowerCase().trim() === user.email.toLowerCase().trim()
+          : false;
+        if (!uidMatches && !emailMatches) {
+          return res.status(401).json({
+            success: false,
+            code: 'REAUTH_REQUIRED',
+            message: 'Verification account does not match signed-in account.',
+          });
+        }
+        const authTimeSec = Number(decoded.auth_time || 0);
+        const ageSec = Math.floor(Date.now() / 1000) - authTimeSec;
+        if (!authTimeSec || ageSec > 300) {
+          return res.status(401).json({
+            success: false,
+            code: 'REAUTH_REQUIRED',
+            message: 'Verification expired. Please re-authenticate and try again.',
+          });
+        }
+      } catch (reauthErr: any) {
+        return res.status(401).json({
+          success: false,
+          code: 'REAUTH_REQUIRED',
+          message: reauthErr?.message || 'Re-authentication failed. Please try again.',
+        });
+      }
+    }
     const userObjId = user?._id || (mongoose.isValidObjectId(parentUserId) ? new mongoose.Types.ObjectId(parentUserId) : null);
     const parentUserIds: any[] = [parentUserId];
     if (userObjId) parentUserIds.push(userObjId.toString());
@@ -1519,13 +1560,15 @@ export const deleteAccount = async (req: Request, res: Response) => {
       console.warn('[DELETE-ACCOUNT] TrialLedger preserve warning:', e?.message);
     }
     // Delete Firebase Auth identities so old credentials cannot log back in (no resurrection)
+    let matchedUserIds: string[] = [];
     try {
       const usersToDelete = await User.find({
         $or: [
           { _id: { $in: [parentUserId, userObjId].filter(Boolean) } },
           ...(phoneFilter ? [{ phoneNumber: phoneFilter }] : []),
         ],
-      }).select('firebaseUid email').lean();
+      }).select('_id firebaseUid email').lean();
+      matchedUserIds = usersToDelete.map((u: any) => u._id?.toString()).filter(Boolean) as string[];
       const fbUids = Array.from(new Set(usersToDelete.map((u: any) => u.firebaseUid).filter(Boolean))) as string[];
       const fbEmails = Array.from(new Set([user?.email, ...usersToDelete.map((u: any) => u.email)].filter(Boolean))) as string[];
       console.log('[DELETE-ACCOUNT] users found:', usersToDelete.length, '| uids count:', fbUids.length, '| emails count:', fbEmails.length);
@@ -1537,20 +1580,23 @@ export const deleteAccount = async (req: Request, res: Response) => {
       console.warn('[DELETE-ACCOUNT] Firebase user delete warning:', e?.message);
     }
 
+    const allParentUserIdsToWipe = Array.from(new Set([...uniqueParentUserIds, ...matchedUserIds]));
+
     await Promise.all([
-      Subscription.deleteMany({ parentUserId: { $in: uniqueParentUserIds } }),
-      LiveUsage.deleteMany({ parentUserId: { $in: uniqueParentUserIds } }),
-      StorageUsage.deleteMany({ parentUserId: { $in: uniqueParentUserIds } }),
-      Order.deleteMany({ parentUserId: { $in: uniqueParentUserIds } }),
+      Subscription.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
+      LiveUsage.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
+      StorageUsage.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
+      Order.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
       User.deleteMany({
         $or: [
           { _id: { $in: [parentUserId, userObjId].filter(Boolean) } },
           ...(phoneFilter ? [{ phoneNumber: phoneFilter }] : []),
         ],
       }),
-      ...uniqueParentUserIds.flatMap((uid) => [
+      ...allParentUserIdsToWipe.flatMap((uid) => [
         cacheService.set(`user_session_${uid}`, 'revoked', 365 * 86400).catch(() => {}),
         cacheService.del(`user_exists_${uid}`).catch(() => {}),
+        StorageAccountingService.invalidateCache(uid).catch(() => {}),
       ]),
     ]);
 

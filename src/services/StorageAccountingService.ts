@@ -6,6 +6,7 @@ import { Recording } from '../models/Recording';
 import { MediaCapture } from '../models/MediaCapture';
 import { CallRecording } from '../models/CallRecording';
 import { Subscription } from '../models/Subscription';
+import { User } from '../models/User';
 import { cacheService } from './cache.service';
 
 import { BrowserHistory } from '../models/BrowserHistory';
@@ -245,6 +246,16 @@ export class StorageAccountingService {
     });
 
     const grandTotal = parentTotalVideo + parentTotalAudio + parentTotalPhoto + parentTotalText + parentTotalChat;
+
+    // Never recreate an orphan StorageUsage doc if the parent User has been deleted
+    const userExists = mongoose.isValidObjectId(parentUserId)
+      ? await User.exists({ _id: parentUserId })
+      : null;
+    if (!userExists) {
+      await StorageUsage.deleteMany({ parentUserId }).catch(() => {});
+      await this.invalidateCache(parentUserId);
+      return null;
+    }
 
     const usageDoc = await StorageUsage.findOneAndUpdate(
       { parentUserId },
@@ -675,6 +686,13 @@ export class StorageAccountingService {
     if (!parentUserId) return;
     try {
       await this.invalidateCache(parentUserId);
+      const userExists = mongoose.isValidObjectId(parentUserId)
+        ? await User.exists({ _id: parentUserId })
+        : null;
+      if (!userExists) {
+        await StorageUsage.deleteMany({ parentUserId }).catch(() => {});
+        return;
+      }
       const usageDoc = await StorageUsage.findOneAndUpdate(
         { parentUserId },
         {
