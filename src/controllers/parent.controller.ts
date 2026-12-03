@@ -443,58 +443,6 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
       })
     );
 
-    if (includeAllPhotos) {
-      const kbQuery: any = {
-        deviceId,
-        $or: [
-          { screenshotUrl: { $exists: true, $nin: [null, ''] } },
-          { screenshotKey: { $exists: true, $nin: [null, ''] } },
-        ],
-      };
-      if (dateBounds) {
-        kbQuery.timestamp = { $gte: dateBounds.start, $lte: dateBounds.end };
-      }
-      const kbDocs = await KeyboardLog.find(kbQuery)
-        .sort({ timestamp: -1 })
-        .limit(fetchLimit);
-
-      const formattedKb = await Promise.all(
-        kbDocs.map(async (kb: any) => {
-          const obj = kb.toObject ? kb.toObject() : kb;
-          const rawMedia = obj.screenshotKey || obj.screenshotUrl || '';
-          const signedUrl = rawMedia ? await generatePresignedGetUrl(rawMedia, 900) : '';
-          const decKeyword = obj.matchedKeyword
-            ? (decryptDeterministic(obj.matchedKeyword, deviceId) || obj.matchedKeyword)
-            : '';
-          return {
-            _id: `kb_${obj._id}`,
-            id: `kb_${obj._id}`,
-            deviceId: obj.deviceId,
-            type: 'keyword_screenshot',
-            captureType: 'keyword_tracker',
-            sourceType: 'keyboard_log',
-            appName: obj.appName || '',
-            packageName: obj.packageName || '',
-            matchedKeyword: decKeyword,
-            title: decKeyword
-              ? `Keyword: ${decKeyword}`
-              : (obj.appName || 'Keyword Tracker'),
-            mediaUrl: signedUrl,
-            thumbnailUrl: signedUrl,
-            fileSizeBytes: obj.fileSizeBytes || 0,
-            timestamp: obj.timestamp || obj.createdAt,
-            createdAt: obj.createdAt || obj.timestamp,
-          };
-        })
-      );
-
-      const combined = [...formattedItems, ...formattedKb]
-        .sort((a: any, b: any) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
-        .slice(0, fetchLimit);
-
-      return res.json({ success: true, items: combined, captures: combined });
-    }
-
     return res.json({ success: true, items: formattedItems, captures: formattedItems });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
