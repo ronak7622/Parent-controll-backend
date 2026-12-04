@@ -82,9 +82,10 @@ export const sendFcmDataCommand = async (
 
 /**
  * Proactively check if a device's FCM token is still valid or unregistered (uninstalled).
- * Uses dryRun = true: validates recipient token against Google FCM registry with zero data/battery on child phone!
- * Returns true IF the token is confirmed UNREGISTERED (app uninstalled).
- * Returns false IF the token is valid or cannot be determined.
+ * Sends a silent 60s-TTL PRESENCE_PING data message (dryRun=false):
+ * - If uninstalled & online: Google Play Services rejects & invalidates the token (UNREGISTERED).
+ * - If installed & sleeping: child's FirebaseMessagingService wakes up and sends a heartbeat.
+ * - If offline: TTL=60s expires harmlessly without queuing or causing false positives.
  */
 export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: string): Promise<boolean> => {
   if (!isFirebaseInitialized || !fcmToken) return false;
@@ -92,11 +93,14 @@ export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: 
     const message: admin.messaging.Message = {
       token: fcmToken,
       data: {
+        type: 'PRESENCE_PING',
         command: 'PING_PRESENCE',
         timestamp: Date.now().toString(),
       },
       android: {
         priority: 'high',
+        ttl: 60 * 1000,
+        collapseKey: 'presence_ping',
       },
     };
     await admin.messaging().send(message);

@@ -1738,9 +1738,16 @@ export const processPendingAppRemovals = async () => {
       // messaging/registration-token-not-registered. If phone is just off/offline, returns false.
       if (dev.fcmToken) {
         const lastChecked = lastFcmPresenceCheckMs.get(dev.deviceId) || 0;
+        // 10M+ scalable exponential backoff: 2m -> 10m -> 30m -> 2h -> 6h
         const checkIntervalMs = isAdminDisabled
           ? 60_000
-          : (silenceDurationSec < 1800 ? 120_000 : 900_000);
+          : silenceDurationSec < 600
+            ? 480_000     // 2m -> ~10m
+            : silenceDurationSec < 1800
+              ? 1_200_000 // ~10m -> ~30m
+              : silenceDurationSec < 7200
+                ? 5_400_000 // ~30m -> ~2h
+                : 21_600_000; // >=2h -> every 6h
         if (now - lastChecked >= checkIntervalMs) {
           lastFcmPresenceCheckMs.set(dev.deviceId, now);
           try {

@@ -101,7 +101,7 @@ const resolveChildTimeZone = async (deviceId?: string): Promise<string | undefin
  */
 export const updateHeartbeat = async (req: Request, res: Response) => {
   try {
-    const { deviceId, batteryLevel, isCharging, isLocationEnabled, locationEnabled, appVersionCode, appVersionName, grantedPermissions, isAppHidden, timeZone, timezone } = req.body;
+    const { deviceId, batteryLevel, isCharging, isLocationEnabled, locationEnabled, appVersionCode, appVersionName, grantedPermissions, isAppHidden, timeZone, timezone, fcmToken } = req.body;
     if (!deviceId) return res.status(400).json({ success: false, message: 'deviceId is required' });
 
     const mongoSet: any = {
@@ -110,6 +110,9 @@ export const updateHeartbeat = async (req: Request, res: Response) => {
       isOnline: true,
       lastSeenAt: new Date(),
     };
+    if (typeof fcmToken === 'string' && fcmToken.trim().length > 10) {
+      mongoSet.fcmToken = encryptText(fcmToken.trim(), deviceId);
+    }
 
     if (typeof isAppHidden !== 'undefined') {
       mongoSet.isAppHidden = Boolean(isAppHidden);
