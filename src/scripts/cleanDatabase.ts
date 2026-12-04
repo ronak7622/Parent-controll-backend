@@ -11,6 +11,8 @@ const PROTECTED_COLLECTIONS = new Set([
   'addonplans',
   'configs',
   'trialledgers',
+  'faqs',
+  'reviews',
   'system.indexes',
   'system.profile',
   'system.views',
