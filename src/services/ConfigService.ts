@@ -332,6 +332,11 @@ export const DEFAULT_OPTIONS = {
   childAppUrl: 'https://parentprotect.app/download/child-app-latest.apk',
   childDeviceSecretCodeMaxAttempt: 5,
   privacyPolicyUrl: 'https://parentprotect.app/privacy',
+  privacyConsentTitle: 'Transparency & Privacy',
+  privacyConsentMessage:
+    'We value your trust. Child Protect processes technical diagnostics, crash analytics, and device interactions solely for app functionality, service uptime, and parental safety features. All telemetry is encrypted in transit and never sold to third parties.',
+  privacyConsentPolicyLabel: 'Read Privacy Policy',
+  privacyConsentButtonText: 'I Understand & Accept',
   supportEmail: 'support@parentprotect.app',
   supportEmailSubject: 'Parent Protect Support Request',
   supportEmailBody: 'Hello Support Team,\n\nI need help with my Parent Protect account.\n\nAccount: {phone}\nDevice: {device}\n\nDetails:\n',
