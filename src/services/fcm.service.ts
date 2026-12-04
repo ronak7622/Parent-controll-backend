@@ -14,10 +14,29 @@ const handleUnregisteredFcmToken = async (fcmToken: string, deviceId?: string) =
   try {
     const { Device } = require('../models/Device');
     const { confirmDeviceAppRemoved } = require('../controllers/device.controller');
+    const { isChildOnline } = require('../signaling/webrtc.signaling');
     const matchedDevice = deviceId
       ? await Device.findOne({ deviceId })
       : await Device.findOne({ $or: [{ fcmToken }, { fcmToken: { $regex: fcmToken.slice(-20) } }] });
-    if (matchedDevice && matchedDevice.appRemoved !== true) {
+    if (!matchedDevice) return;
+
+    // Always clear the dead/unregistered fcmToken so future commands (e.g. START_RECORDING)
+    // do not keep hitting the exact same unregistered token repeatedly.
+    await Device.updateOne({ _id: matchedDevice._id }, { $unset: { fcmToken: 1 } }).catch(() => {});
+
+    // Guard: if the child socket is live or sent a heartbeat within the last 90s,
+    // the app is clearly still installed (token was simply stale/rotated).
+    const isSocketLive = await isChildOnline(matchedDevice.deviceId, matchedDevice.pairingCode).catch(() => false);
+    const lastSeenMs = matchedDevice.lastSeenAt ? new Date(matchedDevice.lastSeenAt).getTime() : 0;
+    const isRecentlyActive = lastSeenMs > 0 && Date.now() - lastSeenMs < 90_000;
+    if (isSocketLive || isRecentlyActive) {
+      console.log(
+        `[FCM-UNREGISTERED-SKIP] Device ${matchedDevice.deviceId} is online/recently active (socket=${isSocketLive}). Cleared stale fcmToken without marking appRemoved.`
+      );
+      return;
+    }
+
+    if (matchedDevice.appRemoved !== true) {
       console.log(`[FCM-UNREGISTERED] Token for device ${matchedDevice.deviceId} is unregistered on FCM. Confirming app removal.`);
       await confirmDeviceAppRemoved(matchedDevice.deviceId, 'FCM_UNREGISTERED');
     }
