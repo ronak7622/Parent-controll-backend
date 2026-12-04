@@ -1,4 +1,15 @@
 
+const clearCorruptFcmToken = async (deviceId?: string) => {
+  if (!deviceId) return;
+  try {
+    const { Device } = require('../models/Device');
+    await Device.updateOne({ deviceId }, { $unset: { fcmToken: 1 } });
+    console.log(`[FCM-CLEAR-INVALID] Cleared invalid/corrupt fcmToken for device ${deviceId} without marking appRemoved.`);
+  } catch (err: any) {
+    console.warn('[FCM-CLEAR-INVALID-WARN]', err?.message);
+  }
+};
+
 const handleUnregisteredFcmToken = async (fcmToken: string, deviceId?: string) => {
   try {
     const { Device } = require('../models/Device');
@@ -73,8 +84,11 @@ export const sendFcmDataCommand = async (
     return true;
   } catch (error: any) {
     console.error(`[FCM-ERROR] Failed to send FCM command '${commandType}':`, error);
-    if (error?.code === 'messaging/registration-token-not-registered' || error?.code === 'messaging/invalid-registration-token') {
+    const errCode = error?.code || error?.errorInfo?.code;
+    if (errCode === 'messaging/registration-token-not-registered') {
       handleUnregisteredFcmToken(effectiveToken, deviceId).catch(() => {});
+    } else if (errCode === 'messaging/invalid-registration-token') {
+      clearCorruptFcmToken(deviceId).catch(() => {});
     }
     return false;
   }
@@ -88,7 +102,7 @@ export const sendFcmDataCommand = async (
  * - If offline: TTL=60s expires harmlessly without queuing or causing false positives.
  */
 export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: string): Promise<boolean> => {
-  if (!isFirebaseInitialized || !fcmToken) return false;
+  if (!isFirebaseInitialized || !fcmToken || fcmToken.trim().length < 20) return false;
   try {
     const message: admin.messaging.Message = {
       token: fcmToken,
@@ -106,14 +120,16 @@ export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: 
     await admin.messaging().send(message);
     return false;
   } catch (error: any) {
-    const isUnregistered =
-      error?.code === 'messaging/registration-token-not-registered' ||
-      error?.code === 'messaging/invalid-registration-token' ||
-      error?.errorInfo?.code === 'messaging/registration-token-not-registered';
-    if (isUnregistered) {
+    const errCode = error?.code || error?.errorInfo?.code;
+    if (errCode === 'messaging/registration-token-not-registered') {
       console.log(`[FCM-VALIDATE] Token ${fcmToken.substring(0, 10)}... confirmed UNREGISTERED by Google FCM.`);
       await handleUnregisteredFcmToken(fcmToken, deviceId).catch(() => {});
       return true;
+    }
+    if (errCode === 'messaging/invalid-registration-token') {
+      console.warn(`[FCM-VALIDATE] Token for device ${deviceId || 'unknown'} is malformed (invalid-registration-token). Clearing without marking appRemoved.`);
+      await clearCorruptFcmToken(deviceId).catch(() => {});
+      return false;
     }
     return false;
   }
