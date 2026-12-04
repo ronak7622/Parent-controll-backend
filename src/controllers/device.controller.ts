@@ -136,7 +136,21 @@ export const checkPairingStatus = async (req: any, res: Response) => {
       const brand = targetDevice.deviceBrand || '';
       const model = targetDevice.deviceModel || '';
       const modelName = `${brand} ${model}`.trim();
-      const devName = targetDevice.deviceName && targetDevice.deviceName !== 'Child Device' ? targetDevice.deviceName : (modelName.length > 0 ? modelName : 'Child Device');
+      const devName = targetDevice.deviceName && targetDevice.deviceName !== 'Child Device' && targetDevice.deviceName !== 'Unknown Device'
+        ? targetDevice.deviceName
+        : (modelName.length > 0 ? modelName : 'Child Device');
+
+      const plainSecret = targetDevice.secretCode
+        ? (decryptDeterministic(targetDevice.secretCode, targetDevice.deviceId) || targetDevice.secretCode)
+        : '';
+      const cleanSecret = plainSecret.startsWith('scrypt:') ? '' : plainSecret;
+      const gp = targetDevice.grantedPermissions || {};
+      const isAppHiddenVal = typeof gp.HIDE_APP !== 'undefined'
+        ? Boolean(gp.HIDE_APP)
+        : (typeof gp.isAppHidden !== 'undefined' ? Boolean(gp.isAppHidden) : (targetDevice.isAppHidden ?? true));
+      const secureAppVal = typeof gp.SECURE_OUR_APP !== 'undefined'
+        ? Boolean(gp.SECURE_OUR_APP)
+        : (typeof gp.secureOurChildApp !== 'undefined' ? Boolean(gp.secureOurChildApp) : (targetDevice.secureOurChildApp ?? true));
 
       const deviceToken = jwt.sign(
         { deviceId: targetDevice.deviceId, kind: 'device' },
@@ -153,8 +167,11 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         deviceName: devName,
         deviceBrand: brand,
         deviceModel: model,
+        secretCode: cleanSecret,
+        secureOurChildApp: secureAppVal,
+        isAppHidden: isAppHiddenVal,
         parentUid: targetDevice.parentUserId ? targetDevice.parentUserId.toString() : 'parent',
-        grantedPermissions: targetDevice.grantedPermissions || {},
+        grantedPermissions: gp,
       });
     }
 
@@ -193,7 +210,19 @@ export const completeChildSetup = async (req: any, res: Response) => {
     if (initialDevice.pairingCode) queryFilters.push({ pairingCode: initialDevice.pairingCode });
     if (initialDevice.deviceId) queryFilters.push({ deviceId: initialDevice.deviceId });
 
-    const updateFields: any = { isSetupComplete: true, isPaired: true, appRemoved: false, appRemovedAt: null, appRemovedNotifiedAt: null };
+    const updateFields: any = {
+      isSetupComplete: true,
+      reconnectSetupPending: false,
+      isPaired: true,
+      appRemoved: false,
+      appRemovedAt: null,
+      appRemovedNotifiedAt: null,
+      adminDisabledPendingRemoval: false,
+      adminDisabledAt: null,
+      criticalPermissionsOff: false,
+      criticalPermissionsOffAt: null,
+      criticalPermissionsNotifiedAt: null,
+    };
     const effectiveDevId = targetId || initialDevice.deviceId;
     if (secretCode) {
       updateFields.secretCode = encryptDeterministic(String(secretCode).trim(), effectiveDevId);
@@ -283,7 +312,7 @@ export const checkSetupStatus = async (req: any, res: Response) => {
     });
 
     if (devices && devices.length > 0) {
-      const isComplete = devices.some(d => d.isSetupComplete === true);
+      const isComplete = devices.some(d => d.isSetupComplete === true && !d.reconnectSetupPending);
       const isPaired = devices.some(d => d.isPaired === true);
       const targetDevice = devices.find(d => d.deviceId && !d.deviceId.startsWith('session_')) || devices[0];
 
@@ -513,20 +542,29 @@ export const pairChildDevice = async (req: any, res: Response) => {
       device.deviceName = finalDevName;
     }
 
+    const wasSetupComplete = device.isSetupComplete === true;
     device.isPaired = true;
-    device.isSetupComplete = false;
     device.isOnline = true;
     device.lastSeenAt = new Date();
-    // Reconnect restores the device: clear appRemoved flags immediately!
-    device.appRemoved = false;
-    device.appRemovedAt = null;
-    device.appRemovedNotifiedAt = null;
-    device.adminDisabledPendingRemoval = false;
-    device.adminDisabledAt = null;
-    device.grantedPermissions = {};
-    device.criticalPermissionsOff = false;
-    device.criticalPermissionsOffAt = null;
-    device.criticalPermissionsNotifiedAt = null;
+
+    if (wasSetupComplete) {
+      // Preserve isSetupComplete, appRemoved, and criticalPermissionsOff if user exits mid-way during reconnect.
+      // completeChildSetup will clear reconnectSetupPending, appRemoved, and criticalPermissionsOff once setup finishes.
+      device.isSetupComplete = true;
+      device.reconnectSetupPending = true;
+    } else {
+      device.isSetupComplete = false;
+      device.reconnectSetupPending = false;
+      device.appRemoved = false;
+      device.appRemovedAt = null;
+      device.appRemovedNotifiedAt = null;
+      device.adminDisabledPendingRemoval = false;
+      device.adminDisabledAt = null;
+      device.grantedPermissions = {};
+      device.criticalPermissionsOff = false;
+      device.criticalPermissionsOffAt = null;
+      device.criticalPermissionsNotifiedAt = null;
+    }
 
     if (typeof appVersionCode !== 'undefined') device.appVersionCode = Number(appVersionCode) || 0;
     if (typeof appVersionName !== 'undefined') device.appVersionName = String(appVersionName).trim();

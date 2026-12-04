@@ -11,6 +11,7 @@ export interface IDevice extends Document {
   pairingCode?: string;
   isPaired: boolean;
   isSetupComplete: boolean;
+  reconnectSetupPending?: boolean;
   grantedPermissions?: Record<string, boolean>;
   batteryLevel: number;
   isCharging: boolean;
@@ -166,6 +167,7 @@ const DeviceSchema = new Schema<IDevice>(
     pairingCode: { type: String },
     isPaired: { type: Boolean, default: false },
     isSetupComplete: { type: Boolean, default: false },
+    reconnectSetupPending: { type: Boolean, default: false },
     grantedPermissions: { type: Schema.Types.Mixed, default: {} },
     batteryLevel: { type: Number, default: 100 },
     isCharging: { type: Boolean, default: false },
