@@ -3321,12 +3321,13 @@ export const getLocationHistory = async (req: AuthRequest, res: Response) => {
 
     const decryptedLogs = logs.map((log) => {
       const obj = log.toObject();
-      const decLat = decryptText(String(obj.latitude), deviceId);
-      const decLng = decryptText(String(obj.longitude), deviceId);
+      const keyDevId = obj.deviceId || targetDeviceId;
+      const decLat = decryptText(String(obj.latitude), keyDevId);
+      const decLng = decryptText(String(obj.longitude), keyDevId);
       obj.latitude = parseFloat(decLat) || 0;
       obj.longitude = parseFloat(decLng) || 0;
-      obj.locationName = decryptText(obj.locationName, deviceId);
-      obj.locationAddress = decryptText(obj.locationAddress, deviceId);
+      obj.locationName = decryptText(obj.locationName, keyDevId);
+      obj.locationAddress = decryptText(obj.locationAddress, keyDevId);
       return obj;
     });
 
@@ -3335,11 +3336,11 @@ export const getLocationHistory = async (req: AuthRequest, res: Response) => {
     let decryptedLastLoc: any = null;
     if (dev?.lastLocation) {
       const ll = { ...dev.lastLocation };
-      const decLat = decryptText(String(ll.latitude), deviceId);
-      const decLng = decryptText(String(ll.longitude), deviceId);
+      const decLat = decryptText(String(ll.latitude), targetDeviceId);
+      const decLng = decryptText(String(ll.longitude), targetDeviceId);
       ll.latitude = parseFloat(decLat) || 0;
       ll.longitude = parseFloat(decLng) || 0;
-      ll.address = decryptText(ll.address, deviceId);
+      ll.address = decryptText(ll.address, targetDeviceId);
       decryptedLastLoc = ll;
     }
 
@@ -3374,21 +3375,30 @@ export const getLiveLocation = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
 
-    const dev = await Device.findOne({ deviceId }).select('lastLocation lastLocationSyncTime isOnline batteryLevel deviceName lastSeenAt');
-    const latestLog = await LocationLog.findOne({ deviceId }).sort({ timestamp: -1 });
+    let targetDeviceId = deviceId;
+    if (mongoose.isValidObjectId(deviceId)) {
+      const resolved = await Device.findById(deviceId).select('deviceId');
+      if (resolved?.deviceId) {
+        targetDeviceId = resolved.deviceId;
+      }
+    }
+
+    const dev = await Device.findOne({ $or: [{ deviceId }, { deviceId: targetDeviceId }] }).select('lastLocation lastLocationSyncTime isOnline batteryLevel deviceName lastSeenAt');
+    const latestLog = await LocationLog.findOne({ $or: [{ deviceId }, { deviceId: targetDeviceId }] }).sort({ timestamp: -1 });
 
     let liveData: any = null;
     if (dev?.lastLocation) {
       const ll = { ...dev.lastLocation };
-      const decLat = decryptText(String(ll.latitude), deviceId);
-      const decLng = decryptText(String(ll.longitude), deviceId);
+      const decLat = decryptText(String(ll.latitude), targetDeviceId);
+      const decLng = decryptText(String(ll.longitude), targetDeviceId);
       ll.latitude = parseFloat(decLat) || 0;
       ll.longitude = parseFloat(decLng) || 0;
-      ll.address = decryptText(ll.address, deviceId);
+      ll.address = decryptText(ll.address, targetDeviceId);
       liveData = ll;
     } else if (latestLog) {
-      const decLat = decryptText(String(latestLog.latitude), deviceId);
-      const decLng = decryptText(String(latestLog.longitude), deviceId);
+      const keyDevId = latestLog.deviceId || targetDeviceId;
+      const decLat = decryptText(String(latestLog.latitude), keyDevId);
+      const decLng = decryptText(String(latestLog.longitude), keyDevId);
       liveData = {
         latitude: parseFloat(decLat) || 0,
         longitude: parseFloat(decLng) || 0,
@@ -3396,7 +3406,7 @@ export const getLiveLocation = async (req: AuthRequest, res: Response) => {
         speed: latestLog.speed,
         heading: latestLog.heading,
         accuracy: latestLog.accuracy,
-        address: decryptText(latestLog.locationAddress || latestLog.locationName, deviceId),
+        address: decryptText(latestLog.locationAddress || latestLog.locationName, keyDevId),
         activityType: latestLog.activityType,
         isMoving: latestLog.isMoving,
         updatedAt: latestLog.timestamp,

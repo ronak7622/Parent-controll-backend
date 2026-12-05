@@ -345,7 +345,6 @@ export class StorageAccountingService {
           f.$or = [
             { createdAt: { $gte: bounds.start, $lte: bounds.end } },
             { timestamp: { $gte: bounds.start, $lte: bounds.end } },
-            { date: { $gte: bounds.start, $lte: bounds.end } },
             { startTime: { $gte: bounds.start, $lte: bounds.end } },
             { recordedAt: { $gte: bounds.start, $lte: bounds.end } },
           ];
@@ -534,7 +533,6 @@ export class StorageAccountingService {
           f.$or = [
             { createdAt: { $gte: bounds.start, $lte: bounds.end } },
             { timestamp: { $gte: bounds.start, $lte: bounds.end } },
-            { date: { $gte: bounds.start, $lte: bounds.end } },
             { startTime: { $gte: bounds.start, $lte: bounds.end } },
             { recordedAt: { $gte: bounds.start, $lte: bounds.end } },
           ];

@@ -43,6 +43,15 @@ const processSubscriptionJobs = async () => {
   }
 
   // -----------------------------------------------------------------
+  // 1b. SCHEDULED AUTO-DELETE PURGE (Honors per-device retention & categories)
+  // -----------------------------------------------------------------
+  try {
+    await SubscriptionJob.processAutoDeleteSettings();
+  } catch (err: any) {
+    console.error(`[AUTO-DELETE-SCAN-ERROR] ${err?.message}`);
+  }
+
+  // -----------------------------------------------------------------
   // 2. SCHEDULED BATCH FCM NOTIFICATIONS (Expiring Soon & Storage Alerts)
   // Ensures notifications arrive even when parent app is killed / closed!
   // -----------------------------------------------------------------

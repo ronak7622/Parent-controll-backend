@@ -176,7 +176,10 @@ export class StorageDeleteService {
 
         const retentionMinutes = dev.autoDeleteMinutes || (dev.autoDeleteDays ? dev.autoDeleteDays * 1440 : (user.autoDeleteMinutes || (user.autoDeleteDays ? user.autoDeleteDays * 1440 : 10080)));
         const cutoffDate = new Date(Date.now() - retentionMinutes * 60 * 1000);
-        const categories = (dev.autoDeleteCategories && dev.autoDeleteCategories.length > 0) ? dev.autoDeleteCategories : (user.autoDeleteCategories || ['all']);
+        const categories = Array.isArray(dev.autoDeleteCategories)
+          ? dev.autoDeleteCategories
+          : (Array.isArray(user.autoDeleteCategories) ? user.autoDeleteCategories : ['all']);
+        if (categories.length === 0) continue;
         const isAll = categories.includes('all');
         const devId = dev.deviceId;
 
@@ -186,7 +189,6 @@ export class StorageDeleteService {
             { timestamp: { $lte: cutoffDate } },
             { startedAt: { $lte: cutoffDate } },
             { startTime: { $lte: cutoffDate } },
-            { date: { $lte: cutoffDate } },
           ],
         };
 
