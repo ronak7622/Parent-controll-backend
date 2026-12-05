@@ -207,29 +207,58 @@ export const deleteBrowserHistoryBatch = async (req: AuthRequest, res: Response)
 };
 
 /**
- * Delete Browser History records for a device (optionally filtered by date)
+ * Delete Browser History records for a device (optionally filtered by date and tab: 'history' | 'search')
  */
 export const deleteBrowserHistoryForDevice = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date } = req.query;
+    const { date, tab } = req.query;
+    const cleanDate = typeof date === 'string' && date.trim() && date !== 'all' ? date.trim() : '';
     const query: any = { deviceId };
-    if (date) {
-      const bounds = getDayBounds(date as string, resolveTzOffsetMinutes(req));
+    if (cleanDate) {
+      const bounds = getDayBounds(cleanDate, resolveTzOffsetMinutes(req));
       if (bounds) {
         query.timestamp = { $gte: bounds.start, $lte: bounds.end };
       }
     }
 
-    const result = await BrowserHistory.deleteMany(query);
-
-    if (date) {
-      await Device.updateMany({ deviceId }, { $addToSet: { clearedBrowserDates: date as string } });
+    let result: { deletedCount: number };
+    if (tab === 'search' || tab === 'history') {
+      const docs = await BrowserHistory.find(query).select('_id url');
+      const isSearchUrl = (rawUrl: string) => {
+        const u = (rawUrl || '').toLowerCase();
+        return (
+          u.includes('google.com/search') ||
+          u.includes('bing.com/search') ||
+          u.includes('duckduckgo.com/?q=') ||
+          u.includes('search.yahoo.com') ||
+          u.includes('ecosia.org/search')
+        );
+      };
+      const idsToDelete = docs
+        .filter((d: any) => {
+          const decUrl = decryptText(d.url, deviceId);
+          const isSearch = isSearchUrl(decUrl);
+          return tab === 'search' ? isSearch : !isSearch;
+        })
+        .map((d: any) => d._id);
+      result = idsToDelete.length > 0
+        ? await BrowserHistory.deleteMany({ _id: { $in: idsToDelete } })
+        : { deletedCount: 0 };
     } else {
-      await Device.updateMany({ deviceId }, { $set: { lastBrowserClearedAt: new Date(), clearedBrowserDates: [] } });
+      result = await BrowserHistory.deleteMany(query);
     }
 
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    if (!tab) {
+      if (cleanDate) {
+        await Device.updateMany({ deviceId }, { $addToSet: { clearedBrowserDates: cleanDate } });
+      } else {
+        await Device.updateMany({ deviceId }, { $set: { lastBrowserClearedAt: new Date(), clearedBrowserDates: [] } });
+      }
+    }
+
+    const freedBytes = (result.deletedCount || 0) * 350;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -320,11 +349,23 @@ export const deleteYouTubeSessionsForDevice = async (req: AuthRequest, res: Resp
   try {
     const { deviceId } = req.params;
     const { date } = req.query;
+    const cleanDate = typeof date === 'string' && date.trim() && date !== 'all' ? date.trim() : '';
     const query: any = { deviceId };
-    if (date) query.date = date as string;
+    if (cleanDate) {
+      const bounds = getDayBounds(cleanDate, resolveTzOffsetMinutes(req));
+      if (bounds) {
+        query.$or = [
+          { startTime: { $gte: bounds.start, $lte: bounds.end } },
+          { date: cleanDate },
+        ];
+      } else {
+        query.date = cleanDate;
+      }
+    }
 
     const result = await YouTubeSession.deleteMany(query);
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 300;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -366,7 +407,8 @@ export const deleteYouTubeHistoryForDevice = async (req: AuthRequest, res: Respo
       await Device.updateMany({ deviceId }, { $set: { lastYoutubeClearedAt: new Date(), clearedYoutubeDates: [] } });
     }
 
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 300;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -522,7 +564,7 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
       if (parentUserId && freed > 0) {
         StorageAccountingService.updateStorage(parentUserId, deviceId, 'photo', -Math.abs(freed)).catch(() => {});
       }
-      return res.json({ success: true, deletedCount: 1 });
+      return res.json({ success: true, deletedCount: 1, freedBytes: freed, bytesFreed: freed });
     }
 
     const PHOTO_TYPES = ['screenshot', 'front_photo', 'back_photo', 'photo', 'manual_photo'];
@@ -596,7 +638,7 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
       StorageAccountingService.updateStorage(parentUserId, deviceId, 'photo', -Math.abs(totalBytes)).catch(() => {});
     }
 
-    return res.json({ success: true, deletedCount });
+    return res.json({ success: true, deletedCount, freedBytes: totalBytes, bytesFreed: totalBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -1607,6 +1649,7 @@ export const deleteContact = async (req: AuthRequest, res: Response) => {
 
     const deletedNumber = contact.phoneNumber;
     const contactId = contact._id;
+    const freedBytes = 250 + ((contact as any).photoFileSizeBytes || 0);
 
     // Delete contact record only. DO NOT delete CallLog records!
     if ((contact as any).photoKey) {
@@ -1626,6 +1669,8 @@ export const deleteContact = async (req: AuthRequest, res: Response) => {
     return res.json({
       success: true,
       message: 'Contact deleted successfully. Historical call logs preserved.',
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2052,7 +2097,7 @@ export const deleteCallRecording = async (req: AuthRequest, res: Response) => {
       StorageAccountingService.updateStorage(parentUserId, deviceId, 'audio', -Math.abs(bytes)).catch(() => {});
     }
 
-    return res.json({ success: true, message: 'Call recording deleted successfully' });
+    return res.json({ success: true, message: 'Call recording deleted successfully', freedBytes: bytes, bytesFreed: bytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -2099,6 +2144,7 @@ export const deleteCallRecordingsForDay = async (req: AuthRequest, res: Response
     }
 
     const docs = await CallRecording.find(query).select('_id mediaUrl audioUrl fileSizeBytes deviceId');
+    let totalBytes = 0;
     if (docs.length > 0) {
       const mediaUrls = docs.map((d: any) => d.mediaUrl || d.audioUrl || '').filter(Boolean);
       if (mediaUrls.length > 0) {
@@ -2106,7 +2152,7 @@ export const deleteCallRecordingsForDay = async (req: AuthRequest, res: Response
           console.warn('[CALL-REC-DAY-DELETE-R2-ERROR]', err?.message)
         );
       }
-      const totalBytes = docs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
+      totalBytes = docs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
       const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
       if (parentUserId && totalBytes > 0) {
         StorageAccountingService.updateStorage(parentUserId, deviceId, 'audio', -Math.abs(totalBytes)).catch(() => {});
@@ -2118,6 +2164,8 @@ export const deleteCallRecordingsForDay = async (req: AuthRequest, res: Response
       success: true,
       message: `Deleted ${result.deletedCount} call recordings for ${date}`,
       deletedCount: result.deletedCount,
+      freedBytes: totalBytes,
+      bytesFreed: totalBytes,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2155,6 +2203,7 @@ export const deleteAllCallRecordings = async (req: AuthRequest, res: Response) =
     }
 
     const docs = await CallRecording.find(query).select('_id mediaUrl audioUrl fileSizeBytes deviceId');
+    let totalBytes = 0;
     if (docs.length > 0) {
       const mediaUrls = docs.map((d: any) => d.mediaUrl || d.audioUrl || '').filter(Boolean);
       if (mediaUrls.length > 0) {
@@ -2162,7 +2211,7 @@ export const deleteAllCallRecordings = async (req: AuthRequest, res: Response) =
           console.warn('[CALL-REC-ALL-DELETE-R2-ERROR]', err?.message)
         );
       }
-      const totalBytes = docs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
+      totalBytes = docs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
       const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
       if (parentUserId && totalBytes > 0) {
         StorageAccountingService.updateStorage(parentUserId, deviceId, 'audio', -Math.abs(totalBytes)).catch(() => {});
@@ -2174,6 +2223,8 @@ export const deleteAllCallRecordings = async (req: AuthRequest, res: Response) =
       success: true,
       message: `Deleted ${result.deletedCount} call recordings`,
       deletedCount: result.deletedCount,
+      freedBytes: totalBytes,
+      bytesFreed: totalBytes,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2576,10 +2627,13 @@ export const deleteAppUsageForDevice = async (req: AuthRequest, res: Response) =
       AppUsage.deleteMany(query),
     ]);
 
+    const freedBytes = ((sessionResult.deletedCount || 0) + (usageResult.deletedCount || 0)) * 250;
     return res.json({
       success: true,
       deletedSessions: sessionResult.deletedCount,
       deletedUsageRecords: usageResult.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2734,10 +2788,13 @@ export const deleteSelectedDayCallLogs = async (req: AuthRequest, res: Response)
       { $addToSet: { clearedCallLogDates: date as string } }
     );
 
+    const freedBytes = (result.deletedCount || 0) * 250;
     return res.json({
       success: true,
       message: `Deleted ${result.deletedCount} call logs for ${date}`,
       deletedCount: result.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2777,10 +2834,13 @@ export const deleteAllCallLogs = async (req: AuthRequest, res: Response) => {
       }
     }
 
+    const freedBytes = (result.deletedCount || 0) * 250;
     return res.json({
       success: true,
       message: `Deleted all ${result.deletedCount} call logs for device`,
       deletedCount: result.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -3228,13 +3288,15 @@ export const deleteNotificationsForDay = async (req: AuthRequest, res: Response)
     const withImg = await ChildNotification.find({
       ...filter,
       imageKey: { $exists: true, $nin: [null, ''] },
-    }).select('imageKey').lean();
+    }).select('imageKey imageFileSizeBytes').lean();
     const imgKeys = withImg.map((d: any) => d.imageKey).filter(Boolean);
+    const imgBytes = withImg.reduce((acc: number, d: any) => acc + ((d as any).imageFileSizeBytes || 0), 0);
     if (imgKeys.length > 0) {
       bulkDeleteMediaFromR2(imgKeys).catch(() => {});
     }
     const result = await ChildNotification.deleteMany(filter);
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 400 + imgBytes;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3250,13 +3312,15 @@ export const deleteAllNotificationsForApp = async (req: AuthRequest, res: Respon
     const withImg = await ChildNotification.find({
       ...query,
       imageKey: { $exists: true, $nin: [null, ''] },
-    }).select('imageKey').lean();
+    }).select('imageKey imageFileSizeBytes').lean();
     const imgKeys = withImg.map((d: any) => d.imageKey).filter(Boolean);
+    const imgBytes = withImg.reduce((acc: number, d: any) => acc + ((d as any).imageFileSizeBytes || 0), 0);
     if (imgKeys.length > 0) {
       bulkDeleteMediaFromR2(imgKeys).catch(() => {});
     }
     const result = await ChildNotification.deleteMany(query);
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 400 + imgBytes;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3457,7 +3521,8 @@ export const deleteLocationHistoryForDay = async (req: AuthRequest, res: Respons
     );
 
     const result = await LocationLog.deleteMany({ deviceId, ...dateFilter });
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 200;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3470,7 +3535,8 @@ export const deleteAllLocationHistory = async (req: AuthRequest, res: Response) 
   try {
     const { deviceId } = req.params;
     const result = await LocationLog.deleteMany({ deviceId });
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 200;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3609,14 +3675,26 @@ export const getDrivingHistory = async (req: AuthRequest, res: Response) => {
 export const deleteDrivingHistoryForDay = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date } = req.query;
+    const date = (req.query.date as string) || (req.body?.date as string);
 
     if (!date) {
       return res.status(400).json({ success: false, message: 'date query parameter is required' });
     }
 
-    const result = await DrivingTrip.deleteMany({ deviceId, date: date as string });
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const bounds = getDayBounds(date, resolveTzOffsetMinutes(req));
+    const query: any = bounds
+      ? {
+          deviceId,
+          $or: [
+            { date },
+            { startTime: { $gte: bounds.start, $lte: bounds.end } },
+          ],
+        }
+      : { deviceId, date };
+
+    const result = await DrivingTrip.deleteMany(query);
+    const freedBytes = (result.deletedCount || 0) * 500;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3629,7 +3707,8 @@ export const deleteAllDrivingHistory = async (req: AuthRequest, res: Response) =
   try {
     const { deviceId } = req.params;
     const result = await DrivingTrip.deleteMany({ deviceId });
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 500;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3841,11 +3920,11 @@ export const deleteKeyboardHistoryForDay = async (req: AuthRequest, res: Respons
     const kbDocs = await KeyboardLog.find({ deviceId, ...dateFilter, screenshotUrl: { $exists: true, $nin: [null, ''] } }).select('_id screenshotUrl fileSizeBytes');
     const result = await KeyboardLog.deleteMany({ deviceId, ...dateFilter });
     const kbUrls = kbDocs.map((d: any) => d.screenshotUrl).filter(Boolean);
-    const freedBytes = kbDocs.reduce((acc: number, d: any) => acc + (d.fileSizeBytes || 0), 0);
+    const freedBytes = kbDocs.reduce((acc: number, d: any) => acc + (d.fileSizeBytes || 0), 0) + (result.deletedCount || 0) * 250;
     if (kbUrls.length > 0) {
       bulkDeleteMediaFromR2(Array.from(new Set(kbUrls))).catch((err) => console.warn('[KEYBOARD-DELETE-R2-ERROR]', err?.message));
     }
-    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes });
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -3861,11 +3940,11 @@ export const deleteAllKeyboardHistory = async (req: AuthRequest, res: Response) 
     const kbDocs = await KeyboardLog.find({ deviceId, screenshotUrl: { $exists: true, $nin: [null, ''] } }).select('_id screenshotUrl fileSizeBytes');
     const result = await KeyboardLog.deleteMany({ deviceId });
     const kbUrls = kbDocs.map((d: any) => d.screenshotUrl).filter(Boolean);
-    const freedBytes = kbDocs.reduce((acc: number, d: any) => acc + (d.fileSizeBytes || 0), 0);
+    const freedBytes = kbDocs.reduce((acc: number, d: any) => acc + (d.fileSizeBytes || 0), 0) + (result.deletedCount || 0) * 250;
     if (kbUrls.length > 0) {
       bulkDeleteMediaFromR2(Array.from(new Set(kbUrls))).catch((err) => console.warn('[KEYBOARD-DELETE-ALL-R2-ERROR]', err?.message));
     }
-    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes });
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -4058,7 +4137,8 @@ export const deleteChatThread = async (req: AuthRequest, res: Response) => {
     if (packageName) query.packageName = packageName as string;
 
     const result = await ChatMessage.deleteMany(query);
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 300;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -4094,7 +4174,8 @@ export const deleteChatMessagesForDay = async (req: AuthRequest, res: Response) 
     if (parentId && result.deletedCount > 0) {
       await StorageAccountingService.updateStorage(parentId, deviceId, 'chat', -(result.deletedCount * 300));
     }
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 300;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -4118,7 +4199,8 @@ export const deleteAllChatMessages = async (req: AuthRequest, res: Response) => 
     if (parentId && result.deletedCount > 0) {
       await StorageAccountingService.updateStorage(parentId, deviceId, 'chat', -(result.deletedCount * 300));
     }
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 300;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }

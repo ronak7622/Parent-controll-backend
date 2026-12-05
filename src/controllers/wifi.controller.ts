@@ -321,10 +321,13 @@ export const deleteWifiHistoryForDay = async (req: Request, res: Response) => {
       ]
     });
 
+    const freedBytes = (result.deletedCount || 0) * 200;
     return res.status(200).json({
       success: true,
       message: `Deleted ${result.deletedCount} Wi-Fi logs for date: ${date}`,
       deletedCount: result.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     console.error('[WIFI-LOG] Delete day error:', error);
@@ -339,10 +342,13 @@ export const deleteWifiHistoryAll = async (req: Request, res: Response) => {
 
     const result = await WifiLog.deleteMany({ deviceId });
 
+    const freedBytes = (result.deletedCount || 0) * 200;
     return res.status(200).json({
       success: true,
       message: `Deleted all ${result.deletedCount} Wi-Fi logs for device`,
       deletedCount: result.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     console.error('[WIFI-LOG] Delete all error:', error);

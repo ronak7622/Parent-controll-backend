@@ -386,7 +386,11 @@ export const deleteMessagesForDevice = async (req: AuthRequest, res: Response) =
     const { deviceId } = req.params;
     const { address, date } = req.query;
     const query: any = { deviceId };
-    if (address) query.address = address;
+    if (address) {
+      const addrStr = String(address).trim();
+      const encAddr = encryptDeterministic(addrStr, deviceId);
+      query.address = encAddr && encAddr !== addrStr ? { $in: [addrStr, encAddr] } : addrStr;
+    }
 
     if (date && typeof date === 'string') {
       const bounds = getDayBounds(date, resolveTzOffsetMinutes(req));
@@ -415,19 +419,21 @@ export const deleteMessagesForDevice = async (req: AuthRequest, res: Response) =
         { imageKey: { $exists: true, $nin: [null, ''] } },
         { contactPhotoKey: { $exists: true, $nin: [null, ''] } },
       ],
-    }).select('imageKey contactPhotoKey');
+    }).select('imageKey contactPhotoKey imageFileSizeBytes contactPhotoFileSizeBytes');
     const keysToDelete: string[] = [];
+    let mediaBytes = 0;
     for (const m of msgsWithMedia) {
       if (m.imageKey) keysToDelete.push(m.imageKey);
       if (m.contactPhotoKey) keysToDelete.push(m.contactPhotoKey);
+      mediaBytes += ((m as any).imageFileSizeBytes || 0) + ((m as any).contactPhotoFileSizeBytes || 0);
     }
     if (keysToDelete.length > 0) {
       bulkDeleteMediaFromR2(keysToDelete).catch((e) => console.warn('[MSG-DELETE-ALL-R2] Error:', e.message));
     }
 
     const result = await ChildMessage.deleteMany(query);
-    return res.json({ success: true, deletedCount: result.deletedCount });
-    return res.json({ success: true, deletedCount: result.deletedCount });
+    const freedBytes = (result.deletedCount || 0) * 300 + mediaBytes;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }

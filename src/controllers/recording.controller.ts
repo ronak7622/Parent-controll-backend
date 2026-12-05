@@ -483,11 +483,11 @@ export const deleteRecordings = async (req: Request, res: Response) => {
     // Shared helper: fully remove a set of recordings matching `query`.
     // Frees R2 media, decrements the parent storage counter, writes tombstones
     // (so a late child re-upload cannot resurrect them), then deletes the docs.
-    const purge = async (query: Record<string, any>): Promise<number> => {
+    const purge = async (query: Record<string, any>): Promise<{ count: number; freedBytes: number }> => {
       const docs = await Recording.find(query).select(
         '_id sessionId deviceId recordingType mediaUrl thumbnailUrl fileSizeBytes'
       );
-      if (docs.length === 0) return 0;
+      if (docs.length === 0) return { count: 0, freedBytes: 0 };
 
       // 1. Tombstones (idempotent; ignore duplicate-key races)
       try {
@@ -529,19 +529,19 @@ export const deleteRecordings = async (req: Request, res: Response) => {
           StorageAccountingService.updateStorage(parentUserId, deviceId, 'audio', -Math.abs(audioBytes)).catch(() => {});
       }
 
-      return result.deletedCount || docs.length;
+      return { count: result.deletedCount || docs.length, freedBytes: videoBytes + audioBytes };
     };
 
     if (recordingId) {
-      const count = await purge({ _id: recordingId, deviceId });
-      return res.json({ success: true, count, message: 'Recording deleted successfully' });
+      const { count, freedBytes } = await purge({ _id: recordingId, deviceId });
+      return res.json({ success: true, count, freedBytes, bytesFreed: freedBytes, message: 'Recording deleted successfully' });
     }
 
     if (deleteAll) {
       const deleteQuery: any = { deviceId };
       if (type) deleteQuery.recordingType = type;
-      const count = await purge(deleteQuery);
-      return res.json({ success: true, count, message: 'All history deleted successfully' });
+      const { count, freedBytes } = await purge(deleteQuery);
+      return res.json({ success: true, count, freedBytes, bytesFreed: freedBytes, message: 'All history deleted successfully' });
     }
 
     if (date) {
@@ -555,8 +555,8 @@ export const deleteRecordings = async (req: Request, res: Response) => {
       };
       if (type) deleteQuery.recordingType = type;
 
-      const count = await purge(deleteQuery);
-      return res.json({ success: true, count, message: `History for ${date} deleted successfully` });
+      const { count, freedBytes } = await purge(deleteQuery);
+      return res.json({ success: true, count, freedBytes, bytesFreed: freedBytes, message: `History for ${date} deleted successfully` });
     }
 
     return res.status(400).json({ success: false, message: 'Invalid deletion parameters' });

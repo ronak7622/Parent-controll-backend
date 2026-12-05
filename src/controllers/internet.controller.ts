@@ -327,10 +327,13 @@ export const deleteInternetHistoryDay = async (req: Request, res: Response) => {
       ]
     });
 
+    const freedBytes = (result.deletedCount || 0) * 350;
     return res.status(200).json({
       success: true,
       message: `Deleted ${result.deletedCount} internet logs for date: ${date}`,
       deletedCount: result.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     console.error('[INTERNET-LOG] Delete day error:', error);
@@ -345,10 +348,13 @@ export const deleteInternetHistoryAll = async (req: Request, res: Response) => {
 
     const result = await InternetLog.deleteMany({ deviceId });
 
+    const freedBytes = (result.deletedCount || 0) * 350;
     return res.status(200).json({
       success: true,
       message: `Deleted all ${result.deletedCount} internet logs for device`,
       deletedCount: result.deletedCount,
+      freedBytes,
+      bytesFreed: freedBytes,
     });
   } catch (error: any) {
     console.error('[INTERNET-LOG] Delete all error:', error);
