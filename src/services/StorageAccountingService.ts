@@ -57,6 +57,15 @@ export class StorageAccountingService {
   static async recalculateStorage(parentUserId: string): Promise<any> {
     if (!parentUserId) return null;
 
+    const parentAccountExists = mongoose.isValidObjectId(parentUserId)
+      ? await User.exists({ _id: parentUserId })
+      : await User.exists({ $or: [{ firebaseUid: parentUserId }, { email: parentUserId }] });
+    if (!parentAccountExists) {
+      await StorageUsage.deleteMany({ parentUserId }).catch(() => {});
+      this.invalidateCache(parentUserId).catch(() => {});
+      return null;
+    }
+
     const devices = await Device.find({ parentUserId, isPaired: true }).select('deviceId deviceName deviceModel');
     const deviceMap = new Map<string, string>();
     for (const d of devices) {

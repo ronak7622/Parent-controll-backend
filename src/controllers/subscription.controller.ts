@@ -1561,6 +1561,7 @@ export const deleteAccount = async (req: Request, res: Response) => {
     }
     // Delete Firebase Auth identities so old credentials cannot log back in (no resurrection)
     let matchedUserIds: string[] = [];
+    let fbUids: string[] = [];
     try {
       const usersToDelete = await User.find({
         $or: [
@@ -1569,7 +1570,7 @@ export const deleteAccount = async (req: Request, res: Response) => {
         ],
       }).select('_id firebaseUid email').lean();
       matchedUserIds = usersToDelete.map((u: any) => u._id?.toString()).filter(Boolean) as string[];
-      const fbUids = Array.from(new Set(usersToDelete.map((u: any) => u.firebaseUid).filter(Boolean))) as string[];
+      fbUids = Array.from(new Set([user?.firebaseUid, ...usersToDelete.map((u: any) => u.firebaseUid)].filter(Boolean))) as string[];
       const fbEmails = Array.from(new Set([user?.email, ...usersToDelete.map((u: any) => u.email)].filter(Boolean))) as string[];
       console.log('[DELETE-ACCOUNT] users found:', usersToDelete.length, '| uids count:', fbUids.length, '| emails count:', fbEmails.length);
       await Promise.all([
@@ -1580,12 +1581,11 @@ export const deleteAccount = async (req: Request, res: Response) => {
       console.warn('[DELETE-ACCOUNT] Firebase user delete warning:', e?.message);
     }
 
-    const allParentUserIdsToWipe = Array.from(new Set([...uniqueParentUserIds, ...matchedUserIds]));
+    const allParentUserIdsToWipe = Array.from(new Set([...uniqueParentUserIds, ...matchedUserIds, ...fbUids]));
 
     await Promise.all([
       Subscription.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
       LiveUsage.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
-      StorageUsage.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
       Order.deleteMany({ parentUserId: { $in: allParentUserIdsToWipe } }),
       User.deleteMany({
         $or: [
@@ -1599,6 +1599,14 @@ export const deleteAccount = async (req: Request, res: Response) => {
         StorageAccountingService.invalidateCache(uid).catch(() => {}),
       ]),
     ]);
+
+    // Delete StorageUsage AFTER User is deleted so in-flight recalculateStorage cannot recreate it
+    await StorageUsage.deleteMany({
+      $or: [
+        { parentUserId: { $in: allParentUserIdsToWipe } },
+        ...(deviceIds.length > 0 ? [{ 'perDevice.deviceId': { $in: deviceIds } }] : []),
+      ],
+    });
 
     console.warn(`[DELETE-ACCOUNT] Permanently wiped all account, device, storage, purchase and user data for: ${parentUserId}`);
 
