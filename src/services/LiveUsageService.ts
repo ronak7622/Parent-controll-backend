@@ -17,6 +17,7 @@ export interface ActiveLiveSession {
   startedAt: Date;
   mediaStartedAt?: Date;
   allowedMinutes: number;
+  allowedSeconds: number;
   dailyPlanLimit: number;
   dayKey: string;
   limitedBySessionCap: boolean;
@@ -49,6 +50,7 @@ export class LiveUsageService {
       startedAtMs: s.startedAt.getTime(),
       mediaStartedAtMs: s.mediaStartedAt ? s.mediaStartedAt.getTime() : null,
       allowedMinutes: s.allowedMinutes,
+      allowedSeconds: s.allowedSeconds,
       dailyPlanLimit: s.dailyPlanLimit,
       dayKey: s.dayKey,
       limitedBySessionCap: s.limitedBySessionCap,
@@ -71,6 +73,7 @@ export class LiveUsageService {
         startedAt: new Date(p.startedAtMs),
         mediaStartedAt: p.mediaStartedAtMs ? new Date(p.mediaStartedAtMs) : undefined,
         allowedMinutes: p.allowedMinutes,
+        allowedSeconds: typeof p.allowedSeconds === 'number' ? p.allowedSeconds : Math.round((p.allowedMinutes || 0) * 60),
         dailyPlanLimit: p.dailyPlanLimit,
         dayKey: p.dayKey,
         limitedBySessionCap: Boolean(p.limitedBySessionCap),
@@ -176,7 +179,8 @@ export class LiveUsageService {
             continue;
           }
           if (s.mediaStartedAt) {
-            const cutoffAt = s.mediaStartedAt.getTime() + s.allowedMinutes * 60 * 1000;
+            const allowedMs = (s.allowedSeconds > 0 ? s.allowedSeconds : s.allowedMinutes * 60) * 1000;
+            const cutoffAt = s.mediaStartedAt.getTime() + allowedMs;
             if (nowMs >= cutoffAt) {
               if (!this.activeSessions.has(s.sessionId)) {
                 this.activeSessions.set(s.sessionId, s);
@@ -204,21 +208,38 @@ export class LiveUsageService {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
   }
 
+  private static secondsToMinutes(sec: number): number {
+    if (!Number.isFinite(sec)) return 999999;
+    const clamped = Math.max(0, sec);
+    if (clamped === 0) return 0;
+    const rounded = Number((clamped / 60).toFixed(2));
+    return rounded > 0 ? rounded : 0.02;
+  }
+
   /**
-   * Check remaining live minutes (daily plan limit + overall plan limit + add-on booster pool)
+   * Check remaining live minutes & exact seconds (daily plan limit + overall plan limit + add-on booster pool)
    */
   public static async getRemainingLiveMinutes(parentUserId: string): Promise<{
     hasSubscription: boolean;
     isExpired: boolean;
     dailyLimit: number;
+    dailyLimitSeconds: number;
     dailyUsed: number;
+    dailyUsedSeconds: number;
     dailyRemaining: number;
+    dailyRemainingSeconds: number;
     planTotalLimit: number;
+    planTotalLimitSeconds: number;
     planTotalUsed: number;
+    planTotalUsedSeconds: number;
     planTotalRemaining: number;
+    planTotalRemainingSeconds: number;
     basePlanRemainingToday: number;
+    basePlanRemainingTodaySeconds: number;
     addonPoolRemaining: number;
+    addonPoolRemainingSeconds: number;
     totalRemaining: number;
+    totalRemainingSeconds: number;
     sub: any;
   }> {
     const sub = await Subscription.findOne({
@@ -231,14 +252,23 @@ export class LiveUsageService {
         hasSubscription: !!sub,
         isExpired: true,
         dailyLimit: 0,
+        dailyLimitSeconds: 0,
         dailyUsed: 0,
+        dailyUsedSeconds: 0,
         dailyRemaining: 0,
+        dailyRemainingSeconds: 0,
         planTotalLimit: 0,
+        planTotalLimitSeconds: 0,
         planTotalUsed: 0,
+        planTotalUsedSeconds: 0,
         planTotalRemaining: 0,
+        planTotalRemainingSeconds: 0,
         basePlanRemainingToday: 0,
+        basePlanRemainingTodaySeconds: 0,
         addonPoolRemaining: 0,
+        addonPoolRemainingSeconds: 0,
         totalRemaining: 0,
+        totalRemainingSeconds: 0,
         sub,
       };
     }
@@ -248,63 +278,103 @@ export class LiveUsageService {
 
     // 0. Plan feature flag check (isAllowLiveFeatures === false disables live features)
     if (sub.planSnapshot?.isAllowLiveFeatures === false) {
+      const addonPoolRemainingSeconds =
+        sub.addonLiveSecondsPool !== undefined
+          ? Math.max(0, Number(sub.addonLiveSecondsPool))
+          : Math.max(0, Math.round((sub.addonLiveMinutesPool || 0) * 60));
       return {
         hasSubscription: true,
         isExpired: false,
         dailyLimit: 0,
+        dailyLimitSeconds: 0,
         dailyUsed: 0,
+        dailyUsedSeconds: 0,
         dailyRemaining: 0,
+        dailyRemainingSeconds: 0,
         planTotalLimit: 0,
+        planTotalLimitSeconds: 0,
         planTotalUsed: 0,
+        planTotalUsedSeconds: 0,
         planTotalRemaining: 0,
+        planTotalRemainingSeconds: 0,
         basePlanRemainingToday: 0,
-        addonPoolRemaining: Math.max(0, sub.addonLiveMinutesPool || 0),
+        basePlanRemainingTodaySeconds: 0,
+        addonPoolRemaining: this.secondsToMinutes(addonPoolRemainingSeconds),
+        addonPoolRemainingSeconds,
         totalRemaining: 0,
+        totalRemainingSeconds: 0,
         sub,
       };
     }
 
     // 1. Overall Plan Cumulative Live Limit (0 = disabled, -1 = unlimited)
     const planTotalLimit = Number(sub.planSnapshot?.liveLimitTotalInMinute ?? sub.planSnapshot?.liveMinutesTotal ?? 0);
-    const planTotalUsed = Number(sub.planLiveMinutesUsed ?? 0);
     const isUnlimitedTotal = planTotalLimit < 0;
-    const planTotalRemaining = isUnlimitedTotal ? Infinity : Math.max(0, planTotalLimit - planTotalUsed);
+    const planTotalLimitSeconds = isUnlimitedTotal ? Infinity : Math.max(0, Math.round(planTotalLimit * 60));
+    const planTotalUsedSeconds =
+      sub.planLiveSecondsUsed !== undefined
+        ? Math.max(0, Number(sub.planLiveSecondsUsed))
+        : Math.max(0, Math.round(Number(sub.planLiveMinutesUsed ?? 0) * 60));
+    const planTotalRemainingSeconds = isUnlimitedTotal
+      ? Infinity
+      : Math.max(0, planTotalLimitSeconds - planTotalUsedSeconds);
 
     // 2. Daily Plan Limit (0 = disabled, -1 = unlimited)
     const rawDailyLimit = Number(sub.planSnapshot?.liveLimitPerDayInMinutes ?? sub.planSnapshot?.liveLimitPerDay ?? 0);
     const isUnlimitedDaily = rawDailyLimit < 0;
+    const dailyLimitSeconds = isUnlimitedDaily ? Infinity : Math.max(0, Math.round(rawDailyLimit * 60));
 
     const liveUsage = await LiveUsage.findOne({ parentUserId, dayKey });
-    const dailyUsed = liveUsage ? (liveUsage.dailyMinutesUsed || 0) : 0;
-    const dailyRemaining = isUnlimitedDaily ? Infinity : Math.max(0, rawDailyLimit - dailyUsed);
+    const dailyUsedSeconds = liveUsage
+      ? liveUsage.dailySecondsUsed !== undefined
+        ? Math.max(0, Number(liveUsage.dailySecondsUsed))
+        : Math.max(0, Math.round((liveUsage.dailyMinutesUsed || 0) * 60))
+      : 0;
+    const dailyRemainingSeconds = isUnlimitedDaily
+      ? Infinity
+      : Math.max(0, dailyLimitSeconds - dailyUsedSeconds);
 
-    // 3. Base plan minutes remaining today:
-    let basePlanRemainingToday = 0;
+    // 3. Base plan seconds remaining today:
+    let basePlanRemainingTodaySeconds = 0;
     if (!isUnlimitedDaily && !isUnlimitedTotal) {
-      basePlanRemainingToday = Math.min(dailyRemaining, planTotalRemaining);
+      basePlanRemainingTodaySeconds = Math.min(dailyRemainingSeconds, planTotalRemainingSeconds);
     } else if (!isUnlimitedDaily) {
-      basePlanRemainingToday = dailyRemaining;
+      basePlanRemainingTodaySeconds = dailyRemainingSeconds;
     } else if (!isUnlimitedTotal) {
-      basePlanRemainingToday = planTotalRemaining;
+      basePlanRemainingTodaySeconds = planTotalRemainingSeconds;
     } else {
-      basePlanRemainingToday = 999999;
+      basePlanRemainingTodaySeconds = 999999 * 60;
     }
 
-    const addonPoolRemaining = Math.max(0, sub.addonLiveMinutesPool || 0);
-    const totalRemaining = (basePlanRemainingToday === Infinity ? 999999 : basePlanRemainingToday) + addonPoolRemaining;
+    const addonPoolRemainingSeconds =
+      sub.addonLiveSecondsPool !== undefined
+        ? Math.max(0, Number(sub.addonLiveSecondsPool))
+        : Math.max(0, Math.round((sub.addonLiveMinutesPool || 0) * 60));
+    const boundedBaseSec = basePlanRemainingTodaySeconds === Infinity ? 999999 * 60 : basePlanRemainingTodaySeconds;
+    const totalRemainingSeconds = boundedBaseSec + addonPoolRemainingSeconds;
+    const effectiveDailyLimitMin = rawDailyLimit > 0 ? rawDailyLimit : (planTotalLimit > 0 ? planTotalLimit : 0);
 
     return {
       hasSubscription: true,
       isExpired: false,
-      dailyLimit: rawDailyLimit > 0 ? rawDailyLimit : (planTotalLimit > 0 ? planTotalLimit : 0),
-      dailyUsed,
-      dailyRemaining: basePlanRemainingToday === Infinity ? 999999 : basePlanRemainingToday,
+      dailyLimit: effectiveDailyLimitMin,
+      dailyLimitSeconds: effectiveDailyLimitMin * 60,
+      dailyUsed: this.secondsToMinutes(dailyUsedSeconds),
+      dailyUsedSeconds,
+      dailyRemaining: this.secondsToMinutes(boundedBaseSec),
+      dailyRemainingSeconds: boundedBaseSec,
       planTotalLimit,
-      planTotalUsed,
-      planTotalRemaining: isUnlimitedTotal ? 999999 : planTotalRemaining,
-      basePlanRemainingToday: basePlanRemainingToday === Infinity ? 999999 : basePlanRemainingToday,
-      addonPoolRemaining,
-      totalRemaining,
+      planTotalLimitSeconds: isUnlimitedTotal ? 999999 * 60 : planTotalLimitSeconds,
+      planTotalUsed: this.secondsToMinutes(planTotalUsedSeconds),
+      planTotalUsedSeconds,
+      planTotalRemaining: this.secondsToMinutes(planTotalRemainingSeconds),
+      planTotalRemainingSeconds: isUnlimitedTotal ? 999999 * 60 : planTotalRemainingSeconds,
+      basePlanRemainingToday: this.secondsToMinutes(boundedBaseSec),
+      basePlanRemainingTodaySeconds: boundedBaseSec,
+      addonPoolRemaining: this.secondsToMinutes(addonPoolRemainingSeconds),
+      addonPoolRemainingSeconds,
+      totalRemaining: this.secondsToMinutes(totalRemainingSeconds),
+      totalRemainingSeconds,
       sub,
     };
   }
@@ -351,9 +421,9 @@ export class LiveUsageService {
     }
 
     const hasTotalLimit = remaining.planTotalLimit > 0;
-    const isPlanTotalExhausted = hasTotalLimit && remaining.planTotalRemaining <= 0 && remaining.addonPoolRemaining <= 0;
+    const isPlanTotalExhausted = hasTotalLimit && remaining.planTotalRemainingSeconds <= 0 && remaining.addonPoolRemainingSeconds <= 0;
 
-    if (remaining.totalRemaining <= 0) {
+    if (remaining.totalRemainingSeconds <= 0) {
       if (isPlanTotalExhausted) {
         return {
           allowed: false,
@@ -375,13 +445,15 @@ export class LiveUsageService {
     // Per-session limit cap strictly uses liveSessionMaxMin from ConfigService for all live features
     const options = await ConfigService.getMergedOptions();
     const perSessionCap = Number(options.liveSessionMaxMin) > 0 ? Number(options.liveSessionMaxMin) : 5;
+    const perSessionCapSeconds = Math.round(perSessionCap * 60);
 
-    const sessionAllowedMinutes = perSessionCap > 0
-      ? Math.min(remaining.totalRemaining, perSessionCap)
-      : remaining.totalRemaining;
-    const limitedBySessionCap = perSessionCap > 0 && perSessionCap < remaining.totalRemaining;
+    const sessionAllowedSeconds = perSessionCapSeconds > 0
+      ? Math.min(remaining.totalRemainingSeconds, perSessionCapSeconds)
+      : remaining.totalRemainingSeconds;
+    const sessionAllowedMinutes = this.secondsToMinutes(sessionAllowedSeconds);
+    const limitedBySessionCap = perSessionCapSeconds > 0 && perSessionCapSeconds < remaining.totalRemainingSeconds;
 
-    if (sessionAllowedMinutes <= 0) {
+    if (sessionAllowedSeconds <= 0) {
       if (isPlanTotalExhausted) {
         return {
           allowed: false,
@@ -407,8 +479,8 @@ export class LiveUsageService {
     }
 
     const willExhaustPlanTotal = hasTotalLimit &&
-      remaining.addonPoolRemaining <= 0 &&
-      (remaining.planTotalRemaining <= sessionAllowedMinutes);
+      remaining.addonPoolRemainingSeconds <= 0 &&
+      (remaining.planTotalRemainingSeconds <= sessionAllowedSeconds);
 
     const session: ActiveLiveSession = {
       sessionId,
@@ -419,6 +491,7 @@ export class LiveUsageService {
       type,
       startedAt: new Date(),
       allowedMinutes: sessionAllowedMinutes,
+      allowedSeconds: sessionAllowedSeconds,
       dailyPlanLimit: remaining.dailyLimit,
       dayKey: this.getDayKey(),
       limitedBySessionCap,
@@ -429,7 +502,7 @@ export class LiveUsageService {
     // Do NOT start the per-session cutoffTimer here before media connects;
     // it starts in markMediaConnected() so failed/unconnected attempts never trigger SESSION_LIMIT_REACHED.
     // Safety net: if media never connects within 60s, clean up the pending session silently.
-    const cutoffDurationMs = sessionAllowedMinutes * 60 * 1000;
+    const cutoffDurationMs = sessionAllowedSeconds * 1000;
     session.cutoffTimer = setTimeout(() => {
       const s = this.activeSessions.get(sessionId);
       if (s && !s.mediaStartedAt && !s.isEnded) {
@@ -469,9 +542,9 @@ export class LiveUsageService {
       if (session.cutoffTimer) {
         clearTimeout(session.cutoffTimer);
       }
-      const cutoffDurationMs = session.allowedMinutes * 60 * 1000;
+      const cutoffDurationMs = (session.allowedSeconds > 0 ? session.allowedSeconds : session.allowedMinutes * 60) * 1000;
       session.cutoffTimer = setTimeout(async () => {
-        console.log(`[LIVE-USAGE-CUTOFF] Session ${session.sessionId} reached max allowed time (${session.allowedMinutes} min). Force stopping...`);
+        console.log(`[LIVE-USAGE-CUTOFF] Session ${session.sessionId} reached max allowed time (${cutoffDurationMs / 1000}s). Force stopping...`);
         await LiveUsageService.cutoffSession(session.sessionId);
       }, cutoffDurationMs);
       console.log(`[LIVE-USAGE-MEDIA] Media connected for session ${session.sessionId}. Cutoff in ${cutoffDurationMs / 1000}s`);
@@ -594,62 +667,89 @@ export class LiveUsageService {
       return 0;
     }
 
-    // Billable minutes: ceiling of elapsed minutes, bounded by sessionAllowedMinutes
-    let minutesToCharge = Math.max(1, Math.ceil(elapsedSeconds / 60));
-    if (minutesToCharge > session.allowedMinutes) {
-      minutesToCharge = session.allowedMinutes;
+    // Billable exact seconds: bounded by session.allowedSeconds
+    const maxAllowedSec = session.allowedSeconds > 0 ? session.allowedSeconds : Math.round(session.allowedMinutes * 60);
+    let secondsToCharge = Math.max(1, elapsedSeconds);
+    if (secondsToCharge > maxAllowedSec) {
+      secondsToCharge = maxAllowedSec;
     }
 
-    console.log(`[LIVE-USAGE-END] Session ${session.sessionId} ended (${reason}). Elapsed: ${elapsedSeconds}s. Charging: ${minutesToCharge} minute(s).`);
+    console.log(`[LIVE-USAGE-END] Session ${session.sessionId} ended (${reason}). Elapsed: ${elapsedSeconds}s. Charging exact: ${secondsToCharge}s.`);
 
-    // Atomic consumption:
-    // 1. Fetch current subscription and daily usage to compute available capacities
+    // Atomic consumption in exact seconds:
+    // 1. Fetch current subscription and daily usage to compute available capacities in seconds
     const now = new Date();
     const dayKey = session.dayKey || this.getDayKey(now);
     const monthKey = this.getMonthKey(now);
 
     const sub = await Subscription.findOne({ parentUserId: session.parentUserId });
     const planTotalLimit = Number(sub?.planSnapshot?.liveLimitTotalInMinute ?? sub?.planSnapshot?.liveMinutesTotal ?? 0);
-    const currentPlanTotalUsed = Number(sub?.planLiveMinutesUsed ?? 0);
-    const hasTotalLimit = planTotalLimit > 0;
     const isUnlimitedTotal = planTotalLimit < 0;
-    const planCapacity = isUnlimitedTotal ? Infinity : Math.max(0, planTotalLimit - currentPlanTotalUsed);
+    const planTotalLimitSeconds = isUnlimitedTotal ? Infinity : Math.max(0, Math.round(planTotalLimit * 60));
+    const currentPlanTotalUsedSeconds =
+      sub?.planLiveSecondsUsed !== undefined
+        ? Math.max(0, Number(sub.planLiveSecondsUsed))
+        : Math.max(0, Math.round(Number(sub?.planLiveMinutesUsed ?? 0) * 60));
+    const hasTotalLimit = planTotalLimit > 0;
+    const planCapacitySeconds = isUnlimitedTotal ? Infinity : Math.max(0, planTotalLimitSeconds - currentPlanTotalUsedSeconds);
 
     const rawDailyLimit = Number(sub?.planSnapshot?.liveLimitPerDayInMinutes ?? sub?.planSnapshot?.liveLimitPerDay ?? session.dailyPlanLimit ?? 0);
     const hasDailyLimit = rawDailyLimit > 0;
     const isUnlimitedDaily = rawDailyLimit < 0;
+    const dailyLimitSeconds = isUnlimitedDaily ? Infinity : Math.max(0, Math.round(rawDailyLimit * 60));
 
     let liveUsage = await LiveUsage.findOne({ parentUserId: session.parentUserId, dayKey });
-    const currentDailyUsed = liveUsage ? (liveUsage.dailyMinutesUsed || 0) : 0;
-    const dailyCapacity = isUnlimitedDaily ? Infinity : Math.max(0, rawDailyLimit - currentDailyUsed);
+    const currentDailyUsedSeconds = liveUsage
+      ? liveUsage.dailySecondsUsed !== undefined
+        ? Math.max(0, Number(liveUsage.dailySecondsUsed))
+        : Math.max(0, Math.round((liveUsage.dailyMinutesUsed || 0) * 60))
+      : 0;
+    const currentAddonUsedSeconds = liveUsage
+      ? liveUsage.addonSecondsUsed !== undefined
+        ? Math.max(0, Number(liveUsage.addonSecondsUsed))
+        : Math.max(0, Math.round((liveUsage.addonMinutesUsed || 0) * 60))
+      : 0;
+    const currentTotalUsedSeconds = liveUsage
+      ? liveUsage.secondsUsed !== undefined
+        ? Math.max(0, Number(liveUsage.secondsUsed))
+        : Math.max(0, Math.round((liveUsage.minutesUsed || 0) * 60))
+      : 0;
+    const dailyCapacitySeconds = isUnlimitedDaily ? Infinity : Math.max(0, dailyLimitSeconds - currentDailyUsedSeconds);
 
-    // Available capacity from base plan today:
-    let availableBaseCapacity = 0;
+    // Available capacity from base plan today (in seconds):
+    let availableBaseCapacitySeconds = 0;
     if (!isUnlimitedDaily && !isUnlimitedTotal) {
-      availableBaseCapacity = Math.min(dailyCapacity, planCapacity);
+      availableBaseCapacitySeconds = Math.min(dailyCapacitySeconds, planCapacitySeconds);
     } else if (!isUnlimitedDaily) {
-      availableBaseCapacity = dailyCapacity;
+      availableBaseCapacitySeconds = dailyCapacitySeconds;
     } else if (!isUnlimitedTotal) {
-      availableBaseCapacity = planCapacity;
+      availableBaseCapacitySeconds = planCapacitySeconds;
     } else {
-      availableBaseCapacity = minutesToCharge;
+      availableBaseCapacitySeconds = secondsToCharge;
     }
 
-    const toBase = Math.min(minutesToCharge, Math.max(0, availableBaseCapacity));
-    const toAddon = minutesToCharge - toBase;
+    const toBaseSeconds = Math.min(secondsToCharge, Math.max(0, availableBaseCapacitySeconds));
+    const toAddonSeconds = secondsToCharge - toBaseSeconds;
 
-    console.log(`[LIVE-USAGE-SPLIT] Session ${session.sessionId}: Total=${minutesToCharge} min -> BasePlan=${toBase} min, AddonPool=${toAddon} min`);
+    const newDailyUsedSeconds = currentDailyUsedSeconds + toBaseSeconds;
+    const newAddonUsedSeconds = currentAddonUsedSeconds + toAddonSeconds;
+    const newTotalUsedSeconds = currentTotalUsedSeconds + secondsToCharge;
 
-    // 2. Atomic $inc on LiveUsage for today
+    console.log(`[LIVE-USAGE-SPLIT] Session ${session.sessionId}: Total=${secondsToCharge}s -> BasePlan=${toBaseSeconds}s, AddonPool=${toAddonSeconds}s`);
+
+    // 2. Update LiveUsage for today with exact seconds & synced minute fields
     const bounds = getDayBounds(now, DEFAULT_TZ_OFFSET_MINUTES);
     const nextMidnight = bounds ? new Date(bounds.end.getTime() + 1) : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     await LiveUsage.findOneAndUpdate(
       { parentUserId: session.parentUserId, dayKey },
       {
-        $inc: {
-          dailyMinutesUsed: toBase,
-          addonMinutesUsed: toAddon,
-          minutesUsed: minutesToCharge,
+        $set: {
+          dailySecondsUsed: newDailyUsedSeconds,
+          addonSecondsUsed: newAddonUsedSeconds,
+          secondsUsed: newTotalUsedSeconds,
+          dailyMinutesUsed: this.secondsToMinutes(newDailyUsedSeconds),
+          addonMinutesUsed: this.secondsToMinutes(newAddonUsedSeconds),
+          minutesUsed: this.secondsToMinutes(newTotalUsedSeconds),
         },
         $setOnInsert: {
           monthKey,
@@ -659,29 +759,29 @@ export class LiveUsageService {
       { upsert: true, new: true }
     );
 
-    // 3. Atomic $inc on Subscription.planLiveMinutesUsed and decrement addon pool if toAddon > 0
-    const subUpdates: any = {};
-    if (toBase > 0) {
-      subUpdates.$inc = subUpdates.$inc || {};
-      subUpdates.$inc.planLiveMinutesUsed = toBase;
+    // 3. Update Subscription.planLiveSecondsUsed / planLiveMinutesUsed and decrement addon pool
+    const newPlanTotalUsedSeconds = currentPlanTotalUsedSeconds + toBaseSeconds;
+    const prevAddonPoolSeconds =
+      sub?.addonLiveSecondsPool !== undefined
+        ? Math.max(0, Number(sub.addonLiveSecondsPool))
+        : Math.max(0, Math.round((sub?.addonLiveMinutesPool || 0) * 60));
+    const newAddonPoolSeconds = Math.max(0, prevAddonPoolSeconds - toAddonSeconds);
+
+    const subSetUpdates: any = {};
+    if (toBaseSeconds > 0) {
+      subSetUpdates.planLiveSecondsUsed = newPlanTotalUsedSeconds;
+      subSetUpdates.planLiveMinutesUsed = this.secondsToMinutes(newPlanTotalUsedSeconds);
     }
-    if (toAddon > 0) {
-      subUpdates.$inc = subUpdates.$inc || {};
-      subUpdates.$inc.addonLiveMinutesPool = -toAddon;
+    if (toAddonSeconds > 0) {
+      subSetUpdates.addonLiveSecondsPool = newAddonPoolSeconds;
+      subSetUpdates.addonLiveMinutesPool = this.secondsToMinutes(newAddonPoolSeconds);
     }
 
-    if (Object.keys(subUpdates).length > 0) {
+    if (Object.keys(subSetUpdates).length > 0) {
       await Subscription.updateOne(
         { parentUserId: session.parentUserId },
-        subUpdates
+        { $set: subSetUpdates }
       );
-      if (toAddon > 0) {
-        // Clamp pool to zero if it ever became negative
-        await Subscription.updateOne(
-          { parentUserId: session.parentUserId, addonLiveMinutesPool: { $lt: 0 } },
-          { $set: { addonLiveMinutesPool: 0 } }
-        );
-      }
     }
 
     // 4. Live Limit Exhaustion Notifications (Active Real Plan only, single-time)
@@ -690,16 +790,9 @@ export class LiveUsageService {
       const isRealActivePlan = sub && sub.status === 'active' && !isTrial;
 
       if (isRealActivePlan) {
-        const prevDailyUsed = currentDailyUsed;
-        const newDailyUsed = currentDailyUsed + toBase;
-        const prevPlanTotalUsed = currentPlanTotalUsed;
-        const newPlanTotalUsed = currentPlanTotalUsed + toBase;
-        const prevAddonPool = (sub.addonLiveMinutesPool || 0) + toAddon;
-        const newAddonPool = Math.max(0, (sub.addonLiveMinutesPool || 0) - toAddon);
-
         // Case 1: Daily plan limit reached and no add-on live minutes available (Single-time per day)
-        const dailyExhaustedNow = hasDailyLimit && prevDailyUsed < rawDailyLimit && newDailyUsed >= rawDailyLimit;
-        if (dailyExhaustedNow && newAddonPool <= 0) {
+        const dailyExhaustedNow = hasDailyLimit && currentDailyUsedSeconds < dailyLimitSeconds && newDailyUsedSeconds >= dailyLimitSeconds;
+        if (dailyExhaustedNow && newAddonPoolSeconds <= 0) {
           const freshUsage = await LiveUsage.findOne({ parentUserId: session.parentUserId, dayKey });
           if (!freshUsage?.dailyLimitNotified) {
             await LiveUsage.updateOne(
@@ -718,8 +811,8 @@ export class LiveUsageService {
         }
 
         // Case 2: Total plan limit reached and no add-on live minutes available (Single-time per plan subscription)
-        const totalPlanExhaustedNow = hasTotalLimit && prevPlanTotalUsed < planTotalLimit && newPlanTotalUsed >= planTotalLimit;
-        if (totalPlanExhaustedNow && newAddonPool <= 0) {
+        const totalPlanExhaustedNow = hasTotalLimit && currentPlanTotalUsedSeconds < planTotalLimitSeconds && newPlanTotalUsedSeconds >= planTotalLimitSeconds;
+        if (totalPlanExhaustedNow && newAddonPoolSeconds <= 0) {
           const freshSub = await Subscription.findOne({ parentUserId: session.parentUserId });
           if (freshSub && !freshSub.liveTotalLimitNotified) {
             await Subscription.updateOne(
@@ -738,7 +831,7 @@ export class LiveUsageService {
         }
 
         // Case 3: Live minutes ADD-ON booster plan minutes exhausted (Single-time per booster pool)
-        if (prevAddonPool > 0 && newAddonPool <= 0) {
+        if (prevAddonPoolSeconds > 0 && newAddonPoolSeconds <= 0) {
           const freshSub = await Subscription.findOne({ parentUserId: session.parentUserId });
           if (freshSub && !freshSub.addonLiveExhaustedNotified) {
             await Subscription.updateOne(
@@ -760,7 +853,7 @@ export class LiveUsageService {
       console.error(`[LIVE-NOTIF-ERROR] ${notifErr?.message}`);
     }
 
-    // Real-time WebSocket sync: Broadcast updated live usage to parent & device rooms
+    // Real-time WebSocket sync: Broadcast updated live usage (minutes + exact seconds) to parent & device rooms
     try {
       const io = getSignalingIo();
       if (io) {
@@ -771,15 +864,25 @@ export class LiveUsageService {
             dayKey,
             monthKey,
             dailyMinutesUsed: freshUsage.dailyUsed,
+            dailySecondsUsed: freshUsage.dailyUsedSeconds,
             dailyLimit: freshUsage.dailyLimit,
+            dailyLimitSeconds: freshUsage.dailyLimitSeconds,
             remainingDailyMinutes: freshUsage.dailyRemaining,
+            remainingDailySeconds: freshUsage.dailyRemainingSeconds,
             planTotalLimit: freshUsage.planTotalLimit,
+            planTotalLimitSeconds: freshUsage.planTotalLimitSeconds,
             planTotalUsed: freshUsage.planTotalUsed,
+            planTotalUsedSeconds: freshUsage.planTotalUsedSeconds,
             planTotalRemaining: freshUsage.planTotalRemaining,
+            planTotalRemainingSeconds: freshUsage.planTotalRemainingSeconds,
             basePlanRemainingToday: freshUsage.basePlanRemainingToday,
+            basePlanRemainingTodaySeconds: freshUsage.basePlanRemainingTodaySeconds,
             addonPool: freshUsage.addonPoolRemaining,
+            addonPoolSeconds: freshUsage.addonPoolRemainingSeconds,
             remainingAddonPool: freshUsage.addonPoolRemaining,
+            remainingAddonPoolSeconds: freshUsage.addonPoolRemainingSeconds,
             totalRemainingLiveMinutes: freshUsage.totalRemaining,
+            totalRemainingLiveSeconds: freshUsage.totalRemainingSeconds,
             liveSessionMaxMin: configOpts.liveSessionMaxMin || 5,
           },
           timestamp: Date.now(),
@@ -794,7 +897,7 @@ export class LiveUsageService {
       console.warn('[LIVE-USAGE-BROADCAST-WARN]', broadcastErr?.message);
     }
 
-    return minutesToCharge;
+    return this.secondsToMinutes(secondsToCharge);
   }
 
   /**

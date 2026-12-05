@@ -918,9 +918,11 @@ export const activateTrial = async (req: Request, res: Response) => {
         status: 'trial',
         planSnapshot,
         planLiveMinutesUsed: 0,
+        planLiveSecondsUsed: 0,
         liveTotalLimitNotified: false,
         addonStorageBytes: 0,
         addonLiveMinutesPool: 0,
+        addonLiveSecondsPool: 0,
         queuedPlan: undefined,
         startAt,
         expireAt,
@@ -999,12 +1001,19 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
           dayKey: new Date().toISOString().split('T')[0],
           monthKey: `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`,
           dailyMinutesUsed: 0,
+          dailySecondsUsed: 0,
           dailyLimit: 0,
+          dailyLimitSeconds: 0,
           remainingDailyMinutes: 0,
+          remainingDailySeconds: 0,
           addonPool: 0,
+          addonPoolSeconds: 0,
           addonMinutesUsed: 0,
+          addonSecondsUsed: 0,
           remainingAddonPool: 0,
+          remainingAddonPoolSeconds: 0,
           totalRemainingLiveMinutes: 0,
+          totalRemainingLiveSeconds: 0,
         },
         alerts: {
           isStorageWarn: false,
@@ -1089,13 +1098,18 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         subscription.txnId = q.txnId;
         subscription.isTrial = false;
         subscription.planLiveMinutesUsed = 0;
+        subscription.planLiveSecondsUsed = 0;
         subscription.liveTotalLimitNotified = false;
         if (q.storageAddon) {
           subscription.addonStorageBytes = (subscription.addonStorageBytes || 0) + (q.storageAddon.storageBytes || 0);
           subscription.lastPurchasedStorageAddonId = q.storageAddon.addonId;
         }
         if (q.liveAddon) {
+          const prevAddonSec = subscription.addonLiveSecondsPool !== undefined
+            ? subscription.addonLiveSecondsPool
+            : Math.round((subscription.addonLiveMinutesPool || 0) * 60);
           subscription.addonLiveMinutesPool = (subscription.addonLiveMinutesPool || 0) + (q.liveAddon.liveMinutes || 0);
+          subscription.addonLiveSecondsPool = prevAddonSec + (q.liveAddon.liveMinutes || 0) * 60;
           subscription.lastPurchasedLiveAddonId = q.liveAddon.addonId;
         }
 
@@ -1200,7 +1214,14 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       }
     } catch (_) {}
     totalLiveAddonMinutesPurchased = Math.max(totalLiveAddonMinutesPurchased, liveRemaining.addonPoolRemaining);
-    const totalLiveAddonMinutesUsed = Math.max(0, totalLiveAddonMinutesPurchased - liveRemaining.addonPoolRemaining);
+    const addonSecondsUsed = liveUsageDoc
+      ? liveUsageDoc.addonSecondsUsed !== undefined
+        ? liveUsageDoc.addonSecondsUsed
+        : Math.round((liveUsageDoc.addonMinutesUsed || 0) * 60)
+      : 0;
+    const totalLiveAddonSecondsPurchased = Math.max(totalLiveAddonMinutesPurchased * 60, liveRemaining.addonPoolRemainingSeconds);
+    const totalLiveAddonSecondsUsed = Math.max(0, totalLiveAddonSecondsPurchased - liveRemaining.addonPoolRemainingSeconds);
+    const totalLiveAddonMinutesUsed = Number((totalLiveAddonSecondsUsed / 60).toFixed(2));
 
     return res.json({
       success: true,
@@ -1215,18 +1236,31 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         dayKey,
         monthKey,
         dailyMinutesUsed: liveRemaining.dailyUsed,
+        dailySecondsUsed: liveRemaining.dailyUsedSeconds,
         dailyLimit: liveRemaining.dailyLimit,
+        dailyLimitSeconds: liveRemaining.dailyLimitSeconds,
         remainingDailyMinutes: liveRemaining.dailyRemaining,
+        remainingDailySeconds: liveRemaining.dailyRemainingSeconds,
         planTotalLimit: liveRemaining.planTotalLimit,
+        planTotalLimitSeconds: liveRemaining.planTotalLimitSeconds,
         planTotalUsed: liveRemaining.planTotalUsed,
+        planTotalUsedSeconds: liveRemaining.planTotalUsedSeconds,
         planTotalRemaining: liveRemaining.planTotalRemaining,
+        planTotalRemainingSeconds: liveRemaining.planTotalRemainingSeconds,
         basePlanRemainingToday: liveRemaining.basePlanRemainingToday,
+        basePlanRemainingTodaySeconds: liveRemaining.basePlanRemainingTodaySeconds,
         addonPool: liveRemaining.addonPoolRemaining,
+        addonPoolSeconds: liveRemaining.addonPoolRemainingSeconds,
         addonMinutesUsed,
+        addonSecondsUsed,
         remainingAddonPool: liveRemaining.addonPoolRemaining,
+        remainingAddonPoolSeconds: liveRemaining.addonPoolRemainingSeconds,
         totalRemainingLiveMinutes: liveRemaining.totalRemaining,
+        totalRemainingLiveSeconds: liveRemaining.totalRemainingSeconds,
         totalAddonMinutesPurchased: totalLiveAddonMinutesPurchased,
+        totalAddonSecondsPurchased: totalLiveAddonSecondsPurchased,
         totalAddonMinutesUsed: totalLiveAddonMinutesUsed,
+        totalAddonSecondsUsed: totalLiveAddonSecondsUsed,
         liveSessionMaxMin: options.liveSessionMaxMin || 5,
       },
       alerts: {

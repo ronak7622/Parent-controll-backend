@@ -7,6 +7,9 @@ export interface ILiveUsage extends Document {
   dailyMinutesUsed: number;
   addonMinutesUsed: number;
   minutesUsed: number; // legacy / cumulative
+  dailySecondsUsed?: number;
+  addonSecondsUsed?: number;
+  secondsUsed?: number;
   resetAt: Date;
   dailyLimitNotified?: boolean;
   sessionCutoffNotified?: boolean;
@@ -20,6 +23,9 @@ const LiveUsageSchema: Schema = new Schema(
     dailyMinutesUsed: { type: Number, default: 0 },
     addonMinutesUsed: { type: Number, default: 0 },
     minutesUsed: { type: Number, default: 0 },
+    dailySecondsUsed: { type: Number },
+    addonSecondsUsed: { type: Number },
+    secondsUsed: { type: Number },
     resetAt: { type: Date, required: true },
     dailyLimitNotified: { type: Boolean, default: false },
     sessionCutoffNotified: { type: Boolean, default: false },

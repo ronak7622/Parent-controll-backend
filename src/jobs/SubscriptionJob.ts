@@ -61,11 +61,13 @@ export class SubscriptionJob {
           sub.region = q.region || sub.region;
           sub.isTrial = false;
           sub.planLiveMinutesUsed = 0;
+          sub.planLiveSecondsUsed = 0;
 
           // Period boundary = add-ons reset to the queued plan's own bundled add-ons only (do NOT accumulate)
           sub.addonStorageBytes = q.storageAddon?.storageBytes || 0;
           sub.lastPurchasedStorageAddonId = q.storageAddon?.addonId;
           sub.addonLiveMinutesPool = q.liveAddon?.liveMinutes || 0;
+          sub.addonLiveSecondsPool = (q.liveAddon?.liveMinutes || 0) * 60;
           sub.lastPurchasedLiveAddonId = q.liveAddon?.addonId;
           sub.autoRenew = false;
           sub.liveTotalLimitNotified = false;
@@ -219,13 +221,18 @@ export class SubscriptionJob {
           sub.region = q.region || sub.region;
           sub.isTrial = false;
           sub.planLiveMinutesUsed = 0;
+          sub.planLiveSecondsUsed = 0;
 
           if (q.storageAddon) {
             sub.addonStorageBytes = (sub.addonStorageBytes || 0) + (q.storageAddon.storageBytes || 0);
             sub.lastPurchasedStorageAddonId = q.storageAddon.addonId;
           }
           if (q.liveAddon) {
+            const prevAddonSec = sub.addonLiveSecondsPool !== undefined
+              ? sub.addonLiveSecondsPool
+              : Math.round((sub.addonLiveMinutesPool || 0) * 60);
             sub.addonLiveMinutesPool = (sub.addonLiveMinutesPool || 0) + (q.liveAddon.liveMinutes || 0);
+            sub.addonLiveSecondsPool = prevAddonSec + (q.liveAddon.liveMinutes || 0) * 60;
             sub.lastPurchasedLiveAddonId = q.liveAddon.addonId;
           }
 
@@ -254,6 +261,7 @@ export class SubscriptionJob {
         // Add-ons expire at main plan validity end (no carry-forward)
         sub.addonStorageBytes = 0;
         sub.addonLiveMinutesPool = 0;
+        sub.addonLiveSecondsPool = 0;
         await sub.save();
 
         if (wasGrace) {

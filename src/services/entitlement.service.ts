@@ -232,7 +232,13 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       lastPaymentSyncAt: now };
 
     if (addon.type === 'live_minutes') {
-      incUpdate.addonLiveMinutesPool = addon.liveMinutes || 0;
+      const addedMinutes = addon.liveMinutes || 0;
+      incUpdate.addonLiveMinutesPool = addedMinutes;
+      if (subscription.addonLiveSecondsPool !== undefined) {
+        incUpdate.addonLiveSecondsPool = addedMinutes * 60;
+      } else {
+        setUpdate.addonLiveSecondsPool = Math.round(((subscription.addonLiveMinutesPool || 0) + addedMinutes) * 60);
+      }
       setUpdate.lastPurchasedLiveAddonId = addon.addonId;
       setUpdate.addonLiveExhaustedNotified = false;
     } else {
@@ -438,9 +444,11 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
         status: 'active',
         planSnapshot,
         planLiveMinutesUsed: 0,
+        planLiveSecondsUsed: 0,
         liveTotalLimitNotified: false,
         addonStorageBytes: 0,        // Add-ons reset at period boundary
         addonLiveMinutesPool: 0,     // Add-ons reset at period boundary
+        addonLiveSecondsPool: 0,
         queuedPlan: undefined,
         startAt,
         expireAt,

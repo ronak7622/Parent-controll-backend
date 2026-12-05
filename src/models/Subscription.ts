@@ -53,6 +53,7 @@ export interface ISubscription extends Document {
   planSnapshot: IPlanSnapshot;
   addonStorageBytes: number;
   addonLiveMinutesPool: number; // one-time live pool for validity duration
+  addonLiveSecondsPool?: number; // exact seconds remaining in one-time live pool
   lastPurchasedStorageAddonId?: string;
   lastPurchasedLiveAddonId?: string;
   queuedPlan?: IQueuedPlan;
@@ -68,6 +69,7 @@ export interface ISubscription extends Document {
   addonLiveExhaustedNotified?: boolean;
   liveTotalLimitNotified?: boolean;
   planLiveMinutesUsed?: number; // cumulative live minutes used from base plan
+  planLiveSecondsUsed?: number; // cumulative exact live seconds used from base plan
   paymentProvider?: 'razorpay' | 'google_play' | 'trial' | 'none';
   providerRef?: string;
   providerSubscriptionId?: string;
@@ -142,6 +144,7 @@ const SubscriptionSchema: Schema = new Schema(
     planSnapshot: { type: PlanSnapshotSchema, required: true },
     addonStorageBytes: { type: Number, default: 0 },
     addonLiveMinutesPool: { type: Number, default: 0 },
+    addonLiveSecondsPool: { type: Number },
     lastPurchasedStorageAddonId: { type: String },
     lastPurchasedLiveAddonId: { type: String },
     queuedPlan: { type: QueuedPlanSchema, default: null },
@@ -157,6 +160,7 @@ const SubscriptionSchema: Schema = new Schema(
     addonLiveExhaustedNotified: { type: Boolean, default: false },
     liveTotalLimitNotified: { type: Boolean, default: false },
     planLiveMinutesUsed: { type: Number, default: 0 },
+    planLiveSecondsUsed: { type: Number },
     paymentProvider: {
       type: String,
       enum: ['razorpay', 'google_play', 'trial', 'none'],
