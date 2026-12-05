@@ -2620,8 +2620,15 @@ export const ingestDrivingTrips = async (req: Request, res: Response) => {
       const distKm = Number(item.distanceKm) || 0;
       const durationSeconds = Number(item.durationSeconds) || 0;
 
-      // Filter out false positive/minor trips (< 50 meters or < 30 seconds)
-      if (distKm < 0.05 || durationSeconds < 30) {
+      // Filter out false positive/minor trips and indoor/home walking drift
+      const rawAvg = Number(item.avgSpeedKmH) || 0;
+      const rawPeak = Number(item.maxSpeedKmH) || 0;
+      const isMinorWalking =
+        String(item.activityMode || '').toUpperCase() === 'WALKING' &&
+        rawPeak <= 15 &&
+        (distKm < 0.35 || (durationSeconds < 120 && rawAvg < 2.5));
+
+      if (distKm < 0.05 || durationSeconds < 30 || isMinorWalking) {
         console.log(`[INGEST-DRIVING-TRIPS] Discarded minor/false trip ${item.tripId} (dist: ${distKm}km, dur: ${durationSeconds}s)`);
         continue;
       }
