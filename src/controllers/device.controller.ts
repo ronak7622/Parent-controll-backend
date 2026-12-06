@@ -924,6 +924,11 @@ export const disconnectDevice = async (req: any, res: Response) => {
       ScheduleConfig.deleteMany({ deviceId: targetId }),
     ]);
 
+    if (parentUserId) {
+      const { StorageAccountingService } = require('../services/StorageAccountingService');
+      await StorageAccountingService.recalculateStorage(parentUserId);
+    }
+
     await cacheService.del([
       cacheService.keys.appLimits(targetId),
       cacheService.keys.appBlocks(targetId),

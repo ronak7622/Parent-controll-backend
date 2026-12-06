@@ -266,6 +266,12 @@ export class StorageAccountingService {
       return null;
     }
 
+    if (deviceIds.length === 0) {
+      await StorageUsage.deleteMany({ parentUserId }).catch(() => {});
+      await this.invalidateCache(parentUserId).catch(() => {});
+      return null;
+    }
+
     const usageDoc = await StorageUsage.findOneAndUpdate(
       { parentUserId },
       {
