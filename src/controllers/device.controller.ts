@@ -1771,9 +1771,10 @@ export const processPendingAppRemovals = async () => {
         continue;
       }
 
-      // 3. Proactively validate FCM token (dryRun = true against Google FCM registry).
+      // 3. Proactively validate FCM token against Google FCM registry.
       // If the app was uninstalled (even via quick Deactivate -> Yes), Google FCM returns
       // messaging/registration-token-not-registered. If phone is just off/offline, returns false.
+      let fcmConfirmedInstalled = Boolean(dev.fcmToken);
       if (dev.fcmToken) {
         const lastChecked = lastFcmPresenceCheckMs.get(dev.deviceId) || 0;
         // 10M+ scalable exponential backoff: 2m -> 10m -> 30m -> 2h -> 6h
@@ -1791,28 +1792,36 @@ export const processPendingAppRemovals = async () => {
           try {
             const rawFcmToken = decryptText(dev.fcmToken, dev.deviceId);
             if (!rawFcmToken || rawFcmToken.trim().length < 20) {
+              fcmConfirmedInstalled = false;
               await Device.updateOne({ _id: dev._id }, { $unset: { fcmToken: 1 } }).catch(() => {});
             } else {
               const isFcmUnregistered = await validateFcmTokenUnregistered(rawFcmToken, dev.deviceId);
               if (isFcmUnregistered) {
-                console.log(`[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED via FCM token registry check.`);
-                await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
-                continue;
+                fcmConfirmedInstalled = false;
+                if (isAdminDisabled || dev.grantedPermissions?.DEVICE_ADMIN !== true) {
+                  console.log(`[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED via FCM token registry check.`);
+                  await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
+                  continue;
+                } else {
+                  console.log(`[VERIFY-REMOVAL-SKIP] Device ${dev.deviceId} has DEVICE_ADMIN=true; cleared stale FCM token without marking appRemoved.`);
+                }
               }
             }
           } catch (_) {}
         }
       }
 
-      // 4. If DEVICE_ADMIN is false (or adminDisabledPendingRemoval is true),
-      // socket is disconnected, and zero activity for >= 90 seconds -> confirm removal!
+      // 4. Fallback ONLY when no valid FCM token exists to prove the app is still installed:
+      // if DEVICE_ADMIN is false (or adminDisabledPendingRemoval is true),
+      // socket is disconnected, and zero activity for >= 90 seconds -> confirm removal.
       const adminDisabledDurationSec = adminOffMs > 0 ? (now - adminOffMs) / 1000 : silenceDurationSec;
       if (
+        !fcmConfirmedInstalled &&
         isAdminDisabled &&
         (silenceDurationSec >= 90 || adminDisabledDurationSec >= 90)
       ) {
         console.log(
-          `[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED (Device Admin disabled & silent for ${Math.round(silenceDurationSec)}s).`
+          `[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED (Device Admin disabled, no valid FCM token, silent for ${Math.round(silenceDurationSec)}s).`
         );
         await confirmDeviceAppRemoved(dev.deviceId, 'ADMIN_DISABLED_UNINSTALLED');
       }
