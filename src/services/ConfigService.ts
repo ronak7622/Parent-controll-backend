@@ -373,42 +373,55 @@ export const DEFAULT_OPTIONS = {
   // One key per clickable feature in the parent app dashboard / features tab.
   // MUST stay in sync with Flutter FeatureKeys (core/constants/feature_keys.dart).
   featureMinChildAppVersion: {
-    // Calls & Messages
-    callHistory: 100,
-    callRecording: 100,
-    contacts: 100,
-    smsMessages: 100,
-    // Social
+    // Live Features
+    ambientListening: 100,
+    cameraStreaming: 100,
+    screenStreaming: 100,
+    // Recordings & Screenshots (scheduleScreenshot also covers social schedule)
+    recordAudio: 100,
+    recordVideo: 100,
+    recordScreen: 100,
+    takeScreenshot: 100,
+    scheduleScreenshot: 100,
+    // App Management (appBlock & appLimits cover YouTube and social apps too)
+    installedApps: 100,
+    appDetailsInfo: 100,
+    appBlock: 100,
+    appLimits: 100,
+    // App Usage
+    appUsageTimeline: 100,
+    appSessionList: 100,
+    // Social Apps & Sub-features
     socialApps: 100,
     socialChatHistory: 100,
+    socialWhatsapp: 100,
+    socialFacebook: 100,
+    socialMessenger: 100,
+    socialSnapchat: 100,
+    socialInstagram: 100,
+    // YouTube & Sub-features
+    youtube: 100,
+    youtubeActivity: 100,
+    youtubeShortsBlock: 100,
+    // Browser & Search
+    browserHistory: 100,
+    websiteRestrictions: 100,
+    googleSearch: 100,
     // Location & Driving
     liveLocation: 100,
     locationHistory: 100,
     locationSetup: 100,
     drivingDetection: 100,
-    // Net Monitoring
-    browserHistory: 100,
+    // Calls, Contacts, SMS, Keywords, Network, Notifications
+    callHistory: 100,
+    contacts: 100,
+    contactDetails: 100,
+    callRecording: 100,
+    smsMessages: 100,
+    keywordTracker: 100,
     wifiLogger: 100,
     internetLogger: 100,
-    websiteRestrictions: 100,
-    googleSearch: 100,
-    youtube: 100,
     notifications: 100,
-    // Apps Monitoring
-    appUsageTimeline: 100,
-    installedApps: 100,
-    appBlock: 100,
-    appLimits: 100,
-    keywordTracker: 100,
-    // Live Features
-    screenStreaming: 100,
-    cameraStreaming: 100,
-    ambientListening: 100,
-    recordScreen: 100,
-    recordVideo: 100,
-    recordAudio: 100,
-    takeScreenshot: 100,
-    scheduleScreenshot: 100,
   },
 
   // Developer Mode Restrictions
