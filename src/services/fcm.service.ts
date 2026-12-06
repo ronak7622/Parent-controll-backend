@@ -37,10 +37,16 @@ const handleUnregisteredFcmToken = async (fcmToken: string, deviceId?: string) =
     }
 
     // Guard: while Device Admin is active, Android blocks uninstallation; an unregistered
-    // token here means Google Play Services rotated the token while the device was offline/asleep.
+    // token here usually means Google Play Services rotated the token while offline/asleep,
+    // OR an ultra-quick deactivate+uninstall happened before ADMIN_DISABLED reached the server.
+    // Record fcmUnregisteredAt and let processPendingAppRemovals confirm after a 5-min grace period
+    // if no heartbeat/socket arrives (cleared automatically if the app is still alive).
     if (matchedDevice.grantedPermissions?.DEVICE_ADMIN === true && matchedDevice.adminDisabledPendingRemoval !== true) {
+      if (!matchedDevice.fcmUnregisteredAt) {
+        await Device.updateOne({ _id: matchedDevice._id }, { $set: { fcmUnregisteredAt: new Date() } }).catch(() => {});
+      }
       console.log(
-        `[FCM-UNREGISTERED-SKIP] Device ${matchedDevice.deviceId} still has DEVICE_ADMIN=true. Cleared stale/rotated fcmToken without marking appRemoved.`
+        `[FCM-UNREGISTERED-GRACE] Device ${matchedDevice.deviceId} has DEVICE_ADMIN=true. Cleared stale fcmToken and started 5m grace window.`
       );
       return;
     }

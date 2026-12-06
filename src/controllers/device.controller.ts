@@ -219,6 +219,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
       appRemovedNotifiedAt: null,
       adminDisabledPendingRemoval: false,
       adminDisabledAt: null,
+      fcmUnregisteredAt: null,
       criticalPermissionsOff: false,
       criticalPermissionsOffAt: null,
       criticalPermissionsNotifiedAt: null,
@@ -724,6 +725,10 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
     }
     if (updates.fcmToken) {
       updates.fcmToken = encryptText(String(updates.fcmToken), effectiveDevId);
+      updates.fcmUnregisteredAt = null;
+    }
+    if (updates.lastSeenAt || updates.isOnline) {
+      updates.fcmUnregisteredAt = null;
     }
 
     if (Object.keys(updates).length > 0) {
@@ -1723,6 +1728,7 @@ export const processPendingAppRemovals = async () => {
         { 'grantedPermissions.DEVICE_ADMIN': false },
         { adminDisabledPendingRemoval: true },
         { criticalPermissionsOff: true },
+        { fcmUnregisteredAt: { $ne: null } },
         {
           fcmToken: { $exists: true, $nin: [null, ''] },
           lastSeenAt: { $lt: twoMinutesAgo },
@@ -1752,11 +1758,18 @@ export const processPendingAppRemovals = async () => {
       const isSocketLive = await isChildOnline(dev.deviceId, dev.pairingCode);
       if (isSocketLive) {
         lastFcmPresenceCheckMs.delete(dev.deviceId);
+        if (dev.fcmUnregisteredAt) {
+          await Device.updateOne({ _id: dev._id }, { $set: { fcmUnregisteredAt: null } }).catch(() => {});
+        }
         continue;
       }
 
       // 2. Check silence duration: how long has it been since last activity?
       const lastSeenMs = dev.lastSeenAt ? new Date(dev.lastSeenAt).getTime() : 0;
+      const fcmUnregMs = dev.fcmUnregisteredAt ? new Date(dev.fcmUnregisteredAt).getTime() : 0;
+      if (fcmUnregMs > 0 && lastSeenMs > fcmUnregMs) {
+        await Device.updateOne({ _id: dev._id }, { $set: { fcmUnregisteredAt: null } }).catch(() => {});
+      }
       const adminOffMs = dev.adminDisabledAt ? new Date(dev.adminDisabledAt).getTime() : 0;
       const silenceDurationSec = (now - lastSeenMs) / 1000;
 
@@ -1824,6 +1837,20 @@ export const processPendingAppRemovals = async () => {
           `[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED (Device Admin disabled, no valid FCM token, silent for ${Math.round(silenceDurationSec)}s).`
         );
         await confirmDeviceAppRemoved(dev.deviceId, 'ADMIN_DISABLED_UNINSTALLED');
+        continue;
+      }
+
+      // 5. 5-minute grace confirmation for ultra-quick/offline uninstall when DEVICE_ADMIN was still
+      // true in DB at the time Google FCM returned registration-token-not-registered.
+      if (
+        fcmUnregMs > 0 &&
+        lastSeenMs <= fcmUnregMs &&
+        (now - fcmUnregMs) >= 5 * 60 * 1000
+      ) {
+        console.log(
+          `[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED after 5m FCM unregistered grace period.`
+        );
+        await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
       }
     }
   } catch (err: any) {

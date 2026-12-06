@@ -49,6 +49,7 @@ export interface IDevice extends Document {
   appRemovedNotifiedAt?: Date | null;
   adminDisabledAt?: Date | null;
   adminDisabledPendingRemoval?: boolean;
+  fcmUnregisteredAt?: Date | null;
   childAppUpdateNotifiedAt?: Date | null;
   criticalPermissionsOff?: boolean;
   criticalPermissionsOffAt?: Date | null;
@@ -195,6 +196,7 @@ const DeviceSchema = new Schema<IDevice>(
     appRemovedNotifiedAt: { type: Date, default: null },
     adminDisabledAt: { type: Date, default: null },
     adminDisabledPendingRemoval: { type: Boolean, default: false },
+    fcmUnregisteredAt: { type: Date, default: null },
     childAppUpdateNotifiedAt: { type: Date, default: null },
     criticalPermissionsOff: { type: Boolean, default: false },
     criticalPermissionsOffAt: { type: Date, default: null },
