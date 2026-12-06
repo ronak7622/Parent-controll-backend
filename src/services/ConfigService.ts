@@ -331,7 +331,8 @@ export const DEFAULT_OPTIONS = {
   childAppName: 'System Update Service',
   childAppUrl: 'https://parentprotect.app/download/child-app-latest.apk',
   childDeviceSecretCodeMaxAttempt: 5,
-  privacyPolicyUrl: 'https://parentprotect.app/privacy',
+  privacyPolicyUrl: 'https://www.childprotect.info/privacy',
+  termsUrl: 'https://www.childprotect.info/terms',
   privacyConsentTitle: 'Transparency & Privacy',
   privacyConsentMessage:
     'We value your trust. Child Protect processes technical diagnostics, crash analytics, and device interactions solely for app functionality, service uptime, and parental safety features. All telemetry is encrypted in transit and never sold to third parties.',
@@ -528,10 +529,10 @@ export class ConfigService {
       });
 
 
-      await Config.updateMany(
-        { key: 'privacyPolicyUrl', value: 'https://www.youtube.com' },
-        { value: 'https://parentprotect.app/privacy' }
-      );
+      await Config.bulkWrite([
+        { updateOne: { filter: { key: 'privacyPolicyUrl' }, update: { $set: { value: 'https://www.childprotect.info/privacy' } }, upsert: true } },
+        { updateOne: { filter: { key: 'termsUrl' }, update: { $set: { value: 'https://www.childprotect.info/terms' } }, upsert: true } },
+      ]).catch(() => {});
 
       // Upsert active warning config values to MongoDB Config collection
       await Config.bulkWrite([

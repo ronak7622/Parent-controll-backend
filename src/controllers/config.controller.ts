@@ -40,7 +40,8 @@ export const getRemoteConfig = async (req: Request, res: Response) => {
           fcmSyncJitterMaxSeconds: 30, // 0-30 sec random delay on FCM push sync
           gzipCompressionSupported: true, // Enable gzip request body compression
         },
-        privacyPolicyUrl: 'https://parentprotect.app/privacy',
+        privacyPolicyUrl: 'https://www.childprotect.info/privacy',
+        termsUrl: 'https://www.childprotect.info/terms',
         supportEmail: 'support@parentprotect.app',
         supportEmailSubject: 'Parent Protect Support Request',
         supportEmailBody: 'Hello Support Team,\n\nI need help with my Parent Protect account.\n\nAccount: {phone}\nDevice: {device}\n\nDetails:\n',
