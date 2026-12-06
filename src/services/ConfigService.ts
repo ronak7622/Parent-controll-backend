@@ -562,6 +562,26 @@ export class ConfigService {
       const dbConfigs = await Config.find().lean();
       const existingKeys = new Set(dbConfigs.map((item) => item.key));
 
+      // Ensure any newly added sub-keys in DEFAULT_OPTIONS.featureMinChildAppVersion
+      // are merged into an existing DB document without overwriting custom version values.
+      const existingFeatureDoc = dbConfigs.find((item) => item.key === 'featureMinChildAppVersion');
+      if (existingFeatureDoc && existingFeatureDoc.value && typeof existingFeatureDoc.value === 'object') {
+        const mergedFeatureMap = {
+          ...DEFAULT_OPTIONS.featureMinChildAppVersion,
+          ...existingFeatureDoc.value,
+        };
+        const hasMissingSubKey = Object.keys(DEFAULT_OPTIONS.featureMinChildAppVersion).some(
+          (k) => !(k in existingFeatureDoc.value)
+        );
+        if (hasMissingSubKey) {
+          await Config.updateOne(
+            { key: 'featureMinChildAppVersion' },
+            { $set: { value: mergedFeatureMap } }
+          ).catch(() => {});
+          existingFeatureDoc.value = mergedFeatureMap;
+        }
+      }
+
       const missingDocs: { key: string; value: any }[] = [];
       for (const [key, value] of Object.entries(DEFAULT_OPTIONS)) {
         if (!existingKeys.has(key)) {
