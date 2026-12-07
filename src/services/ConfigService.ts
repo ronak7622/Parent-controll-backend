@@ -497,67 +497,44 @@ export class ConfigService {
     }
 
     try {
-      // Purge legacy key documents and corrupted character-indexed demo docs from Mongo
+      // Purge only legacy/deprecated key documents from Mongo
       await Config.deleteMany({
-        $or: [
-          {
-            key: {
-              $in: [
-                'playStoreUrl',
-                'childAppUpdateTitle',
-                'childAppUpdateMessage',
-                'featureMinVersion',
-                'permissionGuides',
-                'manualScreenshotDefaultQuality',
-                'keywordTrackerScreenshotDefaultQuality',
-                'manualScreenshotQualityOptions',
-                'keywordTrackerScreenshotQualityOptions',
-                'defaultAutoDeleteDays',
-                'defaultGraceHours',
-                'graceHoursOptions',
-                'graceDays',
-                'storageBackupAfterExpirPlan',
-                'planValidityExpireNotificationIntervalMin',
-                'testPlanPhones',
-                'testPlanEmails',
-                'expringSoonWarNotificationBeforeDay',
-                'expringSoonWarNotificationInterval',
-                'expringSoonWarDialogBeforeDay',
-                'expringSoonWarDialogInterval',
-                'expredWarNotificationAfterDay',
-                'expredWarNotificationInterval',
-                'expredWarDialogAfterDay',
-                'expredWarDialogInterval',
-                'storageWarnPercent',
-                'storageWarnNotificationIntervalMin',
-                'storageWarnPercentForDialog',
-                'storageWarnIntervalForDialog',
-                'demoPictures',
-                'demoKeywordScreenshots',
-              ],
-            },
-          },
-          { key: /^demo/ },
-        ],
+        key: {
+          $in: [
+            'playStoreUrl',
+            'childAppUpdateTitle',
+            'childAppUpdateMessage',
+            'featureMinVersion',
+            'permissionGuides',
+            'manualScreenshotDefaultQuality',
+            'keywordTrackerScreenshotDefaultQuality',
+            'manualScreenshotQualityOptions',
+            'keywordTrackerScreenshotQualityOptions',
+            'defaultAutoDeleteDays',
+            'defaultGraceHours',
+            'graceHoursOptions',
+            'graceDays',
+            'storageBackupAfterExpirPlan',
+            'planValidityExpireNotificationIntervalMin',
+            'testPlanPhones',
+            'testPlanEmails',
+            'expringSoonWarNotificationBeforeDay',
+            'expringSoonWarNotificationInterval',
+            'expringSoonWarDialogBeforeDay',
+            'expringSoonWarDialogInterval',
+            'expredWarNotificationAfterDay',
+            'expredWarNotificationInterval',
+            'expredWarDialogAfterDay',
+            'expredWarDialogInterval',
+            'storageWarnPercent',
+            'storageWarnNotificationIntervalMin',
+            'storageWarnPercentForDialog',
+            'storageWarnIntervalForDialog',
+            'demoPictures',
+            'demoKeywordScreenshots',
+          ],
+        },
       });
-
-
-      await Config.bulkWrite([
-        { updateOne: { filter: { key: 'privacyPolicyUrl' }, update: { $set: { value: 'https://www.childprotect.info/privacy' } }, upsert: true } },
-        { updateOne: { filter: { key: 'termsUrl' }, update: { $set: { value: 'https://www.childprotect.info/terms' } }, upsert: true } },
-      ]).catch(() => {});
-
-      // Upsert active warning config values to MongoDB Config collection
-      await Config.bulkWrite([
-        { updateOne: { filter: { key: 'permissionOffWarNotificationIntervalInMinute' }, update: { $set: { value: 2 } }, upsert: true } },
-        { updateOne: { filter: { key: 'permissionOffWarNotificationAfterTimeInMinute' }, update: { $set: { value: 10 } }, upsert: true } },
-        { updateOne: { filter: { key: 'permissionOffWarDialogIntervalInMinute' }, update: { $set: { value: 3 } }, upsert: true } },
-        { updateOne: { filter: { key: 'permissionOffWarDialogAfterTimeInMinute' }, update: { $set: { value: 15 } }, upsert: true } },
-        { updateOne: { filter: { key: 'appRemovedWarNotificationIntervalInMinute' }, update: { $set: { value: 3 } }, upsert: true } },
-        { updateOne: { filter: { key: 'appRemovedWarNotificationAfterTimeInMinute' }, update: { $set: { value: 15 } }, upsert: true } },
-        { updateOne: { filter: { key: 'appRemovedWarDialogIntervalInMinute' }, update: { $set: { value: 2 } }, upsert: true } },
-        { updateOne: { filter: { key: 'appRemovedWarDialogAfterTimeInMinute' }, update: { $set: { value: 10 } }, upsert: true } },
-      ]).catch(() => {});
 
       const dbConfigs = await Config.find().lean();
       const existingKeys = new Set(dbConfigs.map((item) => item.key));
