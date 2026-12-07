@@ -452,12 +452,21 @@ const processSubscriptionJobs = async () => {
 
   // -----------------------------------------------------------------
   // 4. SCHEDULED BATCH CHILD APP CRITICAL UPDATE FCM NOTIFICATIONS (Multi-Device Grouped)
-  // Fires periodically when childAppNeedToUpdate is true, parent has active plan,
-  // device is not appRemoved, and appVersionCode < childAppVersion.
+  // Fires ONLY for Critical child devices:
+  //   - appVersionCode < childAppMinSupportedVersion (even if latest release is soft), OR
+  //   - childAppNeedToUpdate === true && appVersionCode < childAppVersion
+  // Soft-only outdated devices do NOT receive FCM notifications.
   // -----------------------------------------------------------------
-  if (options.childAppNeedToUpdate === true && Number(options.childAppVersion) > 0) {
+  const targetChildVersion = Number(options.childAppVersion) || 100;
+  const minSupportedChildVersion = Number(options.childAppMinSupportedVersion ?? 100);
+  const criticalCutoffVersion =
+    options.childAppNeedToUpdate === true
+      ? Math.max(targetChildVersion, minSupportedChildVersion)
+      : minSupportedChildVersion;
+
+  if (criticalCutoffVersion > 100 || options.childAppNeedToUpdate === true) {
     try {
-      const targetVersion = Number(options.childAppVersion);
+      const targetVersion = targetChildVersion;
       const updateIntervalMin = Number(options.childAppNeedToUpdateIntervalForNotification) || 1440;
       const outdatedDevices = await Device.find({
         parentUserId: { $exists: true, $ne: null },
@@ -465,7 +474,7 @@ const processSubscriptionJobs = async () => {
         isSetupComplete: true,
         appRemoved: { $ne: true },
         $or: [
-          { appVersionCode: { $lt: targetVersion } },
+          { appVersionCode: { $lt: criticalCutoffVersion } },
           { appVersionCode: { $exists: false } },
           { appVersionCode: null },
         ],
@@ -498,15 +507,15 @@ const processSubscriptionJobs = async () => {
             const parentTopic = `parent_${parentUserId}`;
             const versionName = options.childAppVersionName || `v${targetVersion}`;
 
-            const devPayloadList = pOutdatedList.map((d) => ({
+            const devPayloadList = dueOutdated.map((d) => ({
               deviceId: String(d.deviceId),
               deviceName: d.deviceName || 'Child Device',
               appVersionCode: d.appVersionCode || 0,
               appVersionName: d.appVersionName || '',
             }));
 
-            if (pOutdatedList.length === 1) {
-              const dev = pOutdatedList[0];
+            if (dueOutdated.length === 1) {
+              const dev = dueOutdated[0];
               const devName = dev.deviceName || 'Child Device';
               await sendLocalizedFcmTopicNotification(
                 parentTopic,
@@ -528,19 +537,19 @@ const processSubscriptionJobs = async () => {
                 }
               );
             } else {
-              const deviceList = pOutdatedList.map((d) => d.deviceName || 'Child Device').join(', ');
+              const deviceList = dueOutdated.map((d) => d.deviceName || 'Child Device').join(', ');
               await sendLocalizedFcmTopicNotification(
                 parentTopic,
                 'CHILD_APP_UPDATE_REQUIRED_MULTI',
                 {
-                  count: pOutdatedList.length,
+                  count: dueOutdated.length,
                   deviceList,
                   versionName,
                 },
                 lang,
                 {
                   type: 'CHILD_APP_UPDATE_REQUIRED',
-                  deviceCount: String(pOutdatedList.length),
+                  deviceCount: String(dueOutdated.length),
                   versionCode: String(targetVersion),
                   versionName,
                   devices: JSON.stringify(devPayloadList),
@@ -550,7 +559,7 @@ const processSubscriptionJobs = async () => {
 
             const dueIds = dueOutdated.map((d) => d._id);
             await Device.updateMany({ _id: { $in: dueIds } }, { $set: { childAppUpdateNotifiedAt: now } });
-            console.log(`[DEVICE-ALERT-QUEUE] Sent Child App Update FCM to parent_${parentUserId} for ${pOutdatedList.length} device(s)`);
+            console.log(`[DEVICE-ALERT-QUEUE] Sent Child App Update FCM to parent_${parentUserId} for ${dueOutdated.length} due device(s)`);
           }
         }
       }

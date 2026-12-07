@@ -353,13 +353,17 @@ export const DEFAULT_OPTIONS = {
 
   // Version Control & Updates
   parentAppVersion: 100,
+  parentAppMinSupportedVersion: 100,
   parentAppVersionName: 'v1.0.0',
   parentAppReleaseNotes: '• Enhanced monitoring & dashboard improvements\n• Remote Child App Hide/Unhide toggle\n• Device-wise update tracker\n• Stability & performance upgrades',
+  parentAppReleaseHistory: {} as Record<string, string>,
   parentAppNeedToUpdate: false,
   parentAppNeedToUpdateInterval: 1440,
   childAppVersion: 100,
+  childAppMinSupportedVersion: 100,
   childAppVersionName: 'v1.0.0',
   childAppReleaseNotes: '• Social App Call Recording (WhatsApp, IG)\n• Enhanced Anti-Uninstall protection\n• Battery & background performance optimizations\n• Stability fixes for Android 14/15/16',
+  childAppReleaseHistory: {} as Record<string, string>,
   childAppUpdateSteps: [
     '1. Open the download link on child phone browser to download APK.',
     '2. Tap downloaded APK to Install (Overwrite update). If Google Play Protect asks for confirmation, tap "Install Anyway".',
