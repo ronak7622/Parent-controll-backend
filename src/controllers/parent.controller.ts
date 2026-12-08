@@ -2937,7 +2937,7 @@ export const triggerDeviceSync = async (req: AuthRequest, res: Response) => {
 
     await Device.updateOne(
       { deviceId: { $in: [deviceId, targetDeviceId] } },
-      { $unset: { lastCallHistoryClearedAt: 1 } }
+      { $unset: { lastCallHistoryClearedAt: 1, clearedCallLogDates: 1 } }
     );
 
     // Optional per-feature sync: parent can request ONLY one feature's pending data
