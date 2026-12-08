@@ -28,7 +28,7 @@ import { ScheduleConfig } from '../models/ScheduleConfig';
 import { sendFcmDataCommand, sendFcmDirectNotification, sendFcmTopicNotification, sendLocalizedFcmTopicNotification, validateFcmTokenUnregistered } from '../services/fcm.service';
 import { formatRelativeDateTimeForNotification } from '../config/notificationTemplates';
 import { ConfigService } from '../services/ConfigService';
-import { getSignalingIo, isChildOnline } from '../signaling/webrtc.signaling';
+import { getSignalingIo, isChildOnline, sendCommandAndWaitAck } from '../signaling/webrtc.signaling';
 import { cacheService, getRedisClient } from '../services/cache.service';
 
 // "1h 5m" / "45m" / "30s"
@@ -1327,6 +1327,54 @@ export const updateDeviceProtection = async (req: AuthRequest, res: Response) =>
 
         if (!isChildSocketLive || device.appRemoved === true) {
           // Immediately mark device offline in DB so UI reflects reality immediately without waiting 2.5 minutes!
+          await Device.updateOne({ _id: device._id }, { $set: { isOnline: false } });
+          const io = getSignalingIo();
+          if (io) {
+            io.to(device.deviceId).emit('device-status-changed', {
+              deviceId: device.deviceId,
+              isOnline: false,
+              lastSeenAt: device.lastSeenAt,
+            });
+            if (device.parentUserId) {
+              io.to(`parent_${device.parentUserId}`).emit('device-status-changed', {
+                deviceId: device.deviceId,
+                isOnline: false,
+                lastSeenAt: device.lastSeenAt,
+              });
+            }
+          }
+
+          return res.status(400).json({
+            success: false,
+            code: 'DEVICE_OFFLINE',
+            error: 'DEVICE_OFFLINE',
+            offline: true,
+            message: 'Child device is offline or has no internet connection. App visibility cannot be changed.',
+            isAppHidden: device.isAppHidden,
+          });
+        }
+
+        // Verify live reachability via real-time ACK before mutating isAppHidden in DB
+        const plainSecretPreview = device.secretCode
+          ? decryptDeterministic(device.secretCode, device.deviceId) || device.secretCode
+          : '';
+        const cleanSecretPreview = plainSecretPreview.startsWith('scrypt:') ? '' : plainSecretPreview;
+        const ackResult = await sendCommandAndWaitAck(
+          device.deviceId,
+          {
+            command: 'UPDATE_RULES',
+            deviceId: device.deviceId,
+            restrictions: {
+              secretCode: cleanSecretPreview,
+              secureOurChildApp: device.secureOurChildApp,
+              isAppHidden: isHidingRequested,
+              hideApp: isHidingRequested,
+            },
+          },
+          5000
+        );
+
+        if (!ackResult.ok) {
           await Device.updateOne({ _id: device._id }, { $set: { isOnline: false } });
           const io = getSignalingIo();
           if (io) {

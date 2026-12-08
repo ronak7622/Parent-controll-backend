@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { Server as HttpServer } from 'http';
 import { createAdapter } from '@socket.io/redis-adapter';
@@ -13,6 +14,7 @@ import { ConfigService } from '../services/ConfigService';
 import { decryptDeterministic } from '../utils/crypto.utils';
 
 let signalingIo: any = null;
+const pendingCommandAcks = new Map<string, (data: any) => void>();
 
 export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => {
   const io = new SocketIOServer(httpServer, {
@@ -577,6 +579,16 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       }
     });
 
+    socket.on('remote-command-ack', (data: any) => {
+      const ackId = data?.ackId;
+      if (!ackId) return;
+      const resolver = pendingCommandAcks.get(ackId);
+      if (resolver) {
+        pendingCommandAcks.delete(ackId);
+        resolver(data);
+      }
+    });
+
     // Relay SDP Offer (from Child or Parent)
     socket.on('offer', (data: any) => {
       const deviceId = data?.deviceId;
@@ -836,4 +848,35 @@ export const isChildOnline = async (deviceId?: string, alternateId?: string): Pr
     } catch (_) {}
   }
   return false;
+};
+
+/**
+ * Emits a remote-command to the child device and waits for real-time delivery ACK.
+ * Prevents false "success" responses when the child's internet dropped before socket pingTimeout.
+ */
+export const sendCommandAndWaitAck = (
+  deviceId: string,
+  payload: Record<string, any>,
+  timeoutMs = 5000
+): Promise<{ ok: boolean; data?: any }> => {
+  const ns: any = signalingIo;
+  if (!ns || !deviceId) return Promise.resolve({ ok: false });
+
+  const ackId = crypto.randomUUID();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCommandAcks.delete(ackId);
+      resolve({ ok: false });
+    }, timeoutMs);
+
+    pendingCommandAcks.set(ackId, (data: any) => {
+      clearTimeout(timer);
+      resolve({ ok: true, data });
+    });
+
+    ns.to(deviceId).emit('remote-command', {
+      ...payload,
+      ackId,
+    });
+  });
 };
