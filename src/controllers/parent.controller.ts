@@ -251,9 +251,19 @@ export const deleteBrowserHistoryForDevice = async (req: AuthRequest, res: Respo
 
     if (!tab) {
       if (cleanDate) {
-        await Device.updateMany({ deviceId }, { $addToSet: { clearedBrowserDates: cleanDate } });
+        const clearCutoffMs = Date.now();
+        await Device.updateMany(
+          { deviceId },
+          {
+            $set: { [`clearedBrowserDateCutoffs.${cleanDate}`]: clearCutoffMs },
+            $pull: { clearedBrowserDates: cleanDate },
+          }
+        );
       } else {
-        await Device.updateMany({ deviceId }, { $set: { lastBrowserClearedAt: new Date(), clearedBrowserDates: [] } });
+        await Device.updateMany(
+          { deviceId },
+          { $set: { lastBrowserClearedAt: new Date(), clearedBrowserDates: [], clearedBrowserDateCutoffs: {} } }
+        );
       }
     }
 
@@ -402,9 +412,19 @@ export const deleteYouTubeHistoryForDevice = async (req: AuthRequest, res: Respo
     const result = await YouTubeHistory.deleteMany(query);
 
     if (date) {
-      await Device.updateMany({ deviceId }, { $addToSet: { clearedYoutubeDates: date as string } });
+      const clearCutoffMs = Date.now();
+      await Device.updateMany(
+        { deviceId },
+        {
+          $set: { [`clearedYoutubeDateCutoffs.${date as string}`]: clearCutoffMs },
+          $pull: { clearedYoutubeDates: date as string },
+        }
+      );
     } else {
-      await Device.updateMany({ deviceId }, { $set: { lastYoutubeClearedAt: new Date(), clearedYoutubeDates: [] } });
+      await Device.updateMany(
+        { deviceId },
+        { $set: { lastYoutubeClearedAt: new Date(), clearedYoutubeDates: [], clearedYoutubeDateCutoffs: {} } }
+      );
     }
 
     const freedBytes = (result.deletedCount || 0) * 300;
@@ -2805,9 +2825,13 @@ export const deleteSelectedDayCallLogs = async (req: AuthRequest, res: Response)
     const result = await CallLog.deleteMany(query);
 
     if (!hasPhoneFilter) {
+      const clearCutoffMs = Date.now();
       await Device.updateMany(
         { deviceId: { $in: [deviceId, targetDeviceId] } },
-        { $addToSet: { clearedCallLogDates: date as string } }
+        {
+          $set: { [`clearedCallLogDateCutoffs.${date as string}`]: clearCutoffMs },
+          $pull: { clearedCallLogDates: date as string },
+        }
       );
     }
 
@@ -2858,7 +2882,7 @@ export const deleteAllCallLogs = async (req: AuthRequest, res: Response) => {
       const clearTime = new Date();
       await Device.updateOne(
         { deviceId: { $in: [deviceId, targetDeviceId] } },
-        { $set: { lastCallHistoryClearedAt: clearTime } }
+        { $set: { lastCallHistoryClearedAt: clearTime, clearedCallLogDates: [], clearedCallLogDateCutoffs: {} } }
       );
 
       const io = getSignalingIo();

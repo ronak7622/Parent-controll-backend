@@ -90,6 +90,23 @@ export const getLocalDateString = (d?: any, timeZone?: string): string => {
   return getDateStringInTimeZone(d ?? new Date(), timeZone);
 };
 
+/**
+ * Returns true if an item falls within a previously cleared day cutoff (skipping stale re-ingest
+ * while allowing new activity recorded AFTER the parent clicked Delete Day).
+ */
+const shouldSkipClearedDateItem = (
+  itemTime: Date,
+  clearedDatesSet: Set<string>,
+  dateCutoffs?: Record<string, number>
+): boolean => {
+  const itemDateStr = getLocalDateString(itemTime);
+  const cutoff = dateCutoffs?.[itemDateStr];
+  if (cutoff && itemTime.getTime() <= Number(cutoff)) {
+    return true;
+  }
+  return !cutoff && clearedDatesSet.has(itemDateStr);
+};
+
 const resolveChildTimeZone = async (deviceId?: string): Promise<string | undefined> => {
   if (!deviceId) return undefined;
   const dev = await Device.findOne({ deviceId }).select('timeZone timezone').lean();
@@ -464,7 +481,7 @@ export const ingestBrowserHistory = async (req: Request, res: Response) => {
 
       const itemTime = item.timestamp ? new Date(item.timestamp) : new Date();
       if (lastClearedTime > 0 && itemTime.getTime() <= lastClearedTime) continue;
-      if (clearedDatesSet.has(getLocalDateString(itemTime))) continue;
+      if (shouldSkipClearedDateItem(itemTime, clearedDatesSet, (device as any)?.clearedBrowserDateCutoffs)) continue;
 
       const domainVal = String(item.domain || item.url || '').toLowerCase();
       const docData: any = {
@@ -653,7 +670,7 @@ export const ingestYouTubeHistory = async (req: Request, res: Response) => {
     }).filter((d: any) => {
       if (!d.deviceId || !d.title) return false;
       if (lastClearedTime > 0 && d.timestamp.getTime() <= lastClearedTime) return false;
-      if (clearedDatesSet.has(getLocalDateString(d.timestamp))) return false;
+      if (shouldSkipClearedDateItem(d.timestamp, clearedDatesSet, (device as any)?.clearedYoutubeDateCutoffs)) return false;
       return true;
     });
 
@@ -1312,9 +1329,9 @@ export const ingestCallLogs = async (req: Request, res: Response) => {
         continue;
       }
 
-      // If parent previously deleted call history for this specific date, don't re-ingest
-      const itemDateStr = getLocalDateString(startTime);
-      if (clearedDatesSet.has(itemDateStr)) {
+      // If parent previously deleted call history for this specific date, skip calls up to that clear time,
+      // while still allowing new calls made AFTER the clear time on that same day (e.g. Today).
+      if (shouldSkipClearedDateItem(startTime, clearedDatesSet, (device as any)?.clearedCallLogDateCutoffs)) {
         continue;
       }
 

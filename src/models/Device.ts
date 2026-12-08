@@ -68,12 +68,15 @@ export interface IDevice extends Document {
   blockedOutgoingPhoneNumbers: string[];
   lastCallHistoryClearedAt?: Date;
   clearedCallLogDates?: string[];
+  clearedCallLogDateCutoffs?: Record<string, number>;
   lastSmsClearedAt?: Date;
   clearedSmsDates?: string[];
   lastBrowserClearedAt?: Date;
   clearedBrowserDates?: string[];
+  clearedBrowserDateCutoffs?: Record<string, number>;
   lastYoutubeClearedAt?: Date;
   clearedYoutubeDates?: string[];
+  clearedYoutubeDateCutoffs?: Record<string, number>;
   lastLocationClearedAt?: Date;
   clearedLocationDates?: string[];
   lastNotificationClearedAt?: Date;
@@ -225,12 +228,15 @@ const DeviceSchema = new Schema<IDevice>(
     blockedOutgoingPhoneNumbers: [{ type: String }],
     lastCallHistoryClearedAt: { type: Date },
     clearedCallLogDates: [{ type: String }],
+    clearedCallLogDateCutoffs: { type: Schema.Types.Mixed, default: {} },
     lastSmsClearedAt: { type: Date },
     clearedSmsDates: [{ type: String }],
     lastBrowserClearedAt: { type: Date },
     clearedBrowserDates: [{ type: String }],
+    clearedBrowserDateCutoffs: { type: Schema.Types.Mixed, default: {} },
     lastYoutubeClearedAt: { type: Date },
     clearedYoutubeDates: [{ type: String }],
+    clearedYoutubeDateCutoffs: { type: Schema.Types.Mixed, default: {} },
     lastLocationClearedAt: { type: Date },
     clearedLocationDates: [{ type: String }],
     lastNotificationClearedAt: { type: Date },
