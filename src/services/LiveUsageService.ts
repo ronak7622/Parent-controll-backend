@@ -661,9 +661,9 @@ export class LiveUsageService {
     const elapsedMs = Math.max(0, Date.now() - startTime.getTime());
     const elapsedSeconds = Math.floor(elapsedMs / 1000);
 
-    // If stream disconnected in less than 5 seconds (immediate abort/network glitch), do not charge parent
-    if (elapsedSeconds < 5 && reason !== 'CUTOFF_TIMEOUT') {
-      console.log(`[LIVE-USAGE-END] Session ${session.sessionId} ran for only ${elapsedSeconds}s (< 5s grace). No minutes charged.`);
+    // If stream disconnected in less than 1 second (0s immediate abort), do not charge parent
+    if (elapsedSeconds < 1 && reason !== 'CUTOFF_TIMEOUT') {
+      console.log(`[LIVE-USAGE-END] Session ${session.sessionId} ran for ${elapsedSeconds}s (< 1s grace). No minutes charged.`);
       return 0;
     }
 
