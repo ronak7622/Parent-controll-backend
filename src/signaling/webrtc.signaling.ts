@@ -15,6 +15,7 @@ import { decryptDeterministic } from '../utils/crypto.utils';
 
 let signalingIo: any = null;
 const pendingCommandAcks = new Map<string, (data: any) => void>();
+const pendingDevicePings = new Map<string, Set<(data: any) => void>>();
 
 export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => {
   const io = new SocketIOServer(httpServer, {
@@ -703,6 +704,14 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Real-time Permission Status Updates (Child -> Parent during Pairing & Setup)
     socket.on('permission-status-update', async (data: any) => {
       const deviceId = data?.deviceId || socket.data.deviceId;
+      if (deviceId) {
+        const waiters = pendingDevicePings.get(deviceId);
+        if (waiters && waiters.size > 0) {
+          for (const resolvePing of Array.from(waiters)) {
+            resolvePing(data);
+          }
+        }
+      }
       console.log(`[PERMISSION-STATUS] Relaying live permission status update for device: ${deviceId}`);
       if (deviceId) {
         if (data?.permissions && typeof data.permissions === 'object') {
@@ -864,19 +873,42 @@ export const sendCommandAndWaitAck = (
 
   const ackId = crypto.randomUUID();
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
       pendingCommandAcks.delete(ackId);
+      const set = pendingDevicePings.get(deviceId);
+      if (set) {
+        set.delete(onLiveResponse);
+        if (set.size === 0) pendingDevicePings.delete(deviceId);
+      }
+    };
+
+    const onLiveResponse = (data: any) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ ok: true, data });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({ ok: false });
     }, timeoutMs);
 
-    pendingCommandAcks.set(ackId, (data: any) => {
-      clearTimeout(timer);
-      resolve({ ok: true, data });
-    });
+    pendingCommandAcks.set(ackId, onLiveResponse);
+    if (!pendingDevicePings.has(deviceId)) {
+      pendingDevicePings.set(deviceId, new Set());
+    }
+    pendingDevicePings.get(deviceId)!.add(onLiveResponse);
 
     ns.to(deviceId).emit('remote-command', {
       ...payload,
       ackId,
     });
+    // Also send request-permission-status so existing child APKs without remote-command-ack respond immediately when online
+    ns.to(deviceId).emit('request-permission-status', { deviceId });
   });
 };
