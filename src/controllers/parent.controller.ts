@@ -2753,13 +2753,27 @@ export const deleteAppLimit = async (req: AuthRequest, res: Response) => {
   }
 };
 
+const buildPhoneNumberMatchOr = (phoneNumber: string, targetDeviceId: string) => {
+  const trimmed = String(phoneNumber).trim();
+  const cleanTarget = trimmed.replace(/[^0-9]/g, '');
+  const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
+  const flexRegex = lastDigits.split('').join('[^0-9]*');
+  const encTarget = encryptDeterministic(trimmed, targetDeviceId);
+  return [
+    { phoneNumber },
+    { phoneNumber: encTarget },
+    ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : []),
+  ];
+};
+
 /**
  * Delete Call Logs for a specific date (Parent App / Database only)
+ * Optionally scoped to a specific phoneNumber when deleting from per-contact history.
  */
 export const deleteSelectedDayCallLogs = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date } = req.query;
+    const { date, phoneNumber } = req.query;
 
     if (!date) {
       return res.status(400).json({ success: false, message: 'date query param (YYYY-MM-DD) is required' });
@@ -2778,20 +2792,31 @@ export const deleteSelectedDayCallLogs = async (req: AuthRequest, res: Response)
       return res.status(400).json({ success: false, message: 'Invalid date format' });
     }
 
-    const result = await CallLog.deleteMany({
+    const query: any = {
       deviceId: { $in: [deviceId, targetDeviceId] },
       timestamp: { $gte: bounds.start, $lte: bounds.end },
-    });
+    };
 
-    await Device.updateMany(
-      { deviceId: { $in: [deviceId, targetDeviceId] } },
-      { $addToSet: { clearedCallLogDates: date as string } }
-    );
+    const hasPhoneFilter = typeof phoneNumber === 'string' && phoneNumber.trim().length > 0;
+    if (hasPhoneFilter) {
+      query.$or = buildPhoneNumberMatchOr(phoneNumber as string, targetDeviceId);
+    }
+
+    const result = await CallLog.deleteMany(query);
+
+    if (!hasPhoneFilter) {
+      await Device.updateMany(
+        { deviceId: { $in: [deviceId, targetDeviceId] } },
+        { $addToSet: { clearedCallLogDates: date as string } }
+      );
+    }
 
     const freedBytes = (result.deletedCount || 0) * 250;
     return res.json({
       success: true,
-      message: `Deleted ${result.deletedCount} call logs for ${date}`,
+      message: hasPhoneFilter
+        ? `Deleted ${result.deletedCount} call logs for contact on ${date}`
+        : `Deleted ${result.deletedCount} call logs for ${date}`,
       deletedCount: result.deletedCount,
       freedBytes,
       bytesFreed: freedBytes,
@@ -2803,10 +2828,12 @@ export const deleteSelectedDayCallLogs = async (req: AuthRequest, res: Response)
 
 /**
  * Delete All Call Logs for a device (Parent App / Database only)
+ * Optionally scoped to a specific phoneNumber when deleting from per-contact history.
  */
 export const deleteAllCallLogs = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
+    const { phoneNumber } = req.query;
 
     let targetDeviceId = deviceId;
     if (mongoose.isValidObjectId(deviceId)) {
@@ -2816,28 +2843,39 @@ export const deleteAllCallLogs = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const result = await CallLog.deleteMany({
+    const query: any = {
       deviceId: { $in: [deviceId, targetDeviceId] },
-    });
+    };
 
-    const clearTime = new Date();
-    await Device.updateOne(
-      { deviceId: { $in: [deviceId, targetDeviceId] } },
-      { $set: { lastCallHistoryClearedAt: clearTime } }
-    );
+    const hasPhoneFilter = typeof phoneNumber === 'string' && phoneNumber.trim().length > 0;
+    if (hasPhoneFilter) {
+      query.$or = buildPhoneNumberMatchOr(phoneNumber as string, targetDeviceId);
+    }
 
-    const io = getSignalingIo();
-    if (io) {
-      io.to(targetDeviceId).emit('call-history-cleared', { timestamp: clearTime.getTime() });
-      if (targetDeviceId !== deviceId) {
-        io.to(deviceId).emit('call-history-cleared', { timestamp: clearTime.getTime() });
+    const result = await CallLog.deleteMany(query);
+
+    if (!hasPhoneFilter) {
+      const clearTime = new Date();
+      await Device.updateOne(
+        { deviceId: { $in: [deviceId, targetDeviceId] } },
+        { $set: { lastCallHistoryClearedAt: clearTime } }
+      );
+
+      const io = getSignalingIo();
+      if (io) {
+        io.to(targetDeviceId).emit('call-history-cleared', { timestamp: clearTime.getTime() });
+        if (targetDeviceId !== deviceId) {
+          io.to(deviceId).emit('call-history-cleared', { timestamp: clearTime.getTime() });
+        }
       }
     }
 
     const freedBytes = (result.deletedCount || 0) * 250;
     return res.json({
       success: true,
-      message: `Deleted all ${result.deletedCount} call logs for device`,
+      message: hasPhoneFilter
+        ? `Deleted ${result.deletedCount} call logs for contact`
+        : `Deleted all ${result.deletedCount} call logs for device`,
       deletedCount: result.deletedCount,
       freedBytes,
       bytesFreed: freedBytes,
