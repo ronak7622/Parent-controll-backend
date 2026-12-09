@@ -1614,7 +1614,7 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
     const callRawId = req.body.idempotencyKey || req.body.sessionId || timestamp;
     const callFileId = (callRawId && String(callRawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
       crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
-    const audioUrl = await uploadDirectBuffer(buffer, `recordings/${deviceId}/${callFileId}.m4a`, 'audio/mp4');
+    const audioUrl = await uploadDirectBuffer(buffer, `recordings/call_recording/${deviceId}/${callFileId}.m4a`, 'audio/mp4');
 
     const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
 
@@ -1726,7 +1726,7 @@ export const ingestCallRecordingStream = async (req: Request, res: Response) => 
         const streamRawId = req.headers['x-idempotency-key'] || timestampMs;
         const streamFileId = (streamRawId && String(streamRawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)) ||
           crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
-        const audioUrl = await uploadDirectBuffer(buffer, `recordings/${deviceId}/${streamFileId}.m4a`, 'audio/mp4');
+        const audioUrl = await uploadDirectBuffer(buffer, `recordings/call_recording/${deviceId}/${streamFileId}.m4a`, 'audio/mp4');
 
         let fileSizeBytes = buffer.length;
         if (audioUrl && audioUrl.startsWith('http')) {
@@ -1800,7 +1800,7 @@ export const getCallRecordingPresignedUrl = async (req: Request, res: Response) 
     const rawId = idempotencyKey || sessionId || (timestamp ? String(timestamp) : '');
     const safeId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
     const fileId = safeId || uuidv4();
-    const objectKey = `recordings/${deviceId}/${fileId}.m4a`;
+    const objectKey = `recordings/call_recording/${deviceId}/${fileId}.m4a`;
     const presigned = await generatePresignedPutUrl(objectKey, 'audio/mp4', 900);
 
     return res.json({
