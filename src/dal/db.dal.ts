@@ -36,3 +36,42 @@ export function clampPaginationLimit(rawLimit: any, maxLimit = 200, defaultLimit
   return Math.min(parsed, maxLimit);
 }
 
+export interface PageParams {
+  pageNum: number;
+  limitNum: number;
+  skip: number;
+}
+
+/**
+ * Parses and clamps `page` and `limit` query parameters for uniform pagination across endpoints.
+ */
+export function parsePageParams(
+  rawPage: any,
+  rawLimit: any,
+  maxLimit = 200,
+  defaultLimit = 50,
+): PageParams {
+  const parsedPage = parseInt(rawPage as string, 10);
+  const pageNum = !isNaN(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+  const limitNum = clampPaginationLimit(rawLimit, maxLimit, defaultLimit);
+  return {
+    pageNum,
+    limitNum,
+    skip: (pageNum - 1) * limitNum,
+  };
+}
+
+/**
+ * Builds consistent pagination metadata without breaking legacy top-level fields.
+ */
+export function buildPaginationMeta(pageNum: number, limitNum: number, total: number) {
+  const totalPages = limitNum > 0 ? Math.max(1, Math.ceil(total / limitNum)) : 1;
+  return {
+    total,
+    page: pageNum,
+    limit: limitNum,
+    totalPages,
+    hasMore: pageNum * limitNum < total,
+  };
+}
+

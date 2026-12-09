@@ -13,6 +13,7 @@ import { StorageAccountingService } from '../services/StorageAccountingService';
 import { DeletedRecording } from '../models/DeletedRecording';
 import { deleteMediaFromR2, bulkDeleteMediaFromR2, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, uploadDirectBuffer, isR2Configured } from '../services/r2.service';
 import { config } from '../config/env';
+import { parsePageParams, buildPaginationMeta } from '../dal/db.dal';
 import { checkQuotaBlocked } from './ingest.controller';
 
 // Format duration helper
@@ -409,7 +410,7 @@ export const getActiveRecordingStatus = async (req: Request, res: Response) => {
  */
 export const getRecordings = async (req: Request, res: Response) => {
   try {
-    const { deviceId: inputDeviceId, type, date, limit = 100 } = req.query;
+    const { deviceId: inputDeviceId, type, date, page = 1, limit = 50 } = req.query;
 
     if (!inputDeviceId || typeof inputDeviceId !== 'string') {
       return res.status(400).json({ success: false, message: 'deviceId parameter is required' });
@@ -435,9 +436,15 @@ export const getRecordings = async (req: Request, res: Response) => {
       }
     }
 
-    const list = await Recording.find(query)
-      .sort({ timestamp: -1 })
-      .limit(Number(limit) || 100);
+    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 200, 50);
+
+    const [list, total] = await Promise.all([
+      Recording.find(query)
+        .sort({ timestamp: -1 })
+        .skip(skip)
+        .limit(limitNum),
+      Recording.countDocuments(query),
+    ]);
 
     const recordings = await Promise.all(
       list.map(async (item) => ({
@@ -462,6 +469,7 @@ export const getRecordings = async (req: Request, res: Response) => {
       success: true,
       count: list.length,
       recordings,
+      ...buildPaginationMeta(pageNum, limitNum, total),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });

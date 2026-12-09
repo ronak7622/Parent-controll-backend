@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { InternetLog } from '../models/internet-log.model';
-import { getReadQuery } from '../dal/db.dal';
+import { getReadQuery, parsePageParams, buildPaginationMeta } from '../dal/db.dal';
 import { Device } from '../models/Device';
 import { checkQuotaBlocked } from './ingest.controller';
 import { encryptText, decryptText } from '../utils/crypto.utils';
@@ -195,8 +195,8 @@ export const ingestInternetLog = async (req: Request, res: Response) => {
 export const getInternetHistory = async (req: Request, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, limit: limitQuery } = req.query;
-    const limit = parseInt(limitQuery as string) || 200;
+    const { date, page = 1, limit: limitQuery = 200 } = req.query;
+    const { pageNum, limitNum, skip } = parsePageParams(page, limitQuery, 500, 100);
 
     const filter: any = { deviceId };
 
@@ -207,9 +207,13 @@ export const getInternetHistory = async (req: Request, res: Response) => {
       }
     }
 
-    const logs = await getReadQuery(InternetLog).find(filter)
-      .sort({ timestamp: -1 })
-      .limit(limit);
+    const [logs, total] = await Promise.all([
+      getReadQuery(InternetLog).find(filter)
+        .sort({ timestamp: -1 })
+        .skip(skip)
+        .limit(limitNum),
+      InternetLog.countDocuments(filter),
+    ]);
 
     const now = new Date();
     let totalBytesForDay = 0;
@@ -296,6 +300,7 @@ export const getInternetHistory = async (req: Request, res: Response) => {
         nightCount,
       },
       data: formattedLogs,
+      ...buildPaginationMeta(pageNum, limitNum, total),
     });
   } catch (error: any) {
     console.error('[INTERNET-LOG] Retrieval error:', error);
