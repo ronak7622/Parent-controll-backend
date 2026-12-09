@@ -355,7 +355,10 @@ export const logout = async (req: any, res: Response) => {
     const userId = req.user?.userId || req.user?.id || req.user?._id;
     if (userId) {
       await cacheService.set(`user_session_${userId.toString()}`, 'revoked', 365 * 86400);
-      await User.findByIdAndUpdate(userId, { $set: { currentSessionId: 'revoked' } });
+      await User.findByIdAndUpdate(userId, {
+        $set: { currentSessionId: 'revoked' },
+        $unset: { fcmToken: 1 },
+      });
     }
   } catch (_) {}
   return res.status(200).json({ success: true });
