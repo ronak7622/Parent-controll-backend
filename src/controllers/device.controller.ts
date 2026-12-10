@@ -1703,6 +1703,10 @@ export const confirmDeviceAppRemoved = async (targetDeviceId: string, reason: st
               timezone: parentTz,
             }
           );
+          await Device.updateMany(
+            { _id: { $in: allRemoved.map((d) => d._id) } },
+            { $set: { appRemovedNotifiedAt: now } }
+          );
         }
       } catch (e: any) {
         console.error('[CONFIRM-REMOVED] FCM topic notification error:', e.message);
