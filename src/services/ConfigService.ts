@@ -533,6 +533,10 @@ export class ConfigService {
             'storageWarnIntervalForDialog',
             'demoPictures',
             'demoKeywordScreenshots',
+            'parentAppNeedToUpdate',
+            'parentAppReleaseNotes',
+            'childAppNeedToUpdate',
+            'childAppReleaseNotes',
           ],
         },
       });

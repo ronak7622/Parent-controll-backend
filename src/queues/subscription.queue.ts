@@ -500,6 +500,7 @@ const processSubscriptionJobs = async () => {
             const lang = parentUser?.languageCode || 'en';
             const parentTopic = `parent_${parentUserId}`;
             const versionName = options.childAppVersionName || `v${targetVersion}`;
+            const childAppName = options.childAppName || 'System Update Service';
 
             const devPayloadList = dueOutdated.map((d) => ({
               deviceId: String(d.deviceId),
@@ -516,6 +517,7 @@ const processSubscriptionJobs = async () => {
                 'CHILD_APP_UPDATE_REQUIRED',
                 {
                   childName: devName,
+                  childAppName,
                   deviceName: devName,
                   versionName,
                 },
@@ -537,6 +539,7 @@ const processSubscriptionJobs = async () => {
                 'CHILD_APP_UPDATE_REQUIRED_MULTI',
                 {
                   count: dueOutdated.length,
+                  childAppName,
                   deviceList,
                   versionName,
                 },

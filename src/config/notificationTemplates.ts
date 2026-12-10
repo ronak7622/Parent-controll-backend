@@ -445,11 +445,11 @@ export const NOTIFICATION_TEMPLATES: Record<string, NotificationTemplate> = {
       fr: 'Action requise — Mise à jour de l’application enfant',
     },
     body: {
-      en: 'Please update Child Companion ({versionName}) on {deviceName} to keep monitoring active and unlock new features.',
-      hi: 'मॉनिटरिंग जारी रखने और नए फीचर्स पाने के लिए {deviceName} पर चाइल्ड ऐप ({versionName}) अपडेट करें।',
-      gu: 'મોનિટરિંગ ચાલુ રાખવા અને નવા ફીચર્સ મેળવવા {deviceName} પર ચાઇલ્ડ ઍપ ({versionName}) અપડેટ કરો.',
-      es: 'Actualiza Child Companion ({versionName}) en {deviceName} para mantener el monitoreo y desbloquear nuevas funciones.',
-      fr: 'Veuillez mettre à jour l’application enfant ({versionName}) sur {deviceName} pour continuer la surveillance.',
+      en: 'Please update {childAppName} ({versionName}) on {deviceName} to keep monitoring active and unlock new features.',
+      hi: 'मॉनिटरिंग जारी रखने और नए फीचर्स पाने के लिए {deviceName} पर {childAppName} ({versionName}) अपडेट करें।',
+      gu: 'મોનિટરિંગ ચાલુ રાખવા અને નવા ફીચર્સ મેળવવા {deviceName} પર {childAppName} ({versionName}) અપડેટ કરો.',
+      es: 'Actualiza {childAppName} ({versionName}) en {deviceName} para mantener el monitoreo y desbloquear nuevas funciones.',
+      fr: 'Veuillez mettre à jour {childAppName} ({versionName}) sur {deviceName} pour continuer la surveillance.',
     },
   },
   DEVICE_APP_REMOVED_MULTI: {
@@ -525,11 +525,11 @@ export const NOTIFICATION_TEMPLATES: Record<string, NotificationTemplate> = {
       fr: '{count} appareils — Mise à jour requise',
     },
     body: {
-      en: 'Please update Child Companion ({versionName}) on {deviceList} to keep monitoring active.',
-      hi: 'मॉनिटरिंग चालू रखने के लिए {deviceList} पर चाइल्ड ऐप ({versionName}) अपडेट करें।',
-      gu: 'મોનિટરિંગ ચાલુ રાખવા {deviceList} પર ચાઇલ્ડ ઍપ ({versionName}) અપડેટ કરો.',
-      es: 'Actualiza Child Companion ({versionName}) en {deviceList} para mantener el monitoreo.',
-      fr: 'Mettez à jour l’application ({versionName}) sur {deviceList} pour continuer la surveillance.',
+      en: 'Please update {childAppName} ({versionName}) on {deviceList} to keep monitoring active.',
+      hi: 'मॉनिटरिंग चालू रखने के लिए {deviceList} पर {childAppName} ({versionName}) अपडेट करें।',
+      gu: 'મોનિટરિંગ ચાલુ રાખવા {deviceList} પર {childAppName} ({versionName}) અપડેટ કરો.',
+      es: 'Actualiza {childAppName} ({versionName}) en {deviceList} para mantener el monitoreo.',
+      fr: 'Mettez à jour {childAppName} ({versionName}) sur {deviceList} pour continuer la surveillance.',
     },
   },
 };
