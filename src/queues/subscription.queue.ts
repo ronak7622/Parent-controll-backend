@@ -452,19 +452,13 @@ const processSubscriptionJobs = async () => {
 
   // -----------------------------------------------------------------
   // 4. SCHEDULED BATCH CHILD APP CRITICAL UPDATE FCM NOTIFICATIONS (Multi-Device Grouped)
-  // Fires ONLY for Critical child devices:
-  //   - appVersionCode < childAppMinSupportedVersion (even if latest release is soft), OR
-  //   - childAppNeedToUpdate === true && appVersionCode < childAppVersion
+  // Fires ONLY for Critical child devices (appVersionCode < childAppMinSupportedVersion).
   // Soft-only outdated devices do NOT receive FCM notifications.
   // -----------------------------------------------------------------
   const targetChildVersion = Number(options.childAppVersion) || 100;
-  const minSupportedChildVersion = Number(options.childAppMinSupportedVersion ?? 100);
-  const criticalCutoffVersion =
-    options.childAppNeedToUpdate === true
-      ? Math.max(targetChildVersion, minSupportedChildVersion)
-      : minSupportedChildVersion;
+  const criticalCutoffVersion = Number(options.childAppMinSupportedVersion ?? 100);
 
-  if (criticalCutoffVersion > 100 || options.childAppNeedToUpdate === true) {
+  if (criticalCutoffVersion > 100) {
     try {
       const targetVersion = targetChildVersion;
       const updateIntervalMin = Number(options.childAppNeedToUpdateIntervalForNotification) || 1440;
