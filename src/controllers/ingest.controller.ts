@@ -2115,7 +2115,7 @@ export const updateDeviceSyncStatus = async (req: Request, res: Response) => {
  */
 export const ingestInstalledApps = async (req: Request, res: Response) => {
   try {
-    const { deviceId, installedApps, isFinalChunk, currentPackages } = req.body;
+    const { deviceId, installedApps, isFinalChunk, currentPackages, uninstalledTimestamps } = req.body;
     if (!deviceId) return res.status(400).json({ success: false, message: 'deviceId is required' });
 
     if (await checkQuotaBlocked(deviceId)) {
@@ -2212,9 +2212,11 @@ export const ingestInstalledApps = async (req: Request, res: Response) => {
             // App was present previously, but absent from currently installed packages -> uninstalled
             if (appData.isInstalled !== false) {
               appData.isInstalled = false;
-              // Set uninstalledAt only on the transition — do not overwrite an existing uninstalledAt
+              // Set uninstalledAt using the exact timestamp recorded when ACTION_PACKAGE_REMOVED fired on child
               if (!appData.uninstalledAt) {
-                appData.uninstalledAt = nowMs;
+                const tsMap = uninstalledTimestamps && typeof uninstalledTimestamps === 'object' ? uninstalledTimestamps : {};
+                const recordedTs = Number((tsMap as Record<string, any>)[pkg]);
+                appData.uninstalledAt = Number.isFinite(recordedTs) && recordedTs > 0 ? recordedTs : nowMs;
               }
               newlyUninstalledApps.push(appData);
             }

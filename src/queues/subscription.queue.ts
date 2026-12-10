@@ -284,7 +284,7 @@ const processSubscriptionJobs = async () => {
           });
 
           if (dueRemoved.length > 0) {
-            const devPayloadList = dueRemoved.map((d) => {
+            const devPayloadList = removedDevs.map((d) => {
               const devRemovedTime = d.appRemovedAt ? new Date(d.appRemovedAt) : now;
               const timeText = formatRelativeDateTimeForNotification(devRemovedTime, lang, parentTz);
               return {
@@ -295,7 +295,7 @@ const processSubscriptionJobs = async () => {
               };
             });
 
-            if (dueRemoved.length === 1) {
+            if (removedDevs.length === 1) {
               const singleDev = devPayloadList[0];
               await sendLocalizedFcmTopicNotification(
                 parentTopic,
@@ -323,22 +323,22 @@ const processSubscriptionJobs = async () => {
                 parentTopic,
                 'DEVICE_APP_REMOVED_MULTI',
                 {
-                  count: dueRemoved.length,
+                  count: removedDevs.length,
                   deviceList,
                 },
                 lang,
                 {
                   type: 'APP_REMOVED',
-                  deviceCount: String(dueRemoved.length),
+                  deviceCount: String(removedDevs.length),
                   devices: JSON.stringify(devPayloadList),
                   timezone: parentTz,
                 }
               );
             }
 
-            const dueRemovedIds = dueRemoved.map((d) => d._id);
-            await Device.updateMany({ _id: { $in: dueRemovedIds } }, { $set: { appRemovedNotifiedAt: now } });
-            console.log(`[DEVICE-ALERT-QUEUE] Sent App Removed FCM to parent_${parentUserId} for ${dueRemoved.length} due device(s)`);
+            const allRemovedIds = removedDevs.map((d) => d._id);
+            await Device.updateMany({ _id: { $in: allRemovedIds } }, { $set: { appRemovedNotifiedAt: now } });
+            console.log(`[DEVICE-ALERT-QUEUE] Sent App Removed FCM to parent_${parentUserId} for ${removedDevs.length} device(s) (${dueRemoved.length} due)`);
           }
         }
 
@@ -376,7 +376,7 @@ const processSubscriptionJobs = async () => {
           });
 
           if (duePermOff.length > 0) {
-            const devPayloadList = duePermOff.map((d) => {
+            const devPayloadList = permOffDevs.map((d) => {
               const devOffTime = d.criticalPermissionsOffAt ? new Date(d.criticalPermissionsOffAt) : now;
               const timeText = formatRelativeDateTimeForNotification(devOffTime, lang, parentTz);
               return {
@@ -388,7 +388,7 @@ const processSubscriptionJobs = async () => {
               };
             });
 
-            if (duePermOff.length === 1) {
+            if (permOffDevs.length === 1) {
               const singleDev = devPayloadList[0];
               await sendLocalizedFcmTopicNotification(
                 parentTopic,
@@ -416,22 +416,22 @@ const processSubscriptionJobs = async () => {
                 parentTopic,
                 'DEVICE_CRITICAL_PERM_OFF_MULTI',
                 {
-                  count: duePermOff.length,
+                  count: permOffDevs.length,
                   deviceList,
                 },
                 lang,
                 {
                   type: 'CRITICAL_PERMISSIONS_OFF',
-                  deviceCount: String(duePermOff.length),
+                  deviceCount: String(permOffDevs.length),
                   devices: JSON.stringify(devPayloadList),
                   timezone: parentTz,
                 }
               );
             }
 
-            const duePermOffIds = duePermOff.map((d) => d._id);
+            const allPermOffIds = permOffDevs.map((d) => d._id);
             await Device.updateMany(
-              { _id: { $in: duePermOffIds } },
+              { _id: { $in: allPermOffIds } },
               {
                 $set: {
                   criticalPermissionsNotifiedAt: now,
@@ -439,7 +439,7 @@ const processSubscriptionJobs = async () => {
                 },
               }
             );
-            console.log(`[DEVICE-ALERT-QUEUE] Sent Critical Perm Off FCM to parent_${parentUserId} for ${duePermOff.length} due device(s)`);
+            console.log(`[DEVICE-ALERT-QUEUE] Sent Critical Perm Off FCM to parent_${parentUserId} for ${permOffDevs.length} device(s) (${duePermOff.length} due)`);
           }
         }
       } catch (parentDevErr: any) {
