@@ -412,7 +412,10 @@ export const getPlans = async (req: Request, res: Response) => {
       if (parentUserIdsToCheck.length > 0) {
         const [existingSub, existingOrder] = await Promise.all([
           Subscription.findOne({ parentUserId: { $in: parentUserIdsToCheck } }).lean(),
-          Order.findOne({ parentUserId: { $in: parentUserIdsToCheck } }).lean(),
+          Order.findOne({
+            parentUserId: { $in: parentUserIdsToCheck },
+            status: { $in: ['completed', 'paid', 'success', 'queued'] },
+          }).lean(),
         ]);
         if (existingSub || existingOrder) {
           trialUsed = true;
@@ -424,11 +427,17 @@ export const getPlans = async (req: Request, res: Response) => {
     const testPlanEmails = Array.isArray((options as any).testPlanEmails)
       ? (options as any).testPlanEmails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
       : [];
-    const canSeeTest =
+    const canSeeTest = Boolean(
       (email && testPlanEmails.includes(email)) ||
-      (normEmail && testPlanEmails.includes(normEmail));
+      (normEmail && testPlanEmails.includes(normEmail))
+    );
+    const isTestPlanItem = (p: any) =>
+      Boolean(p?.isTestPlan) ||
+      String(p?.type || '').toLowerCase() === 'test' ||
+      String(p?.planId || '').toLowerCase().includes('test');
+
     const visiblePlans = plans.filter((p) => {
-      if ((p as any).isTestPlan) {
+      if (isTestPlanItem(p)) {
         return canSeeTest;
       }
       if (p.type === 'trial') {
@@ -755,10 +764,13 @@ export const activateTrial = async (req: Request, res: Response) => {
       });
     }
 
-    // Also check if user already has or had any active/expired subscription or order
+    // Also check if user already has or had any active/expired subscription or completed order
     const [existingSub, existingOrder] = await Promise.all([
       Subscription.findOne({ parentUserId }).lean(),
-      Order.findOne({ parentUserId }).lean(),
+      Order.findOne({
+        parentUserId,
+        status: { $in: ['completed', 'paid', 'success', 'queued'] },
+      }).lean(),
     ]);
     if (existingSub || existingOrder) {
       await recordTrialOrPlanUsage(parentUserId, phoneNumber, deviceId, email);

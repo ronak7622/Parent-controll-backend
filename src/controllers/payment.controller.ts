@@ -123,7 +123,11 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     if (!plan) return res.status(404).json({ success: false, message: 'Plan not found' });
 
     // Security Gate: If plan is a test plan, verify user is in configs table whitelist (testPlanEmails)
-    if ((plan as any).isTestPlan) {
+    if (
+      (plan as any).isTestPlan ||
+      String((plan as any).type || '').toLowerCase() === 'test' ||
+      String((plan as any).planId || '').toLowerCase().includes('test')
+    ) {
       const user = await User.findById(parentUserId).lean();
       const userEmail = (user?.email || (req as any).user?.email || '').trim().toLowerCase();
       const userNormEmail = ((user as any)?.normalizedEmail || '').trim().toLowerCase();
