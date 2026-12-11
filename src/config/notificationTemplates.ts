@@ -93,11 +93,11 @@ export const NOTIFICATION_TEMPLATES: Record<string, NotificationTemplate> = {
       fr: 'Essai gratuit se termine bientôt',
     },
     body: {
-      en: 'Your free trial expires in {hours} hour(s). Child device monitoring will stop once expired. Purchase a protection plan now to prevent monitoring from stopping and ensure continuous safety.',
-      hi: 'आपका मुफ़्त ट्रायल {hours} घंटे में समाप्त हो जाएगा। समाप्त होने के बाद बाल डिवाइस की मॉनिटरिंग बंद हो जाएगी। मॉनिटरिंग चालू रखने के लिए अभी सुरक्षा प्लान खरीदें।',
-      gu: 'તમારું મફત ટ્રાયલ {hours} કલાકમાં સમાપ્ત થઈ જશે. ટ્રાયલ સમાપ્ત થયા પછી બાળ ડિવાઇસનું મોનિટરિંગ બંધ થઈ જશે. મોનિટરિંગ બંધ થતું અટકાવવા માટે હમણાં જ પ્લાન ખરીદો.',
-      es: 'Tu prueba gratuita expira en {hours} hora(s). El monitoreo del menor se detendrá al vencer. Adquiere un plan para mantener la protección continua.',
-      fr: 'Votre essai gratuit expire dans {hours} heure(s). La surveillance enfant s’arrêtera à expiration. Souscrivez un forfait pour continuer la protection.',
+      en: 'Your free trial expires in {time}. Child device monitoring will stop once expired. Purchase a protection plan now to prevent monitoring from stopping and ensure continuous safety.',
+      hi: 'आपका मुफ़्त ट्रायल {time} में समाप्त हो जाएगा। समाप्त होने के बाद बाल डिवाइस की मॉनिटरिंग बंद हो जाएगी। मॉनिटरिंग चालू रखने के लिए अभी सुरक्षा प्लान खरीदें।',
+      gu: 'તમારું મફત ટ્રાયલ {time} માં સમાપ્ત થઈ જશે. ટ્રાયલ સમાપ્ત થયા પછી બાળ ડિવાઇસનું મોનિટરિંગ બંધ થઈ જશે. મોનિટરિંગ બંધ થતું અટકાવવા માટે હમણાં જ પ્લાન ખરીદો.',
+      es: 'Tu prueba gratuita expira en {time}. El monitoreo del menor se detendrá al vencer. Adquiere un plan para mantener la protección continua.',
+      fr: 'Votre essai gratuit expire dans {time}. La surveillance enfant s’arrêtera à expiration. Souscrivez un forfait pour continuer la protection.',
     },
   },
   TRIAL_EXPIRED: {
