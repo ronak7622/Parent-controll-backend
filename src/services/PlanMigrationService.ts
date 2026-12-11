@@ -1,9 +1,9 @@
 import { Plan } from '../models/Plan';
 import { AddonPlan } from '../models/AddonPlan';
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
+import { SUPPORTED_LANG_CODES } from '../utils/lang';
 
-const SUPPORTED_LANGS = ['en', 'hi', 'gu', 'es', 'fr'] as const;
-type Lang = typeof SUPPORTED_LANGS[number];
+const SUPPORTED_LANGS = SUPPORTED_LANG_CODES;
 
 /**
  * One-time idempotent migration: for any Plan / AddonPlan that is missing
@@ -23,35 +23,29 @@ export async function runPlanI18nMigration(): Promise<{ plans: number; addons: n
 
     for (const plan of plans) {
       const p = plan as any;
-      const alreadyDone =
-        p.nameI18n && p.featuresI18n &&
-        Object.keys(p.nameI18n).length > 0 &&
-        Object.keys(p.featuresI18n).length > 0;
-      if (alreadyDone) continue;
+      const existingNameI18n: Record<string, string> = { ...(p.nameI18n || {}) };
+      const existingFeaturesI18n: Record<string, string[]> = { ...(p.featuresI18n || {}) };
+      const missingNameLangs = SUPPORTED_LANGS.filter((l) => !existingNameI18n[l]);
+      const missingFeatureLangs = SUPPORTED_LANGS.filter(
+        (l) => !Array.isArray(existingFeaturesI18n[l]) || existingFeaturesI18n[l].length === 0
+      );
+      if (missingNameLangs.length === 0 && missingFeatureLangs.length === 0) continue;
 
       const planId = p.planId as string;
       const englishFeatures: string[] = p.features || [];
 
-      // Build nameI18n
-      const nameI18n: Record<string, string> = {};
-      for (const lang of SUPPORTED_LANGS) {
-        nameI18n[lang] = PLAN_NAMES_I18N[planId]?.[lang] || p.name || planId;
+      for (const lang of missingNameLangs) {
+        existingNameI18n[lang] = PLAN_NAMES_I18N[planId]?.[lang] || p.name || planId;
       }
-
-      // Build featuresI18n — each English feature string is looked up for each lang
-      const featuresI18n: Record<string, string[]> = {};
-      for (const lang of SUPPORTED_LANGS) {
-        featuresI18n[lang] = englishFeatures.map((f: string) =>
+      for (const lang of missingFeatureLangs) {
+        existingFeaturesI18n[lang] = englishFeatures.map((f: string) =>
           lang === 'en' ? f : localizeFeatureItem(f, lang)
         );
       }
 
       await Plan.updateOne(
-        {
-          _id: p._id,
-          $or: [{ nameI18n: { $exists: false } }, { featuresI18n: { $exists: false } }],
-        },
-        { $set: { nameI18n, featuresI18n } }
+        { _id: p._id },
+        { $set: { nameI18n: existingNameI18n, featuresI18n: existingFeaturesI18n } }
       );
       plansMigrated++;
     }
@@ -61,16 +55,17 @@ export async function runPlanI18nMigration(): Promise<{ plans: number; addons: n
 
     for (const addon of addons) {
       const a = addon as any;
-      if (a.nameI18n && Object.keys(a.nameI18n).length > 0) continue;
+      const existingNameI18n: Record<string, string> = { ...(a.nameI18n || {}) };
+      const missingNameLangs = SUPPORTED_LANGS.filter((l) => !existingNameI18n[l]);
+      if (missingNameLangs.length === 0) continue;
 
-      const nameI18n: Record<string, string> = {};
-      for (const lang of SUPPORTED_LANGS) {
-        nameI18n[lang] = ADDON_NAMES_I18N[a.addonId]?.[lang] || a.name || a.addonId;
+      for (const lang of missingNameLangs) {
+        existingNameI18n[lang] = ADDON_NAMES_I18N[a.addonId]?.[lang] || a.name || a.addonId;
       }
 
       await AddonPlan.updateOne(
-        { _id: a._id, nameI18n: { $exists: false } },
-        { $set: { nameI18n } }
+        { _id: a._id },
+        { $set: { nameI18n: existingNameI18n } }
       );
       addonsMigrated++;
     }

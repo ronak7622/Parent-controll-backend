@@ -30,6 +30,7 @@ import { cacheService } from '../services/cache.service';
 import { toMs, DurationUnit } from '../utils/duration';
 // plansI18n imported ONLY for seeding/migration – NOT used in request response path
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
+import { SUPPORTED_LANG_CODES, normalizeLangCode } from '../utils/lang';
 import { config } from '../config/env';
 
 /**
@@ -83,8 +84,8 @@ export async function recordTrialOrPlanUsage(parentUserId?: string, phoneInput?:
 export const getOptionsConfig = async (req: Request, res: Response) => {
   try {
     const langQuery = Array.isArray(req.query.lang) ? req.query.lang[0] : req.query.lang;
-    const rawLang = String(langQuery || req.headers['accept-language'] || (req as any).user?.languageCode || 'en');
-    const lang = rawLang.split(',')[0].split('-')[0].trim().toLowerCase();
+    const rawLang = langQuery || req.headers['accept-language'] || (req as any).user?.languageCode || 'en';
+    const lang = normalizeLangCode(rawLang);
     const options = await ConfigService.getLocalizedOptions(lang);
     try {
       const turn = await getCloudflareTurnIceServers();
@@ -130,7 +131,7 @@ export const getPlans = async (req: Request, res: Response) => {
     // Seed default plans if DB empty or trial plan needs field update
     const trialPlanExists = await Plan.findOne({ planId: 'plan_1_day_trial' });
     if (!trialPlanExists || trialPlanExists.planDurationValueInMinute === undefined) {
-      const LANGS = ['en', 'hi', 'gu', 'es', 'fr'] as const;
+      const LANGS = SUPPORTED_LANG_CODES;
       const makeFeatures = (deviceText: string, storageText: string) => [
         'No ads',
         deviceText,
@@ -467,8 +468,8 @@ export const getPlans = async (req: Request, res: Response) => {
     }
 
     const langQuery = Array.isArray(req.query.lang) ? req.query.lang[0] : req.query.lang;
-    const rawLang = String(langQuery || req.headers['accept-language'] || (req as any).user?.languageCode || 'en');
-    const cleanLang = rawLang.split(',')[0].split('-')[0].trim().toLowerCase();
+    const rawLang = langQuery || req.headers['accept-language'] || (req as any).user?.languageCode || 'en';
+    const cleanLang = normalizeLangCode(rawLang);
 
     const formattedPlans = visiblePlans.map((p: any) => {
       const priceSource = resolvedPlatform === 'web'

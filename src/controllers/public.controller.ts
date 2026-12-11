@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { normalizeLangCode } from '../utils/lang';
 import { Review } from '../models/Review';
 import { Faq } from '../models/Faq';
 import { User } from '../models/User';
@@ -530,13 +531,9 @@ export const createReview = async (req: Request, res: Response) => {
 export const getPublicFaqs = async (req: Request, res: Response) => {
   try {
     await ensureFaqsSeeded();
-    const rawLang = (
-      (req.query.lang as string) ||
-      (req.headers['accept-language'] as string)?.split(',')[0]?.split('-')[0] ||
-      'en'
-    )
-      .toLowerCase()
-      .trim();
+    const rawLang = normalizeLangCode(
+      req.query.lang || req.headers['accept-language'] || 'en'
+    );
 
     const docs = await Faq.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean();
 

@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { config } from '../config/env';
+import { SUPPORTED_LANGUAGES_CONFIG } from '../utils/lang';
 
 /**
  * Dynamic Remote Config API Endpoint for Child and Parent Mobile Apps
@@ -47,13 +48,7 @@ export const getRemoteConfig = async (req: Request, res: Response) => {
         supportEmailBody: 'Hello Support Team,\n\nI need help with my Parent Protect account.\n\nAccount: {phone}\nDevice: {device}\n\nDetails:\n',
         appShareText: 'Protect your child online with Parent Protect. Download now: https://parentprotect.app',
         appShareUrl: 'https://parentprotect.app',
-        supportedLanguages: [
-          { code: 'en', name: 'English', nativeName: 'English', isActive: true },
-          { code: 'hi', name: 'Hindi', nativeName: 'हिन्दी', isActive: true },
-          { code: 'gu', name: 'Gujarati', nativeName: 'ગુજરાતી', isActive: true },
-          { code: 'es', name: 'Spanish', nativeName: 'Español', isActive: true },
-          { code: 'fr', name: 'French', nativeName: 'Français', isActive: true },
-        ],
+        supportedLanguages: SUPPORTED_LANGUAGES_CONFIG,
         serverTimestamp: new Date().toISOString(),
       },
     });
