@@ -1432,6 +1432,8 @@ export const deleteAccount = async (req: Request, res: Response) => {
 
     // Require fresh Firebase re-authentication (<= 5 min) when Firebase identity exists
     const firebaseIdToken = String(req.body?.firebaseIdToken || req.headers['x-firebase-id-token'] || '').trim();
+    let verifiedFirebaseUid: string | null = null;
+    let verifiedFirebaseEmail: string | null = null;
     if (ensureFirebaseAdminInitialized() && (user?.firebaseUid || user?.email)) {
       if (!firebaseIdToken) {
         return res.status(401).json({
@@ -1442,6 +1444,8 @@ export const deleteAccount = async (req: Request, res: Response) => {
       }
       try {
         const decoded = await verifyFirebaseToken(firebaseIdToken);
+        verifiedFirebaseUid = decoded.uid || null;
+        verifiedFirebaseEmail = decoded.email || null;
         const uidMatches = user?.firebaseUid ? decoded.uid === user.firebaseUid : false;
         const emailMatches = user?.email && decoded.email
           ? decoded.email.toLowerCase().trim() === user.email.toLowerCase().trim()
@@ -1604,8 +1608,8 @@ export const deleteAccount = async (req: Request, res: Response) => {
         ],
       }).select('_id firebaseUid email').lean();
       matchedUserIds = usersToDelete.map((u: any) => u._id?.toString()).filter(Boolean) as string[];
-      fbUids = Array.from(new Set([user?.firebaseUid, ...usersToDelete.map((u: any) => u.firebaseUid)].filter(Boolean))) as string[];
-      const fbEmails = Array.from(new Set([user?.email, ...usersToDelete.map((u: any) => u.email)].filter(Boolean))) as string[];
+      fbUids = Array.from(new Set([user?.firebaseUid, verifiedFirebaseUid, ...usersToDelete.map((u: any) => u.firebaseUid)].filter(Boolean))) as string[];
+      const fbEmails = Array.from(new Set([user?.email, verifiedFirebaseEmail, ...usersToDelete.map((u: any) => u.email)].filter(Boolean))) as string[];
       console.log('[DELETE-ACCOUNT] users found:', usersToDelete.length, '| uids count:', fbUids.length, '| emails count:', fbEmails.length);
       await Promise.all([
         ...fbUids.map((uid) => deleteFirebaseUser(uid)),
