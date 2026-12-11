@@ -325,6 +325,8 @@ export const DEFAULT_OPTIONS = {
     DEFAULT: 'OTHER_USD',
   },
 
+  testPlanEmails: ['ronakshekhaliya111@gmail.com', 'ronak@gmail.com'] as string[],
+
   // Dynamic Profile & App Configs
   onlineThresholdSeconds: 150,
   parentDevicePollSeconds: 30,
@@ -518,7 +520,6 @@ export class ConfigService {
             'storageBackupAfterExpirPlan',
             'planValidityExpireNotificationIntervalMin',
             'testPlanPhones',
-            'testPlanEmails',
             'expringSoonWarNotificationBeforeDay',
             'expringSoonWarNotificationInterval',
             'expringSoonWarDialogBeforeDay',

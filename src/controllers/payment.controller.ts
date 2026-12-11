@@ -23,6 +23,7 @@ import {
 } from '../services/googlePlay.service';
 import { getRedisClient } from '../services/cache.service';
 import { applyEntitlement, buildPlanSnapshot } from '../services/entitlement.service';
+import { ConfigService } from '../services/ConfigService';
 
 /**
  * POST /payment/razorpay/create
@@ -121,12 +122,19 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     const plan = await Plan.findOne({ planId, isActive: true });
     if (!plan) return res.status(404).json({ success: false, message: 'Plan not found' });
 
-    // Security Gate: If plan is a test plan, verify user is in whitelist
+    // Security Gate: If plan is a test plan, verify user is in configs table whitelist (testPlanEmails)
     if ((plan as any).isTestPlan) {
       const user = await User.findById(parentUserId).lean();
       const userEmail = (user?.email || (req as any).user?.email || '').trim().toLowerCase();
-      const testerEmails = config.testerEmails || [];
-      if (!userEmail || !testerEmails.includes(userEmail)) {
+      const userNormEmail = ((user as any)?.normalizedEmail || '').trim().toLowerCase();
+      const options = await ConfigService.getMergedOptions();
+      const testPlanEmails = Array.isArray((options as any).testPlanEmails)
+        ? (options as any).testPlanEmails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+      const isAllowedTester =
+        (userEmail && testPlanEmails.includes(userEmail)) ||
+        (userNormEmail && testPlanEmails.includes(userNormEmail));
+      if (!isAllowedTester) {
         return res.status(403).json({
           success: false,
           code: 'FORBIDDEN_TEST_PLAN',

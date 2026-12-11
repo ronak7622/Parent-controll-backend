@@ -421,15 +421,18 @@ export const getPlans = async (req: Request, res: Response) => {
       }
     }
 
-    const testerEmails = config.testerEmails || [];
-    const isTesterUser = (email && testerEmails.includes(email)) || (normEmail && testerEmails.includes(normEmail));
-    const canSeeTest = isTesterUser || ((options as any).testPlanPhones || []).includes(phone) || ((options as any).testPlanEmails || []).includes(email);
+    const testPlanEmails = Array.isArray((options as any).testPlanEmails)
+      ? (options as any).testPlanEmails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    const canSeeTest =
+      (email && testPlanEmails.includes(email)) ||
+      (normEmail && testPlanEmails.includes(normEmail));
     const visiblePlans = plans.filter((p) => {
       if ((p as any).isTestPlan) {
         return canSeeTest;
       }
       if (p.type === 'trial') {
-        return !canSeeTest && !trialUsed;
+        return !trialUsed;
       }
       return true;
     });
