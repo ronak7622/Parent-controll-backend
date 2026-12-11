@@ -2031,13 +2031,18 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
     };
 
     if (phoneNumber) {
-      const decodedPhone = cleanPhone(phoneNumber as string);
+      const rawPhone = String(phoneNumber).trim();
+      const decodedPhone = cleanPhone(rawPhone);
       const cleanTarget = decodedPhone.replace(/[^0-9]/g, '');
       const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
       const flexRegex = lastDigits.split('').join('[^0-9]*');
+      const encDecoded = encryptDeterministic(decodedPhone, targetDeviceId);
+      const encRaw = encryptDeterministic(rawPhone, targetDeviceId);
       query.$or = [
-        { phoneNumber: phoneNumber },
+        { phoneNumber: rawPhone },
         { phoneNumber: decodedPhone },
+        { phoneNumber: encDecoded },
+        ...(encRaw !== encDecoded ? [{ phoneNumber: encRaw }] : []),
         ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : []),
       ];
     }
@@ -2069,8 +2074,8 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
         if (obj.audioUrl) {
           obj.audioUrl = await generatePresignedGetUrl(obj.audioUrl, 900);
         }
-        obj.phoneNumber = cleanPhone(decryptDeterministic(obj.phoneNumber, deviceId));
-        obj.contactName = cleanName(decryptText(obj.contactName, deviceId));
+        obj.phoneNumber = cleanPhone(decryptDeterministic(obj.phoneNumber, targetDeviceId));
+        obj.contactName = cleanName(decryptText(obj.contactName, targetDeviceId));
         obj.photoUri = await resolvePhotoUri(obj.phoneNumber);
         return obj;
       })

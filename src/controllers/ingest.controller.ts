@@ -1565,15 +1565,18 @@ const resolveCallRecordingContactName = async (
   contactName?: string
 ): Promise<string> => {
   if (contactName) return contactName;
-  const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
+  const trimmed = String(phoneNumber || '').trim();
+  const cleanNum = trimmed.replace(/[^0-9]/g, '');
+  const encPhone = encryptDeterministic(trimmed, deviceId);
   const contact = await Contact.findOne({
     deviceId,
     $or: [
-      { phoneNumber },
+      { phoneNumber: encPhone },
+      { phoneNumber: trimmed },
       ...(cleanNum.length >= 10 ? [{ phoneNumber: { $regex: cleanNum.slice(-10) + '$' } }] : []),
     ],
   });
-  return contact ? contact.name : '';
+  return contact ? decryptText(contact.name, deviceId) || contact.name || '' : '';
 };
 
 export const ingestCallRecording = async (req: Request, res: Response) => {
@@ -1617,6 +1620,8 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
     const audioUrl = await uploadDirectBuffer(buffer, `recordings/call_recording/${deviceId}/${callFileId}.m4a`, 'audio/mp4');
 
     const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
+    const encPhone = encryptDeterministic(String(phoneNumber).trim(), deviceId);
+    const encContactName = resolvedContactName ? encryptText(resolvedContactName, deviceId) : '';
 
     let resolvedSizeBytes = Number(fileSizeBytes) || buffer.length;
     if (audioUrl && audioUrl.startsWith('http')) {
@@ -1628,8 +1633,8 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
 
     const callRecording = new CallRecording({
       deviceId,
-      phoneNumber,
-      contactName: resolvedContactName,
+      phoneNumber: encPhone,
+      contactName: encContactName,
       callType: callType === 'outgoing' ? 'outgoing' : 'incoming',
       durationSeconds: Number(durationSeconds) || 0,
       audioUrl,
@@ -1737,11 +1742,13 @@ export const ingestCallRecordingStream = async (req: Request, res: Response) => 
         }
 
         const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
+        const encPhone = encryptDeterministic(String(phoneNumber).trim(), deviceId);
+        const encContactName = resolvedContactName ? encryptText(resolvedContactName, deviceId) : '';
 
         const callRecording = new CallRecording({
           deviceId,
-          phoneNumber,
-          contactName: resolvedContactName,
+          phoneNumber: encPhone,
+          contactName: encContactName,
           callType,
           durationSeconds,
           audioUrl,
@@ -1864,11 +1871,13 @@ export const completeCallRecordingUpload = async (req: Request, res: Response) =
     }
 
     const resolvedContactName = await resolveCallRecordingContactName(deviceId, phoneNumber, contactName);
+    const encPhone = encryptDeterministic(String(phoneNumber).trim(), deviceId);
+    const encContactName = resolvedContactName ? encryptText(resolvedContactName, deviceId) : '';
 
     const callRecording = new CallRecording({
       deviceId,
-      phoneNumber,
-      contactName: resolvedContactName,
+      phoneNumber: encPhone,
+      contactName: encContactName,
       callType: callType === 'outgoing' ? 'outgoing' : 'incoming',
       durationSeconds: Number(durationSeconds) || 0,
       audioUrl: finalAudioUrl,

@@ -1897,17 +1897,10 @@ export const processPendingAppRemovals = async () => {
         continue;
       }
 
-      // 5. 5-minute grace confirmation for ultra-quick/offline uninstall when DEVICE_ADMIN was still
-      // true in DB at the time Google FCM returned registration-token-not-registered.
-      if (
-        fcmUnregMs > 0 &&
-        lastSeenMs <= fcmUnregMs &&
-        (now - fcmUnregMs) >= 5 * 60 * 1000
-      ) {
-        console.log(
-          `[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED after 5m FCM unregistered grace period.`
-        );
-        await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
+      // Keep DEVICE_ADMIN=true devices strictly offline/silent even if FCM token was stale/rotated;
+      // Android blocks uninstall while Device Admin is active. Only clear stale fcmUnregisteredAt if needed.
+      if (fcmUnregMs > 0 && dev.grantedPermissions?.DEVICE_ADMIN === true && !isAdminDisabled) {
+        await Device.updateOne({ _id: dev._id }, { $set: { fcmUnregisteredAt: null } }).catch(() => {});
       }
     }
   } catch (err: any) {
