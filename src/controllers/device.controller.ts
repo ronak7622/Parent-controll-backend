@@ -762,6 +762,20 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       );
     }
 
+    const cfgLocOpts = (device.locationIntervalSeconds == null || !device.locationInterval)
+      ? await ConfigService.getMergedOptions()
+      : null;
+    const defaultLocSec = Number(cfgLocOpts?.locTrackerDefaultInterval) > 0
+      ? Number(cfgLocOpts?.locTrackerDefaultInterval)
+      : 1800;
+    const defaultLocId = defaultLocSec >= 3600 && defaultLocSec % 3600 === 0
+      ? `${defaultLocSec / 3600}h`
+      : defaultLocSec >= 60 && defaultLocSec % 60 === 0
+      ? `${defaultLocSec / 60}m`
+      : defaultLocSec < 60
+      ? `${defaultLocSec}s`
+      : `${Number((defaultLocSec / 60).toFixed(1))}m`;
+
     const restrictions = {
       youtubeBlocked: device.youtubeBlocked ?? false,
       youtubeShortsBlocked: device.youtubeShortsBlocked ?? false,
@@ -782,8 +796,8 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       browserWhitelist: (device.browserWhitelist || []).map((w: string) => decryptDeterministic(w, device.deviceId) || w),
       browserBlockedCategories: device.browserBlockedCategories || [],
       blockedApps: device.blockedApps || [],
-      locationIntervalSeconds: device.locationIntervalSeconds ?? 1800,
-      locationInterval: device.locationInterval ?? '30m',
+      locationIntervalSeconds: device.locationIntervalSeconds ?? defaultLocSec,
+      locationInterval: device.locationInterval ?? defaultLocId,
       secretCode: (() => {
         const plain = device.secretCode ? (decryptDeterministic(device.secretCode, device.deviceId) || device.secretCode) : '';
         return plain.startsWith('scrypt:') ? '' : plain;

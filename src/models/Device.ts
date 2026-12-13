@@ -260,8 +260,8 @@ const DeviceSchema = new Schema<IDevice>(
     screenshotTimerMinutes: { type: Number, default: 0 },
     frontPhotoTimerMinutes: { type: Number, default: 0 },
     backPhotoTimerMinutes: { type: Number, default: 0 },
-    locationIntervalSeconds: { type: Number, default: 1800 },
-    locationInterval: { type: String, default: '30m' },
+    locationIntervalSeconds: { type: Number },
+    locationInterval: { type: String },
 
     isSyncingPastUsage: { type: Boolean, default: false },
     pastUsageSynced: { type: Boolean, default: false },
