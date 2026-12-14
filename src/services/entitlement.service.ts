@@ -98,7 +98,9 @@ export async function buildPlanSnapshot(
     durationMs,
     graceDays,
     storageWarnPercent: options.storageWarnDialogPercent || options.storageWarnNotificationPercent || 80,
-    features: plan.features || [],
+    features: (plan.features || []).map((f: any) =>
+      typeof f === 'string' ? f : String(f?.title || f?.text || f?.label || f?.name || '').trim()
+    ).filter(Boolean),
     isAllowSocialAppChatHistory: (plan as any).isAllowSocialAppChatHistory ?? false,
     isAllowLiveFeatures: (plan as any).isAllowLiveFeatures ?? true,
   };

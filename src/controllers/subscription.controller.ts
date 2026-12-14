@@ -483,7 +483,23 @@ export const getPlans = async (req: Request, res: Response) => {
       const days = Math.round(durationMinutes / 1440);
       // Read localized name and features directly from DB fields (DB is the source of truth)
       const localizedName = (p.nameI18n as any)?.[cleanLang] || p.name;
-      const localizedFeatures: string[] = (p.featuresI18n as any)?.[cleanLang] || p.features || [];
+      const extractTitle = (item: any): string =>
+        typeof item === 'string' ? item.trim() : String(item?.title || item?.text || item?.label || item?.name || '').trim();
+      const extractImageUrl = (item: any): string | null =>
+        typeof item === 'object' && item !== null ? (item.imageUrl || item.iconUrl || item.image || null) : null;
+      const baseFeaturesRaw: any[] = Array.isArray(p.features) ? p.features : [];
+      const rawLocalizedFeatures: any[] = Array.isArray((p.featuresI18n as any)?.[cleanLang])
+        ? (p.featuresI18n as any)[cleanLang]
+        : baseFeaturesRaw;
+      const localizedFeatures: string[] = rawLocalizedFeatures.map(extractTitle).filter(Boolean);
+      const featureItems = rawLocalizedFeatures
+        .map((item: any, idx: number) => {
+          const title = extractTitle(item);
+          if (!title) return null;
+          const imageUrl = extractImageUrl(item) ?? extractImageUrl(baseFeaturesRaw[idx]);
+          return { title, imageUrl };
+        })
+        .filter(Boolean);
       
       // Calculate effective monthly price dynamically based on actual plan duration
       let months = days / 30;
@@ -512,6 +528,7 @@ export const getPlans = async (req: Request, res: Response) => {
         name: localizedName,
         features: localizedFeatures,
         featuresList: localizedFeatures,
+        featureItems,
         resolvedPrice: price,
         currency,
         perMonthPrice,

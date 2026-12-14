@@ -1,5 +1,9 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
+export type PlanFeatureItem = string | {
+  title: string;
+  imageUrl?: string | null;
+};
 export type I18nLangMap = {
   en?: string;
   hi?: string;
@@ -38,15 +42,9 @@ export interface IPlan extends Document {
   liveLimitTotalInMinute: number;
   liveLimitPerDayInMinutes: number;
   deviceLimit: number;
-  features: string[];
+  features: PlanFeatureItem[];
   /** Per-language feature lists stored in DB – same order as features[] */
-  featuresI18n?: {
-    en?: string[];
-    hi?: string[];
-    gu?: string[];
-    es?: string[];
-    fr?: string[];
-  };
+  featuresI18n?: Record<string, PlanFeatureItem[]>;
   isActive: boolean;
   isRecommended: boolean;
   isDefaultSelection?: boolean;
@@ -84,14 +82,8 @@ const PlanSchema: Schema = new Schema(
     liveLimitTotalInMinute: { type: Number, default: 60 },
     liveLimitPerDayInMinutes: { type: Number, default: 15 },
     deviceLimit: { type: Number, default: 3 },
-    features: [{ type: String }],
-    featuresI18n: {
-      en: [{ type: String }],
-      hi: [{ type: String }],
-      gu: [{ type: String }],
-      es: [{ type: String }],
-      fr: [{ type: String }],
-    },
+    features: [{ type: Schema.Types.Mixed }],
+    featuresI18n: { type: Schema.Types.Mixed },
     nameI18n: {
       en: { type: String },
       hi: { type: String },
