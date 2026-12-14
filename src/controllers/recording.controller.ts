@@ -629,12 +629,30 @@ export const getRecordingPresignedUrl = async (req: Request, res: Response) => {
  */
 export const uploadRecordingDirect = async (req: Request, res: Response) => {
   try {
+    const authDeviceId = (req as any).deviceId as string | undefined;
+    if (!authDeviceId) {
+      return res.status(401).json({ success: false, message: 'Device authentication required' });
+    }
+
     const key = req.query.key as string;
     if (!key) {
       return res.status(400).json({ success: false, message: 'key parameter is required' });
     }
 
-    const cleanKey = key.replace(/^\/+/, '');
+    const cleanKey = key.replace(/^\/+/, '').replace(/\\/g, '/');
+    if (
+      cleanKey.includes('..') ||
+      cleanKey.includes('\0') ||
+      !(
+        cleanKey.startsWith(`recordings/${authDeviceId}/`) ||
+        cleanKey.startsWith(`recordings/thumbs/${authDeviceId}/`) ||
+        cleanKey.startsWith(`media/${authDeviceId}/`) ||
+        cleanKey.startsWith(`screenshots/${authDeviceId}/`) ||
+        cleanKey.startsWith(`${authDeviceId}/`)
+      )
+    ) {
+      return res.status(403).json({ success: false, message: 'Invalid or unauthorized upload key' });
+    }
     if (isR2Configured()) {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -673,8 +691,11 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
       return;
     }
 
-    const uploadsDir = path.join(__dirname, '../../public/uploads');
-    const targetPath = path.join(uploadsDir, cleanKey);
+    const uploadsDir = path.resolve(__dirname, '../../public/uploads');
+    const targetPath = path.resolve(uploadsDir, cleanKey);
+    if (!targetPath.startsWith(uploadsDir + path.sep)) {
+      return res.status(403).json({ success: false, message: 'Invalid upload path' });
+    }
 
     // Ensure target folder structure exists
     const parentDir = path.dirname(targetPath);

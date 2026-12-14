@@ -130,3 +130,39 @@ export const ingestRateLimiter = rateLimit({
     message: 'Too many ingest requests from this device, please slow down.',
   },
 });
+
+/**
+ * Strict limiter for pairing code guessing / brute-force protection.
+ * Blocks repeated invalid 6-digit code attempts from an IP or user.
+ */
+export const pairingAttemptRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: process.env.NODE_ENV === 'development' ? 5000 : 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => {
+    if (process.env.NODE_ENV === 'development') return true;
+    const ip = req.ip || req.headers['x-forwarded-for'] || '';
+    if (typeof ip === 'string' && (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))) {
+      return true;
+    }
+    return false;
+  },
+  validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
+  passOnStoreError: true,
+  store: getRedisClient()
+    ? new RedisStore({
+        // @ts-ignore
+        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
+        prefix: 'rlp:',
+      })
+    : undefined,
+  keyGenerator: (req: any) => {
+    if (req.user?.userId || req.user?.id) return `pair_user_${req.user.userId || req.user.id}`;
+    return `pair_ip_${req.ip || req.headers['x-forwarded-for'] || 'unknown_ip'}`;
+  },
+  message: {
+    success: false,
+    message: 'Too many pairing attempts. Please wait 15 minutes and try again.',
+  },
+});

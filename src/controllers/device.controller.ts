@@ -62,6 +62,7 @@ export const generatePairingCode = async (req: any, res: Response) => {
 
     const code = customCode || Math.floor(100000 + Math.random() * 900000).toString();
     const encCode = encryptDeterministic(code, 'system_pairing');
+    const pairingCodeExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const isObjId = mongoose.isValidObjectId(deviceId);
     const isRealDeviceId = (deviceId && !deviceId.startsWith('session_')) || isObjId;
 
@@ -70,6 +71,7 @@ export const generatePairingCode = async (req: any, res: Response) => {
         { $or: [{ deviceId }, ...(isObjId ? [{ _id: deviceId }] : [])] },
         {
           pairingCode: encCode,
+          pairingCodeExpiresAt,
           isPaired: false,
           ...(parentUserId ? { parentUserId } : {}),
           ...(deviceName && deviceName !== 'Child Device' ? { deviceName } : {}),
@@ -96,6 +98,7 @@ export const generatePairingCode = async (req: any, res: Response) => {
           deviceModel: deviceModel || '',
           deviceBrand: deviceBrand || '',
           pairingCode: encCode,
+          pairingCodeExpiresAt,
           isPaired: false,
           parentUserId: parentUserId || null,
           isOnline: true,
@@ -133,6 +136,13 @@ export const checkPairingStatus = async (req: any, res: Response) => {
 
     if (devices && devices.length > 0) {
       const targetDevice = devices.find(d => d.deviceId && !d.deviceId.startsWith('session_')) || devices[0];
+      if (targetDevice.pairingCodeExpiresAt && targetDevice.pairingCodeExpiresAt.getTime() < Date.now()) {
+        return res.json({
+          success: true,
+          isPaired: false,
+          isSetupComplete: false,
+        });
+      }
       const brand = targetDevice.deviceBrand || '';
       const model = targetDevice.deviceModel || '';
       const modelName = `${brand} ${model}`.trim();
@@ -167,7 +177,6 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         deviceName: devName,
         deviceBrand: brand,
         deviceModel: model,
-        secretCode: cleanSecret,
         secureOurChildApp: secureAppVal,
         isAppHidden: isAppHiddenVal,
         parentUid: targetDevice.parentUserId ? targetDevice.parentUserId.toString() : 'parent',
@@ -214,6 +223,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
       isSetupComplete: true,
       reconnectSetupPending: false,
       isPaired: true,
+      pairingCodeExpiresAt: new Date(Date.now() + 60 * 1000),
       appRemoved: false,
       appRemovedAt: null,
       appRemovedNotifiedAt: null,
@@ -342,10 +352,6 @@ export const checkSetupStatus = async (req: any, res: Response) => {
         deviceName: targetDevice.deviceName,
         deviceBrand: targetDevice.deviceBrand,
         deviceModel: targetDevice.deviceModel,
-        secretCode: (() => {
-          const plain = targetDevice.secretCode ? (decryptDeterministic(targetDevice.secretCode, targetDevice.deviceId) || targetDevice.secretCode) : '';
-          return plain.startsWith('scrypt:') ? '' : plain;
-        })(),
         secureOurChildApp: secureAppVal,
         isAppHidden: isAppHiddenVal,
         grantedPermissions: gp,
@@ -384,6 +390,12 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
 
     if (!device) {
       return res.status(400).json({ success: false, message: 'Invalid or expired pairing code.' });
+    }
+    if (device.pairingCodeExpiresAt && device.pairingCodeExpiresAt.getTime() < Date.now()) {
+      return res.status(400).json({ success: false, message: 'Invalid or expired pairing code.' });
+    }
+    if (device.isPaired === true && device.isSetupComplete === true && !device.reconnectSetupPending) {
+      return res.status(400).json({ success: false, message: 'This pairing code has already been used.' });
     }
 
     // Device Limit Enforcement Check
@@ -479,12 +491,18 @@ export const pairChildDevice = async (req: any, res: Response) => {
       });
 
       if (codeRecord) {
+        if (codeRecord.pairingCodeExpiresAt && codeRecord.pairingCodeExpiresAt.getTime() < Date.now()) {
+          return res.status(400).json({ success: false, message: 'Invalid or expired pairing code. Please generate a new pairing code.' });
+        }
         if (codeRecord.deviceId && !codeRecord.deviceId.startsWith('session_') && codeRecord.deviceId !== deviceId) {
           return res.status(403).json({
             success: false,
             code: 'DEVICE_MISMATCH',
             message: `This reconnect code is for "${codeRecord.deviceName || 'another device'}". Please scan it on that same child device.`,
           });
+        }
+        if (codeRecord.isPaired === true && codeRecord.isSetupComplete === true && !codeRecord.reconnectSetupPending) {
+          return res.status(400).json({ success: false, message: 'This pairing code has already been used. Please generate a new pairing code.' });
         }
         if (codeRecord.parentUserId) {
           targetParentUserId = codeRecord.parentUserId;
@@ -523,13 +541,6 @@ export const pairChildDevice = async (req: any, res: Response) => {
       }
     }
 
-    if (targetParentUserId) device.parentUserId = targetParentUserId;
-    if (inputCode) device.pairingCode = encryptDeterministic(inputCode, 'system_pairing');
-    if (fcmToken) device.fcmToken = encryptText(fcmToken, device.deviceId);
-    if (deviceBrand) device.deviceBrand = deviceBrand;
-    if (deviceModel) device.deviceModel = deviceModel;
-    if (osType) device.osType = osType;
-
     const previousParentUserId = device.parentUserId ? device.parentUserId.toString() : null;
     const newParentUserId = targetParentUserId ? targetParentUserId.toString() : null;
 
@@ -537,6 +548,13 @@ export const pairChildDevice = async (req: any, res: Response) => {
       console.log(`[PAIRING-OWNERSHIP-TRANSFER] Device ${deviceId} transferred from parent ${previousParentUserId} to parent ${newParentUserId}. Archiving historical records for prior parent.`);
       await archiveDeviceDataForPreviousParent(deviceId, previousParentUserId);
     }
+
+    if (targetParentUserId) device.parentUserId = targetParentUserId;
+    if (inputCode) device.pairingCode = encryptDeterministic(inputCode, 'system_pairing');
+    if (fcmToken) device.fcmToken = encryptText(fcmToken, device.deviceId);
+    if (deviceBrand) device.deviceBrand = deviceBrand;
+    if (deviceModel) device.deviceModel = deviceModel;
+    if (osType) device.osType = osType;
 
     // Retain existing custom name if present
     if (!device.deviceName || device.deviceName === 'Child Device' || device.deviceName === 'Unknown Device') {

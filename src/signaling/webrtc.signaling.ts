@@ -99,25 +99,6 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       if (!rawDeviceId) return;
 
       if (!auth) {
-        // Fallback for child device socket: if role === 'child' and the device exists & is paired in MongoDB, allow room join!
-        if (role === 'child' && rawDeviceId) {
-          const isObjId = mongoose.isValidObjectId(rawDeviceId);
-          const dev = await Device.findOne({
-            $or: [
-              { deviceId: rawDeviceId },
-              ...(isObjId ? [{ _id: rawDeviceId }] : [])
-            ],
-            isPaired: true
-          });
-          if (dev) {
-            auth = { kind: 'device', deviceId: dev.deviceId };
-            socket.data.auth = auth;
-            console.log(`[WEBRTC-ROOM] Authenticated child device via DB fallback: ${dev.deviceId} for socket ${socket.id}`);
-          }
-        }
-      }
-
-      if (!auth) {
         console.warn(`[WEBRTC-ROOM] Unauthenticated join attempt for socket ${socket.id}`);
         socket.emit('error', { message: 'Unauthorized room join: Missing token' });
         return;
@@ -143,21 +124,20 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         targetDeviceId = auth.deviceId;
       } else if (auth.userId) {
         const isObjId = mongoose.isValidObjectId(rawDeviceId);
-        let ownedDev = await Device.findOne({
+        const ownedDev = await Device.findOne({
           $or: [
             { deviceId: rawDeviceId },
             ...(isObjId ? [{ _id: rawDeviceId }] : [])
-          ]
+          ],
+          parentUserId: auth.userId,
         }).select('deviceId parentUserId');
 
-        if (ownedDev) {
-          if (!ownedDev.parentUserId) {
-            await Device.updateOne({ _id: ownedDev._id }, { parentUserId: auth.userId });
-          }
-          targetDeviceId = ownedDev.deviceId;
-        } else {
-          targetDeviceId = rawDeviceId;
+        if (!ownedDev) {
+          console.warn(`[WEBRTC-ROOM] Parent ${auth.userId} attempted unauthorized join for device ${rawDeviceId}`);
+          socket.emit('error', { message: 'Unauthorized room join: Not device owner' });
+          return;
         }
+        targetDeviceId = ownedDev.deviceId;
       } else {
         socket.emit('error', { message: 'Unauthorized room join' });
         return;
@@ -300,13 +280,39 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       const inputDeviceId = data?.deviceId;
       if (!inputDeviceId) return;
 
-      let targetDeviceId = inputDeviceId;
-      if (mongoose.isValidObjectId(inputDeviceId)) {
-        const dev = await Device.findById(inputDeviceId).select('deviceId');
-        if (dev && dev.deviceId) {
-          targetDeviceId = dev.deviceId;
-        }
+      const auth = socket.data.auth;
+      if (!auth || !auth.userId) {
+        console.warn(`[WEBRTC-REQUEST] Unauthenticated stream request from socket ${socket.id}`);
+        socket.emit('stream-failed', {
+          deviceId: inputDeviceId,
+          type: data?.type,
+          reason: 'UNAUTHORIZED',
+          message: 'Authentication required to request stream.',
+        });
+        return;
       }
+
+      const isObjId = mongoose.isValidObjectId(inputDeviceId);
+      const ownedDev = await Device.findOne({
+        $or: [
+          { deviceId: inputDeviceId },
+          ...(isObjId ? [{ _id: inputDeviceId }] : []),
+        ],
+        parentUserId: auth.userId,
+      }).select('deviceId').lean();
+
+      if (!ownedDev || !ownedDev.deviceId) {
+        console.warn(`[WEBRTC-REQUEST] Parent ${auth.userId} denied stream for unowned device ${inputDeviceId}`);
+        socket.emit('stream-failed', {
+          deviceId: inputDeviceId,
+          type: data?.type,
+          reason: 'FORBIDDEN',
+          message: 'You are not authorized to access this device.',
+        });
+        return;
+      }
+
+      const targetDeviceId = ownedDev.deviceId;
 
       console.log(`[WEBRTC-REQUEST] Relaying stream request for device: ${targetDeviceId} (raw: ${inputDeviceId}), type: ${data?.type}`);
 

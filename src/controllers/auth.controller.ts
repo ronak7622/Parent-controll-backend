@@ -113,6 +113,13 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
 
     // Google accounts are auto-verified by Google; password accounts require email verification
     const emailVerified = provider === 'google' ? true : Boolean(decoded.email_verified);
+    if (!emailVerified) {
+      return res.status(403).json({
+        success: false,
+        requiresEmailVerification: true,
+        message: 'Please verify your email address before signing in.',
+      });
+    }
 
     // Reject unverified/disposable emails on password auth (Google accounts exempt)
     if (normEmail && provider === 'password') {

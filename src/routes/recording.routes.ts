@@ -25,7 +25,7 @@ router.post('/parent/recording/delete', authenticateJwt, verifyDeviceOwnership, 
 
 // Child App Ingest Endpoints
 router.post('/ingest/recording/presigned-url', authenticateDevice, getRecordingPresignedUrl);
-router.put('/ingest/recording/direct', uploadRecordingDirect);
+router.put('/ingest/recording/direct', authenticateDevice, uploadRecordingDirect);
 router.post('/ingest/recording/complete', authenticateDevice, completeRecording);
 
 export default router;

@@ -9,6 +9,7 @@ export interface IDevice extends Document {
   deviceBrand: string;
   osType: 'android' | 'ios';
   pairingCode?: string;
+  pairingCodeExpiresAt?: Date | null;
   isPaired: boolean;
   isSetupComplete: boolean;
   reconnectSetupPending?: boolean;
@@ -169,6 +170,7 @@ const DeviceSchema = new Schema<IDevice>(
     deviceBrand: { type: String, default: '' },
     osType: { type: String, enum: ['android', 'ios'], default: 'android' },
     pairingCode: { type: String },
+    pairingCodeExpiresAt: { type: Date, default: null },
     isPaired: { type: Boolean, default: false },
     isSetupComplete: { type: Boolean, default: false },
     reconnectSetupPending: { type: Boolean, default: false },

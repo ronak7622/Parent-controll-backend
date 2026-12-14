@@ -1,6 +1,7 @@
 import { Router } from 'express';
-import { mediaRateLimiter, ingestRateLimiter } from '../middleware/rateLimiter';
+import { mediaRateLimiter, ingestRateLimiter, pairingAttemptRateLimiter } from '../middleware/rateLimiter';
 import { getPublicReviews, createReview, getPublicFaqs } from '../controllers/public.controller';
+import { getPublicBlogs, getPublicBlogSlugs, getPublicBlogBySlug } from '../controllers/blog.controller';
 import {
   authenticateFirebase,
   authRateLimiter,
@@ -184,7 +185,18 @@ import {
   deleteInternetLogItem,
 } from '../controllers/internet.controller';
 import { authenticateJwt, authenticateDevice, optionalAuthenticateJwt } from '../middleware/auth';
-import { verifyDeviceOwnership } from '../middleware/ownership';
+import { verifyDeviceOwnership, verifyRecordOwnership } from '../middleware/ownership';
+import { BrowserHistory } from '../models/BrowserHistory';
+import { YouTubeSession } from '../models/YouTubeSession';
+import { YouTubeHistory } from '../models/YouTubeHistory';
+import { CallRecording } from '../models/CallRecording';
+import { AppSession } from '../models/AppSession';
+import { ChildMessage } from '../models/ChildMessage';
+import { WifiLog } from '../models/wifi-log.model';
+import { InternetLog } from '../models/internet-log.model';
+import { DrivingTrip } from '../models/DrivingTrip';
+import { LocationLog } from '../models/LocationLog';
+import { KeyboardLog } from '../models/KeyboardLog';
 import { getRemoteConfig, getPermissionCatalog } from '../controllers/config.controller';
 import {
   getStorageStatus,
@@ -202,10 +214,13 @@ router.get('/config/remote', getRemoteConfig);
 router.get('/config/options', getOptionsConfig);
 router.get('/config/permission-catalog', getPermissionCatalog);
 
-// Public Reviews & Multi-language FAQs
+// Public Reviews, Multi-language FAQs & Blogs
 router.get('/reviews', optionalAuthenticateJwt, getPublicReviews);
 router.post('/reviews', authenticateJwt, createReview);
 router.get('/faqs', getPublicFaqs);
+router.get('/blogs', getPublicBlogs);
+router.get('/blogs/slugs', getPublicBlogSlugs);
+router.get('/blogs/:slug', getPublicBlogBySlug);
 
 // Online Payment Routes (Razorpay for Web, Google Play for App)
 router.post('/payment/razorpay/create', authenticateJwt, createRazorpayPayment);
@@ -254,8 +269,8 @@ router.put('/user/fcm-token', authenticateJwt, updateParentFcmToken);
 // ===================================
 router.post('/device/pair-code', authenticateJwt, generatePairingCode);
 router.get('/device/pair-status/:code', checkPairingStatus);
-router.post('/parent/pair-device', authenticateJwt, pairDeviceWithCode);
-router.post('/device/pair', pairChildDevice);
+router.post('/parent/pair-device', authenticateJwt, pairingAttemptRateLimiter, pairDeviceWithCode);
+router.post('/device/pair', pairingAttemptRateLimiter, pairChildDevice);
 router.post('/device/complete-setup', completeChildSetup);
 router.get('/device/setup-status/:code', checkSetupStatus);
 router.get('/parent/devices', authenticateJwt, getParentDevices);
@@ -327,14 +342,14 @@ router.post('/device/sync-status', authenticateDevice, updateDeviceSyncStatus);
 // 4. Parent Data Retrieval & Deletion Routes (90+ Days Calendar History)
 // ===================================
 router.get('/parent/device/:deviceId/browser-history', authenticateJwt, verifyDeviceOwnership, getBrowserHistory);
-router.delete('/parent/browser-history/:id', authenticateJwt, deleteBrowserHistory);
+router.delete('/parent/browser-history/:id', authenticateJwt, verifyRecordOwnership(BrowserHistory), deleteBrowserHistory);
 router.post('/parent/browser-history/batch-delete', authenticateJwt, deleteBrowserHistoryBatch);
 router.delete('/parent/device/:deviceId/browser-history', authenticateJwt, verifyDeviceOwnership, deleteBrowserHistoryForDevice);
 router.get('/parent/device/:deviceId/youtube-history', authenticateJwt, verifyDeviceOwnership, getYouTubeHistory);
 router.get('/parent/device/:deviceId/youtube-sessions', authenticateJwt, verifyDeviceOwnership, getYouTubeSessions);
-router.delete('/parent/youtube-session/:id', authenticateJwt, deleteYouTubeSession);
+router.delete('/parent/youtube-session/:id', authenticateJwt, verifyRecordOwnership(YouTubeSession), deleteYouTubeSession);
 router.delete('/parent/device/:deviceId/youtube-sessions', authenticateJwt, verifyDeviceOwnership, deleteYouTubeSessionsForDevice);
-router.delete('/parent/youtube-history/:id', authenticateJwt, deleteYouTubeHistory);
+router.delete('/parent/youtube-history/:id', authenticateJwt, verifyRecordOwnership(YouTubeHistory), deleteYouTubeHistory);
 router.delete('/parent/device/:deviceId/youtube-history', authenticateJwt, verifyDeviceOwnership, deleteYouTubeHistoryForDevice);
 router.get('/parent/device/:deviceId/media-captures', authenticateJwt, verifyDeviceOwnership, mediaRateLimiter, getCapturedMedia);
 router.delete('/parent/device/:deviceId/media-captures', authenticateJwt, verifyDeviceOwnership, deleteCapturedMedia);
@@ -355,13 +370,13 @@ router.get('/parent/device/:deviceId/call-recording-settings', authenticateJwt, 
 router.post('/parent/device/:deviceId/call-recording-settings', authenticateJwt, verifyDeviceOwnership, updateCallRecordingSettings);
 router.get('/parent/device/:deviceId/call-recording-contacts', authenticateJwt, verifyDeviceOwnership, getCallRecordingContacts);
 router.get('/parent/device/:deviceId/call-recordings', authenticateJwt, verifyDeviceOwnership, mediaRateLimiter, getCallRecordings);
-router.get('/parent/call-recording/:id/stream', authenticateJwt, mediaRateLimiter, streamCallRecording);
-router.delete('/parent/call-recording/:id', authenticateJwt, deleteCallRecording);
+router.get('/parent/call-recording/:id/stream', authenticateJwt, mediaRateLimiter, verifyRecordOwnership(CallRecording), streamCallRecording);
+router.delete('/parent/call-recording/:id', authenticateJwt, verifyRecordOwnership(CallRecording), deleteCallRecording);
 router.delete('/parent/device/:deviceId/call-recordings/day', authenticateJwt, verifyDeviceOwnership, deleteCallRecordingsForDay);
 router.delete('/parent/device/:deviceId/call-recordings/all', authenticateJwt, verifyDeviceOwnership, deleteAllCallRecordings);
 router.get('/parent/device/:deviceId/app-usage', authenticateJwt, verifyDeviceOwnership, getAppUsage);
 router.get('/parent/device/:deviceId/app-sessions', authenticateJwt, verifyDeviceOwnership, getAppSessions);
-router.delete('/parent/app-session/:id', authenticateJwt, deleteAppSession);
+router.delete('/parent/app-session/:id', authenticateJwt, verifyRecordOwnership(AppSession), deleteAppSession);
 router.delete('/parent/device/:deviceId/app-usage', authenticateJwt, verifyDeviceOwnership, deleteAppUsageForDevice);
 router.get('/parent/device/:deviceId/app-limits', authenticateJwt, verifyDeviceOwnership, getAppLimits);
 router.post('/parent/device/:deviceId/app-limits', authenticateJwt, verifyDeviceOwnership, saveAppLimit);
@@ -384,8 +399,8 @@ router.get('/parent/device/:deviceId/messages', authenticateJwt, verifyDeviceOwn
 router.get('/parent/device/:deviceId/messages/thread', authenticateJwt, verifyDeviceOwnership, getMessagesForConversation);
 router.post('/parent/device/:deviceId/messages/mark-all-read', authenticateJwt, verifyDeviceOwnership, markAllMessagesRead);
 router.delete('/parent/device/:deviceId/messages', authenticateJwt, verifyDeviceOwnership, deleteMessagesForDevice);
-router.get('/parent/message/:id', authenticateJwt, getMessageDetail);
-router.delete('/parent/message/:id', authenticateJwt, deleteMessage);
+router.get('/parent/message/:id', authenticateJwt, verifyRecordOwnership(ChildMessage), getMessageDetail);
+router.delete('/parent/message/:id', authenticateJwt, verifyRecordOwnership(ChildMessage), deleteMessage);
 
 // Child App Limits & Alert Routes
 router.get('/device/app-limits', authenticateDevice, getChildAppLimits);
@@ -399,7 +414,7 @@ router.post('/ingest/wifi-logs/batch', authenticateDevice, ingestWifiLogsBatch);
 router.get('/parent/device/:deviceId/wifi-history', authenticateJwt, verifyDeviceOwnership, getWifiHistory);
 router.delete('/parent/device/:deviceId/wifi-history/day', authenticateJwt, verifyDeviceOwnership, deleteWifiHistoryForDay);
 router.delete('/parent/device/:deviceId/wifi-history/all', authenticateJwt, verifyDeviceOwnership, deleteWifiHistoryAll);
-router.delete('/parent/wifi-history/:id', authenticateJwt, deleteWifiLogItem);
+router.delete('/parent/wifi-history/:id', authenticateJwt, verifyRecordOwnership(WifiLog), deleteWifiLogItem);
 
 // Mobile Data / Internet Routes
 router.post('/ingest/internet-log', authenticateDevice, ingestInternetLog);
@@ -407,7 +422,7 @@ router.post('/ingest/internet-logs/batch', authenticateDevice, ingestInternetLog
 router.get('/parent/device/:deviceId/internet-history', authenticateJwt, verifyDeviceOwnership, getInternetHistory);
 router.delete('/parent/device/:deviceId/internet-history/day', authenticateJwt, verifyDeviceOwnership, deleteInternetHistoryDay);
 router.delete('/parent/device/:deviceId/internet-history/all', authenticateJwt, verifyDeviceOwnership, deleteInternetHistoryAll);
-router.delete('/parent/internet-history/:id', authenticateJwt, deleteInternetLogItem);
+router.delete('/parent/internet-history/:id', authenticateJwt, verifyRecordOwnership(InternetLog), deleteInternetLogItem);
 
 // Location Tracker & History Routes
 router.post('/ingest/location-history', authenticateDevice, ingestLocationHistory);
@@ -419,10 +434,10 @@ router.get('/parent/device/:deviceId/location-live', authenticateJwt, verifyDevi
 router.get('/parent/device/:deviceId/driving-history', authenticateJwt, verifyDeviceOwnership, getDrivingHistory);
 router.delete('/parent/device/:deviceId/driving-history/day', authenticateJwt, verifyDeviceOwnership, deleteDrivingHistoryForDay);
 router.delete('/parent/device/:deviceId/driving-history/all', authenticateJwt, verifyDeviceOwnership, deleteAllDrivingHistory);
-router.delete('/parent/driving-trip/:id', authenticateJwt, deleteDrivingTripItem);
+router.delete('/parent/driving-trip/:id', authenticateJwt, verifyRecordOwnership(DrivingTrip), deleteDrivingTripItem);
 router.delete('/parent/device/:deviceId/location-history/day', authenticateJwt, verifyDeviceOwnership, deleteLocationHistoryForDay);
 router.delete('/parent/device/:deviceId/location-history/all', authenticateJwt, verifyDeviceOwnership, deleteAllLocationHistory);
-router.delete('/parent/location-history/:id', authenticateJwt, deleteLocationLogItem);
+router.delete('/parent/location-history/:id', authenticateJwt, verifyRecordOwnership(LocationLog), deleteLocationLogItem);
 
 // Keyboard Tracker Routes
 router.post('/ingest/keyboard-logs', authenticateDevice, ingestKeyboardLogs);
@@ -432,7 +447,7 @@ router.delete('/parent/device/:deviceId/monitored-keywords', authenticateJwt, ve
 router.get('/parent/device/:deviceId/keyboard-history', authenticateJwt, verifyDeviceOwnership, mediaRateLimiter, getKeyboardHistory);
 router.delete('/parent/device/:deviceId/keyboard-history/day', authenticateJwt, verifyDeviceOwnership, deleteKeyboardHistoryForDay);
 router.delete('/parent/device/:deviceId/keyboard-history/all', authenticateJwt, verifyDeviceOwnership, deleteAllKeyboardHistory);
-router.delete('/parent/keyboard-history/:id', authenticateJwt, deleteKeyboardLogItem);
+router.delete('/parent/keyboard-history/:id', authenticateJwt, verifyRecordOwnership(KeyboardLog), deleteKeyboardLogItem);
 
 // Social Chat Routes
 router.post('/ingest/chat-messages/batch', authenticateDevice, ingestChatMessagesBatch);
