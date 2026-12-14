@@ -47,7 +47,6 @@ export const getRemoteConfig = async (req: Request, res: Response) => {
         supportEmailSubject: 'Parent Protect Support Request',
         supportEmailBody: 'Hello Support Team,\n\nI need help with my Parent Protect account.\n\nAccount: {phone}\nDevice: {device}\n\nDetails:\n',
         appShareText: 'Protect your child online with Parent Protect. Download now: https://parentprotect.app',
-        appShareUrl: 'https://parentprotect.app',
         supportedLanguages: SUPPORTED_LANGUAGES_CONFIG,
         serverTimestamp: new Date().toISOString(),
       },

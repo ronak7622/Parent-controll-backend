@@ -339,7 +339,6 @@ export const DEFAULT_OPTIONS = {
   supportEmailSubject: 'Parent Protect Support Request',
   supportEmailBody: 'Hello Support Team,\n\nI need help with my Parent Protect account.\n\nAccount: {phone}\nDevice: {device}\n\nDetails:\n',
   appShareText: 'Protect your child online with Parent Protect. Download now: https://parentprotect.app',
-  appShareUrl: 'https://parentprotect.app',
   playStoreParentAppUrl: 'https://play.google.com/store/apps/details?id=com.childprotect.phonemonitoring',
   youtubeLinks: ['https://www.youtube.com/@ChildProtectApp'] as string[],
   connectGuideYoutubeVideoLink: 'https://www.youtube.com/watch?v=M7lc1UVf-VE',
