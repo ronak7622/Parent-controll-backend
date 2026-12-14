@@ -327,6 +327,7 @@ export const DEFAULT_OPTIONS = {
   parentDevicePollSeconds: 30,
   childAppName: 'System Update Service',
   childAppUrl: 'https://parentprotect.app/download/child-app-latest.apk',
+  childAppDownloadUrl: 'https://www.childprotect.info/download',
   childDeviceSecretCodeMaxAttempt: 5,
   privacyPolicyUrl: 'https://www.childprotect.info/privacy',
   termsUrl: 'https://www.childprotect.info/terms',
