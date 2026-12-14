@@ -32,5 +32,15 @@ export function sanitizeBlogHtml(rawHtml: string): string {
     '$1#$2'
   );
 
+  // For <img> tags, allow https: sources only (strip any non-https <img>)
+  html = html.replace(/<img\b([^>]*)>/gi, (full, attrs: string) => {
+    const srcMatch = attrs.match(/\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const srcVal = (srcMatch?.[1] || srcMatch?.[2] || srcMatch?.[3] || '').trim();
+    if (!/^https:\/\/\S+/i.test(srcVal)) {
+      return '';
+    }
+    return full;
+  });
+
   return html.trim();
 }

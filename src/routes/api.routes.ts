@@ -1,7 +1,15 @@
 import { Router } from 'express';
 import { mediaRateLimiter, ingestRateLimiter, pairingAttemptRateLimiter } from '../middleware/rateLimiter';
 import { getPublicReviews, createReview, getPublicFaqs } from '../controllers/public.controller';
-import { getPublicBlogs, getPublicBlogSlugs, getPublicBlogBySlug } from '../controllers/blog.controller';
+import {
+  getPublicBlogs,
+  getPublicBlogSlugs,
+  getPublicBlogBySlug,
+  getAdminBlogs,
+  createAdminBlog,
+  updateAdminBlog,
+  deleteAdminBlog,
+} from '../controllers/blog.controller';
 import {
   authenticateFirebase,
   authRateLimiter,
@@ -184,7 +192,7 @@ import {
   deleteInternetHistoryAll,
   deleteInternetLogItem,
 } from '../controllers/internet.controller';
-import { authenticateJwt, authenticateDevice, optionalAuthenticateJwt } from '../middleware/auth';
+import { authenticateJwt, authenticateDevice, optionalAuthenticateJwt, requireAdmin } from '../middleware/auth';
 import { verifyDeviceOwnership, verifyRecordOwnership } from '../middleware/ownership';
 import { BrowserHistory } from '../models/BrowserHistory';
 import { YouTubeSession } from '../models/YouTubeSession';
@@ -221,6 +229,12 @@ router.get('/faqs', getPublicFaqs);
 router.get('/blogs', getPublicBlogs);
 router.get('/blogs/slugs', getPublicBlogSlugs);
 router.get('/blogs/:slug', getPublicBlogBySlug);
+
+// Admin Blog CRUD (Protected by requireAdmin + ADMIN_EMAILS)
+router.get('/admin/blogs', requireAdmin, getAdminBlogs);
+router.post('/admin/blogs', requireAdmin, createAdminBlog);
+router.put('/admin/blogs/:id', requireAdmin, updateAdminBlog);
+router.delete('/admin/blogs/:id', requireAdmin, deleteAdminBlog);
 
 // Online Payment Routes (Razorpay for Web, Google Play for App)
 router.post('/payment/razorpay/create', authenticateJwt, createRazorpayPayment);

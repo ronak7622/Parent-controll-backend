@@ -134,3 +134,31 @@ export const optionalAuthenticateJwt = (req: AuthRequest, res: Response, next: N
   }
   next();
 };
+
+export const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction) => {
+  authenticateJwt(req, res, async () => {
+    try {
+      const rawAdmins = process.env.ADMIN_EMAILS || 'ronakvora47@gmail.com';
+      const adminSet = new Set(
+        rawAdmins
+          .split(',')
+          .map((e) => e.trim().toLowerCase())
+          .filter(Boolean)
+      );
+
+      let email = (req.user?.email || '').trim().toLowerCase();
+      if (!email && req.user?.userId) {
+        const dbUser: any = await User.findById(req.user.userId).select('email').lean();
+        email = String(dbUser?.email || '').trim().toLowerCase();
+      }
+
+      if (!email || !adminSet.has(email)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Admin access required' });
+      }
+
+      return next();
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: 'Admin authorization check failed' });
+    }
+  });
+};
