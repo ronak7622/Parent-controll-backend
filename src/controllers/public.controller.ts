@@ -3,6 +3,7 @@ import { normalizeLangCode } from '../utils/lang';
 import { Review } from '../models/Review';
 import { Faq } from '../models/Faq';
 import { User } from '../models/User';
+import { resolveClientCountryCode, formatCountryDisplayName } from '../utils/geoRegion';
 
 let reviewsSeeded = false;
 let faqsSeeded = false;
@@ -477,14 +478,8 @@ export const createReview = async (req: Request, res: Response) => {
 
     const rating = Number(req.body?.rating);
     const text = String(req.body?.text || '').trim();
-    const cfCountry = String(req.headers['cf-ipcountry'] || '').toUpperCase().trim();
-    const countryFallback =
-      cfCountry === 'IN' ? 'India'
-      : cfCountry === 'US' ? 'United States'
-      : cfCountry === 'GB' ? 'United Kingdom'
-      : cfCountry === 'AE' ? 'UAE'
-      : cfCountry && cfCountry !== 'XX' ? cfCountry
-      : 'India';
+    const detectedCode = resolveClientCountryCode(req);
+    const countryFallback = formatCountryDisplayName(detectedCode);
     const location = String(req.body?.location || '').trim() || countryFallback;
     const inputName = String(req.body?.name || '').trim();
 

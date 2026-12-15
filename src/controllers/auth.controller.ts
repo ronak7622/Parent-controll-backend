@@ -13,6 +13,7 @@ import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { TrialLedger } from '../models/TrialLedger';
 import { recordTrialOrPlanUsage } from './subscription.controller';
 import { encryptText, decryptText } from '../utils/crypto.utils';
+import { unsubscribeTokenFromTopic } from '../services/fcm.service';
 
 /**
  * IP-based Rate Limiter for Authentication Gateway (Protection against brute force & flooding)
@@ -158,6 +159,7 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
     const newSessionId = new mongoose.Types.ObjectId().toString();
 
     if (user) {
+      const previousEncFcm = user.fcmToken;
       if (!user.linkedProviders) user.linkedProviders = [];
       if (provider && !user.linkedProviders.includes(provider)) user.linkedProviders.push(provider);
       if (!user.primaryProvider && provider) user.primaryProvider = provider;
@@ -180,9 +182,23 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
         user.timezone = clientTz.trim();
         user.timeZone = clientTz.trim();
       }
-      if (req.body.fcmToken && typeof req.body.fcmToken === 'string') {
-        const cleanFcm = req.body.fcmToken.trim();
-        user.fcmToken = encryptText(cleanFcm, String(user._id));
+      const incomingFcm = typeof req.body.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+      const parentIdStr = String(user._id);
+      const prevRawFcm = previousEncFcm
+        ? (previousEncFcm.startsWith('enc_text:') ? decryptText(previousEncFcm, parentIdStr) || '' : previousEncFcm).trim()
+        : '';
+      if (incomingFcm) {
+        user.fcmToken = encryptText(incomingFcm, parentIdStr);
+        if (prevRawFcm && prevRawFcm !== incomingFcm) {
+          unsubscribeTokenFromTopic(prevRawFcm, `parent_${parentIdStr}`).catch(() => {});
+        }
+      } else {
+        // New session (e.g., Web browser login) did not supply this device's FCM token.
+        // Immediately detach the old device's token so superseded devices stop receiving pushes.
+        user.set('fcmToken', undefined);
+        if (prevRawFcm) {
+          unsubscribeTokenFromTopic(prevRawFcm, `parent_${parentIdStr}`).catch(() => {});
+        }
       }
       await user.save();
     } else {
@@ -341,10 +357,29 @@ export const updateParentFcmToken = async (req: any, res: Response) => {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
     const { fcmToken } = req.body;
-    if (!fcmToken || typeof fcmToken !== 'string') {
+    if (!fcmToken || typeof fcmToken !== 'string' || !fcmToken.trim()) {
       return res.status(400).json({ success: false, message: 'fcmToken is required.' });
     }
     const cleanToken = fcmToken.trim();
+    const existing = await User.findById(parentUserId).select('fcmToken currentSessionId').lean();
+    if (!existing || existing.currentSessionId === 'revoked') {
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_REVOKED',
+        sessionRevoked: true,
+        isRevoked: true,
+        message: 'Session has been logged out. Please sign in again.',
+      });
+    }
+    if (existing.fcmToken) {
+      const prevRaw = (existing.fcmToken.startsWith('enc_text:')
+        ? decryptText(existing.fcmToken, String(parentUserId)) || ''
+        : existing.fcmToken
+      ).trim();
+      if (prevRaw && prevRaw !== cleanToken) {
+        unsubscribeTokenFromTopic(prevRaw, `parent_${String(parentUserId)}`).catch(() => {});
+      }
+    }
     const encToken = encryptText(cleanToken, String(parentUserId));
     await User.findByIdAndUpdate(parentUserId, { fcmToken: encToken });
     return res.json({ success: true, message: 'FCM token updated successfully' });
@@ -361,11 +396,15 @@ export const logout = async (req: any, res: Response) => {
   try {
     const userId = req.user?.userId || req.user?.id || req.user?._id;
     if (userId) {
-      await cacheService.set(`user_session_${userId.toString()}`, 'revoked', 365 * 86400);
-      await User.findByIdAndUpdate(userId, {
+      const userIdStr = userId.toString();
+      await cacheService.set(`user_session_${userIdStr}`, 'revoked', 365 * 86400);
+      const prevUser = await User.findByIdAndUpdate(userId, {
         $set: { currentSessionId: 'revoked' },
         $unset: { fcmToken: 1 },
-      });
+      }).select('fcmToken').lean();
+      if (prevUser?.fcmToken) {
+        unsubscribeTokenFromTopic(prevUser.fcmToken, `parent_${userIdStr}`, userIdStr).catch(() => {});
+      }
     }
   } catch (_) {}
   return res.status(200).json({ success: true });

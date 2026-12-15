@@ -24,6 +24,7 @@ import {
 import { getRedisClient } from '../services/cache.service';
 import { applyEntitlement, buildPlanSnapshot } from '../services/entitlement.service';
 import { ConfigService } from '../services/ConfigService';
+import { resolveBillingRegion } from '../utils/geoRegion';
 
 /**
  * POST /payment/razorpay/create
@@ -42,7 +43,11 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       });
     }
 
-    const { planId, addonId, storageAddonId, liveAddonId, region = 'HIGH_USD', allowStorageTrim = false } = req.body;
+    const { planId, addonId, storageAddonId, liveAddonId, region: rawRegionInput, allowStorageTrim = false } = req.body;
+    const region =
+      typeof rawRegionInput === 'string' && rawRegionInput.trim()
+        ? rawRegionInput.trim()
+        : resolveBillingRegion(req).resolvedRegion;
 
     if (!planId && !addonId) {
       return res.status(400).json({ success: false, message: 'Either planId or addonId is required' });

@@ -60,6 +60,7 @@ import { config } from '../config/env';
 import { getLocalizedNotification } from '../config/notificationTemplates';
 import { User } from '../models/User';
 import { decryptText } from '../utils/crypto.utils';
+import { cacheService } from './cache.service';
 
 let isFirebaseInitialized = false;
 
@@ -167,11 +168,76 @@ export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: 
 const makeUniqueNotifTag = (): string =>
   `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
+const clearParentUnregisteredFcmToken = async (parentUserId: string, expectedRawToken: string): Promise<void> => {
+  try {
+    const u = await User.findById(parentUserId).select('fcmToken').lean();
+    if (!u?.fcmToken) return;
+    const currentRaw = u.fcmToken.startsWith('enc_text:')
+      ? decryptText(u.fcmToken, parentUserId) || ''
+      : u.fcmToken;
+    if (currentRaw === expectedRawToken) {
+      await User.updateOne({ _id: parentUserId }, { $unset: { fcmToken: 1 } });
+      console.log(`[FCM-PARENT-CLEAR] Cleared unregistered fcmToken for parent ${parentUserId}`);
+    }
+  } catch (err: any) {
+    console.warn('[FCM-PARENT-CLEAR-WARN]', err?.message);
+  }
+};
+
+export const unsubscribeTokenFromTopic = async (
+  fcmToken: string | undefined | null,
+  topic: string,
+  decryptSalt?: string
+): Promise<void> => {
+  if (!isFirebaseInitialized || !fcmToken || !topic) return;
+  try {
+    const cleanToken = (fcmToken.startsWith('enc_text:')
+      ? decryptText(fcmToken, decryptSalt) || ''
+      : fcmToken
+    ).trim();
+    if (cleanToken.length < 20) return;
+    await admin.messaging().unsubscribeFromTopic([cleanToken], topic);
+    console.log(`[FCM-UNSUB] Unsubscribed stale token ${cleanToken.substring(0, 10)}... from topic '${topic}'`);
+  } catch (err: any) {
+    console.warn(`[FCM-UNSUB-WARN] Failed unsubscribing from '${topic}':`, err?.message);
+  }
+};
+
+const resolveActiveParentFcmTarget = async (
+  parentUserId: string
+): Promise<{ token: string; languageCode?: string } | null> => {
+  if (!parentUserId) return null;
+  try {
+    const [cachedSession, u] = await Promise.all([
+      cacheService.get(`user_session_${parentUserId}`).catch(() => null),
+      User.findById(parentUserId).select('languageCode fcmToken currentSessionId').lean(),
+    ]);
+    if (!u || u.currentSessionId === 'revoked' || cachedSession === 'revoked') {
+      return null;
+    }
+    if (!u.fcmToken) {
+      return null;
+    }
+    const rawToken = (u.fcmToken.startsWith('enc_text:')
+      ? decryptText(u.fcmToken, parentUserId) || ''
+      : u.fcmToken
+    ).trim();
+    if (rawToken.length < 20) {
+      return null;
+    }
+    return { token: rawToken, languageCode: u.languageCode };
+  } catch (err: any) {
+    console.warn(`[FCM-PARENT-LOOKUP-WARN] parent=${parentUserId}:`, err?.message);
+    return null;
+  }
+};
+
 export const sendFcmDirectNotification = async (
   fcmToken: string,
   title: string,
   body: string,
-  data: Record<string, string> = {}
+  data: Record<string, string> = {},
+  parentUserId?: string
 ): Promise<boolean> => {
   if (!isFirebaseInitialized || !fcmToken) {
     console.log(`[FCM-MOCK] Direct notification to token ${fcmToken?.substring(0, 10)}...: "${title}" - "${body}"`);
@@ -217,8 +283,13 @@ export const sendFcmDirectNotification = async (
     return true;
   } catch (error: any) {
     console.error(`[FCM-ERROR] Failed to send direct notification to token:`, error);
-    if (error?.code === 'messaging/registration-token-not-registered' || error?.code === 'messaging/invalid-registration-token') {
-      handleUnregisteredFcmToken(fcmToken).catch(() => {});
+    const errCode = error?.code || error?.errorInfo?.code;
+    if (errCode === 'messaging/registration-token-not-registered' || errCode === 'messaging/invalid-registration-token') {
+      if (parentUserId) {
+        clearParentUnregisteredFcmToken(parentUserId, fcmToken).catch(() => {});
+      } else {
+        handleUnregisteredFcmToken(fcmToken).catch(() => {});
+      }
     }
     return false;
   }
@@ -230,6 +301,18 @@ export const sendFcmTopicNotification = async (
   body: string,
   data: Record<string, string> = {}
 ): Promise<boolean> => {
+  // Always route parent_<id> notifications strictly to the single active session's FCM token,
+  // never as a topic broadcast that can leak onto superseded/logged-out devices.
+  if (topic.startsWith('parent_')) {
+    const parentUserId = topic.slice('parent_'.length);
+    const target = await resolveActiveParentFcmTarget(parentUserId);
+    if (!target) {
+      console.log(`[FCM-SKIP] Skipping '${title}' for parent_${parentUserId}: no active session or FCM token.`);
+      return false;
+    }
+    return sendFcmDirectNotification(target.token, title, body, data, parentUserId);
+  }
+
   if (!isFirebaseInitialized) {
     console.log(`[FCM-MOCK] Topic '${topic}' notification: "${title}" - "${body}"`);
     return false;
@@ -289,22 +372,28 @@ export const sendLocalizedFcmTopicNotification = async (
   if (templateKey === 'LIVE_SESSION_CUTOFF') {
     return false;
   }
-  let lang = languageCode;
-  if (!lang || lang === 'en') {
-    if (topic.startsWith('parent_')) {
-      const parentUserId = topic.replace('parent_', '');
-      try {
-        const u = await User.findById(parentUserId).select('languageCode fcmToken').lean();
-        if (u?.languageCode) {
-          lang = u.languageCode;
-        }
-      } catch {
-        // Fallback to en
-      }
+
+  if (topic.startsWith('parent_')) {
+    const parentUserId = topic.slice('parent_'.length);
+    const target = await resolveActiveParentFcmTarget(parentUserId);
+    if (!target) {
+      console.log(`[FCM-SKIP] Skipping '${templateKey}' for parent_${parentUserId}: no active session or FCM token.`);
+      return false;
     }
+    const lang = !languageCode || languageCode === 'en'
+      ? (target.languageCode || 'en')
+      : languageCode;
+    const { title, body } = getLocalizedNotification(templateKey, lang, params);
+    return sendFcmDirectNotification(
+      target.token,
+      title,
+      body,
+      { templateKey, ...extraData },
+      parentUserId
+    );
   }
 
-  const { title, body } = getLocalizedNotification(templateKey, lang || 'en', params);
+  const { title, body } = getLocalizedNotification(templateKey, languageCode || 'en', params);
   return sendFcmTopicNotification(topic, title, body, {
     templateKey,
     ...extraData,

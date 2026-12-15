@@ -28,6 +28,7 @@ import { sendFcmDataCommand } from '../services/fcm.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { cacheService } from '../services/cache.service';
 import { toMs, DurationUnit } from '../utils/duration';
+import { resolveBillingRegion } from '../utils/geoRegion';
 // plansI18n imported ONLY for seeding/migration – NOT used in request response path
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
 import { SUPPORTED_LANG_CODES, normalizeLangCode } from '../utils/lang';
@@ -104,16 +105,9 @@ export const getOptionsConfig = async (req: Request, res: Response) => {
 
 export const getPlans = async (req: Request, res: Response) => {
   try {
-    const rawParam = ((req.query.region || req.query.country || req.headers['cf-ipcountry'] || req.headers['x-country-code'] || 'IN') as string).toUpperCase();
     const options = await ConfigService.getMergedOptions();
     const regionTierMap = options.regionTierMap || {};
-
-    let resolvedRegion = regionTierMap[rawParam] || rawParam;
-    if (resolvedRegion !== 'IN_INR' && resolvedRegion !== 'IN') {
-      resolvedRegion = 'OTHER_USD';
-    } else {
-      resolvedRegion = 'IN_INR';
-    }
+    const { resolvedRegion, countryCode } = resolveBillingRegion(req, regionTierMap);
 
     const countryListsByRegion = {
       IN_INR: ['IN'],
@@ -738,7 +732,7 @@ export const getPlans = async (req: Request, res: Response) => {
       success: true,
       region: resolvedRegion,
       platform: resolvedPlatform,
-      detectedCountry: rawParam,
+      detectedCountry: countryCode,
       countryListsByRegion,
       dynamicSavePercent,
       plans: formattedPlans,
