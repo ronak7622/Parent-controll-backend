@@ -41,21 +41,54 @@ export const GOOGLE_PLAY_PRODUCT_MAP: Record<string, { type: 'plan' | 'addon'; i
   'addon_storage_50gb': { type: 'addon', internalId: 'addon_storage_50gb' },
   'addon_live_60m': { type: 'addon', internalId: 'addon_live_60m' },
   'addon_live_180m': { type: 'addon', internalId: 'addon_live_180m' },
+  'addon_live_300m': { type: 'addon', internalId: 'addon_live_300m' },
+  'addon_live_600m': { type: 'addon', internalId: 'addon_live_600m' },
+  'addon_5gb': { type: 'addon', internalId: 'addon_5gb' },
+  'addon_10gb': { type: 'addon', internalId: 'addon_10gb' },
+  'addon_20gb': { type: 'addon', internalId: 'addon_20gb' },
+  'addon_100mb_test': { type: 'addon', internalId: 'addon_100mb_test' },
+  'addon_300mb_test': { type: 'addon', internalId: 'addon_300mb_test' },
+  'addon_live_10m_test': { type: 'addon', internalId: 'addon_live_10m_test' },
+  'addon_live_30m_test': { type: 'addon', internalId: 'addon_live_30m_test' },
+  'plan_3_days_trial': { type: 'plan', internalId: 'plan_3_days_trial' },
+  'plan_15_min_test': { type: 'plan', internalId: 'plan_15_min_test' },
 };
 
 /**
  * Resolves a Google Play productId to internal planId/addonId and type.
  */
-export function mapGoogleProductIdToInternal(productId: string): { type: 'plan' | 'addon'; internalId: string } | null {
+export interface MappedGoogleProduct {
+  type: 'plan' | 'addon';
+  internalId: string;
+  addonIds?: string[];
+}
+
+export function mapGoogleProductIdToInternal(productId: string): MappedGoogleProduct | null {
   if (!productId) return null;
-  const mapped = GOOGLE_PLAY_PRODUCT_MAP[productId.trim()];
+  const trimmed = productId.trim();
+  const mapped = GOOGLE_PLAY_PRODUCT_MAP[trimmed];
   if (mapped) return mapped;
 
-  // Fallback: Infer type based on naming convention
-  if (productId.includes('addon') || productId.includes('storage') || productId.includes('live')) {
-    return { type: 'addon', internalId: productId.trim() };
+  // Combo SKU format: <planId>__<addonId1>[__<addonId2>]
+  if (trimmed.includes('__')) {
+    const parts = trimmed.split('__').map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      return {
+        type: 'plan',
+        internalId: parts[0],
+        addonIds: parts.slice(1),
+      };
+    }
   }
-  return { type: 'plan', internalId: productId.trim() };
+
+  // Fallback: Infer type based on naming convention
+  if (
+    trimmed.startsWith('addon') ||
+    (!trimmed.startsWith('plan') && (trimmed.includes('addon') || trimmed.includes('storage') || trimmed.includes('live')))
+  ) {
+    return { type: 'addon', internalId: trimmed };
+  }
+  return { type: 'plan', internalId: trimmed };
 }
 
 let publisherClient: androidpublisher_v3.Androidpublisher | null = null;

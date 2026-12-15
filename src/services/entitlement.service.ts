@@ -28,6 +28,9 @@ export interface ApplyEntitlementParams {
   customTxnId?: string;
   idempotencyKey?: string;
   platform?: 'web' | 'app';
+  extraStorageBytes?: number;
+  queuedStorageAddon?: { addonId: string; name: string; storageBytes: number; price: number };
+  queuedLiveAddon?: { addonId: string; name: string; liveMinutes: number; price: number };
 }
 
 export interface ApplyEntitlementResult {
@@ -342,8 +345,8 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     isWebForPlan ? 'web' : 'app'
   );
 
-  // Storage Downgrade Check for new plans
-  const newAllowedStorage = plan.storageBytes || 10737418240;
+  // Storage Downgrade Check for new plans (includes any bundled combo storage addon bytes)
+  const newAllowedStorage = (plan.storageBytes || 10737418240) + (params.extraStorageBytes || 0);
   const currentUsageDoc = await StorageAccountingService.getStorageUsage(parentUserId);
   const currentUsedBytes = currentUsageDoc?.totalBytes || 0;
 
@@ -369,7 +372,10 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       txnId,
       region,
       purchasedAt: now,
-      allowStorageTrim: Boolean(allowStorageTrim) };
+      allowStorageTrim: Boolean(allowStorageTrim),
+      ...(params.queuedStorageAddon ? { storageAddon: params.queuedStorageAddon } : {}),
+      ...(params.queuedLiveAddon ? { liveAddon: params.queuedLiveAddon } : {}),
+    };
 
     const updatedSub = await Subscription.findOneAndUpdate(
       { parentUserId },
