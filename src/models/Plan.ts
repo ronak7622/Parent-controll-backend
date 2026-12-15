@@ -45,6 +45,9 @@ export interface IPlan extends Document {
   features: PlanFeatureItem[];
   /** Per-language feature lists stored in DB – same order as features[] */
   featuresI18n?: Record<string, PlanFeatureItem[]>;
+  /** Full feature list shown on the "See all features" screen */
+  allFeatures?: PlanFeatureItem[];
+  allFeaturesI18n?: Record<string, PlanFeatureItem[]>;
   isActive: boolean;
   isRecommended: boolean;
   isDefaultSelection?: boolean;
@@ -84,6 +87,8 @@ const PlanSchema: Schema = new Schema(
     deviceLimit: { type: Number, default: 3 },
     features: [{ type: Schema.Types.Mixed }],
     featuresI18n: { type: Schema.Types.Mixed },
+    allFeatures: [{ type: Schema.Types.Mixed }],
+    allFeaturesI18n: { type: Schema.Types.Mixed },
     nameI18n: {
       en: { type: String },
       hi: { type: String },

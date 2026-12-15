@@ -492,14 +492,24 @@ export const getPlans = async (req: Request, res: Response) => {
         ? (p.featuresI18n as any)[cleanLang]
         : baseFeaturesRaw;
       const localizedFeatures: string[] = rawLocalizedFeatures.map(extractTitle).filter(Boolean);
-      const featureItems = rawLocalizedFeatures
-        .map((item: any, idx: number) => {
-          const title = extractTitle(item);
-          if (!title) return null;
-          const imageUrl = extractImageUrl(item) ?? extractImageUrl(baseFeaturesRaw[idx]);
-          return { title, imageUrl };
-        })
-        .filter(Boolean);
+      const mapFeatureList = (rawList: any[], fallbackRaw: any[]) =>
+        rawList
+          .map((item: any, idx: number) => {
+            const title = extractTitle(item);
+            if (!title) return null;
+            const imageUrl = extractImageUrl(item) ?? extractImageUrl(fallbackRaw[idx]);
+            return { title, imageUrl };
+          })
+          .filter(Boolean);
+
+      const featureItems = mapFeatureList(rawLocalizedFeatures, baseFeaturesRaw);
+      const baseAllRaw: any[] = Array.isArray((p as any).allFeatures) ? (p as any).allFeatures : [];
+      const rawLocalizedAll: any[] = Array.isArray((p as any).allFeaturesI18n?.[cleanLang])
+        ? (p as any).allFeaturesI18n[cleanLang]
+        : baseAllRaw;
+      const allFeatureItems = rawLocalizedAll.length > 0
+        ? mapFeatureList(rawLocalizedAll, baseAllRaw)
+        : featureItems;
       
       // Calculate effective monthly price dynamically based on actual plan duration
       let months = days / 30;
@@ -529,6 +539,7 @@ export const getPlans = async (req: Request, res: Response) => {
         features: localizedFeatures,
         featuresList: localizedFeatures,
         featureItems,
+        allFeatureItems,
         resolvedPrice: price,
         currency,
         perMonthPrice,
