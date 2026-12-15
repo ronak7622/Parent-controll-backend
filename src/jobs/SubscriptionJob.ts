@@ -89,7 +89,16 @@ export class SubscriptionJob {
           if (q.txnId) {
             await Order.updateMany(
               { $or: [{ txnId: q.txnId }, { 'metadata.parentTxnId': q.txnId }] },
-              { $set: { status: 'completed' } }
+              {
+                $set: {
+                  status: 'completed',
+                  paymentStatus: 'paid',
+                  planStatus: 'active',
+                  activatedAt: now,
+                  validityStart: newStartAt,
+                  validityEnd: newExpireAt,
+                },
+              }
             ).catch(() => {});
           }
           console.log(`[SUBSCRIPTION-JOB] Auto-activated queued plan for parent ${sub.parentUserId}. New expiry: ${newExpireAt}`);
@@ -250,7 +259,16 @@ export class SubscriptionJob {
           if (q.txnId) {
             await Order.updateMany(
               { $or: [{ txnId: q.txnId }, { 'metadata.parentTxnId': q.txnId }] },
-              { $set: { status: 'completed' } }
+              {
+                $set: {
+                  status: 'completed',
+                  paymentStatus: 'paid',
+                  planStatus: 'active',
+                  activatedAt: now,
+                  validityStart: newStartAt,
+                  validityEnd: newExpireAt,
+                },
+              }
             ).catch(() => {});
           }
           continue;

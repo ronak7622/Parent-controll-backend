@@ -407,6 +407,23 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
 
     // Apply Entitlement (idempotently) with refund-on-failed-grant protection
     try {
+      const linkedAddons =
+        razorpay_order_id && (order?.type === 'plan' || !order?.type)
+          ? await Order.find({
+              parentUserId,
+              providerOrderId: razorpay_order_id,
+              type: { $in: ['storage_addon', 'live_addon'] },
+              status: { $ne: 'completed' },
+            })
+          : [];
+
+      const linkedStorageOrd = linkedAddons.find((a) => a.type === 'storage_addon');
+      const linkedLiveOrd = linkedAddons.find((a) => a.type === 'live_addon');
+      const [storageAddonDoc, liveAddonDoc] = await Promise.all([
+        linkedStorageOrd?.addonId ? AddonPlan.findOne({ addonId: linkedStorageOrd.addonId }).lean() : Promise.resolve(null),
+        linkedLiveOrd?.addonId ? AddonPlan.findOne({ addonId: linkedLiveOrd.addonId }).lean() : Promise.resolve(null),
+      ]);
+
       const result = await applyEntitlement({
         parentUserId,
         type: order?.type || (isSubscription ? 'plan' : 'storage_addon'),
@@ -421,6 +438,23 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         autoRenew: isSubscription,
         allowStorageTrim: Boolean(order?.metadata?.allowStorageTrim),
         existingOrderId: order?._id?.toString(),
+        extraStorageBytes: storageAddonDoc ? Number((storageAddonDoc as any).storageBytes || 0) : 0,
+        queuedStorageAddon: storageAddonDoc
+          ? {
+              addonId: (storageAddonDoc as any).addonId,
+              name: (storageAddonDoc as any).name,
+              storageBytes: Number((storageAddonDoc as any).storageBytes || 0),
+              price: Number(linkedStorageOrd?.amount || 0),
+            }
+          : undefined,
+        queuedLiveAddon: liveAddonDoc
+          ? {
+              addonId: (liveAddonDoc as any).addonId,
+              name: (liveAddonDoc as any).name,
+              liveMinutes: Number((liveAddonDoc as any).liveMinutes || 0),
+              price: Number(linkedLiveOrd?.amount || 0),
+            }
+          : undefined,
       });
 
       const planStatusVal = result.isQueued ? 'pending_to_active' : 'active';
@@ -441,35 +475,49 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         if (activatesOnVal) (result.order as any).activatesOn = activatesOnVal;
       } catch {}
 
-      // Also apply entitlement and update any linked bundled add-on orders sharing this providerOrderId
-      if (razorpay_order_id) {
+      // Handle linked bundled add-on orders:
+      // - If the main plan was queued for advance activation, mark them queued (already saved on queuedPlan)
+      // - If the main plan activated immediately, apply add-on entitlements now
+      let latestSubscription: any = result.subscription;
+      if (linkedAddons.length > 0) {
         try {
-          const linkedAddons = await Order.find({
-            parentUserId,
-            providerOrderId: razorpay_order_id,
-            type: { $in: ['storage_addon', 'live_addon'] },
-            status: { $ne: 'completed' },
-          });
           for (const addonOrd of linkedAddons) {
-            try {
-              await applyEntitlement({
-                parentUserId,
-                type: addonOrd.type,
-                addonId: addonOrd.addonId,
-                region: addonOrd.metadata?.region || 'IN_INR',
-                platform: 'web',
-                paymentProvider: 'razorpay',
-                providerOrderId: razorpay_order_id,
-                providerPaymentId: razorpay_payment_id,
-                existingOrderId: addonOrd._id.toString(),
-              });
-              addonOrd.status = 'completed';
+            if (result.isQueued) {
+              addonOrd.status = 'queued';
               addonOrd.paymentStatus = 'paid';
-              addonOrd.planStatus = 'active';
+              addonOrd.planStatus = 'pending_to_active';
+              addonOrd.providerPaymentId = razorpay_payment_id;
               addonOrd.activatedAt = new Date();
+              if (activatesOnVal) (addonOrd as any).activatesOn = activatesOnVal;
+              if ((result.order as any)?.validityStart) addonOrd.validityStart = (result.order as any).validityStart;
+              if ((result.order as any)?.validityEnd) addonOrd.validityEnd = (result.order as any).validityEnd;
+              if (addonOrd.planLabel && !addonOrd.planLabel.includes('Advance Queued')) {
+                addonOrd.planLabel = `${addonOrd.planLabel} (Advance Queued)`;
+              }
+              addonOrd.metadata = { ...(addonOrd.metadata || {}), queued: true };
               await addonOrd.save();
-            } catch (aErr: any) {
-              console.error('[Payment] Linked addon applyEntitlement failed:', aErr?.message);
+            } else {
+              try {
+                const addonRes = await applyEntitlement({
+                  parentUserId,
+                  type: addonOrd.type,
+                  addonId: addonOrd.addonId,
+                  region: addonOrd.metadata?.region || 'IN_INR',
+                  platform: 'web',
+                  paymentProvider: 'razorpay',
+                  providerOrderId: razorpay_order_id,
+                  providerPaymentId: razorpay_payment_id,
+                  existingOrderId: addonOrd._id.toString(),
+                });
+                latestSubscription = addonRes.subscription;
+                addonOrd.status = 'completed';
+                addonOrd.paymentStatus = 'paid';
+                addonOrd.planStatus = 'active';
+                addonOrd.activatedAt = new Date();
+                await addonOrd.save();
+              } catch (aErr: any) {
+                console.error('[Payment] Linked addon applyEntitlement failed:', aErr?.message);
+              }
             }
           }
         } catch (lErr: any) {
@@ -477,11 +525,19 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         }
       }
 
+      const totalCombinedPrice = Number(
+        (order?.metadata as any)?.totalCombinedPrice ??
+        (result.order as any)?.metadata?.totalCombinedPrice ??
+        (result.order as any)?.amount ??
+        0
+      );
+
       return res.json({
         success: true,
         message: 'Payment verified successfully and entitlement applied.',
-        subscription: result.subscription,
+        subscription: latestSubscription,
         order: result.order,
+        totalCombinedPrice,
         isQueued: result.isQueued,
         planStatus: planStatusVal,
         paymentStatus: 'paid',
@@ -1026,10 +1082,15 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
         }
       }
 
+      const totalCombinedPrice =
+        Number((result.order as any)?.amount ?? 0) +
+        bundledAddons.reduce((s: number, a: any) => s + getAddonAppPrice(a), 0);
+
       return res.json({
         success: true,
         subscription: latestSubscription,
         order: result.order,
+        totalCombinedPrice,
         isQueued: result.isQueued,
         comboApplied: bundledAddons.length > 0,
       });

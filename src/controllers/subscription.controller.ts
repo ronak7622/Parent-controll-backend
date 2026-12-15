@@ -1165,18 +1165,14 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         subscription.planLiveMinutesUsed = 0;
         subscription.planLiveSecondsUsed = 0;
         subscription.liveTotalLimitNotified = false;
-        if (q.storageAddon) {
-          subscription.addonStorageBytes = (subscription.addonStorageBytes || 0) + (q.storageAddon.storageBytes || 0);
-          subscription.lastPurchasedStorageAddonId = q.storageAddon.addonId;
-        }
-        if (q.liveAddon) {
-          const prevAddonSec = subscription.addonLiveSecondsPool !== undefined
-            ? subscription.addonLiveSecondsPool
-            : Math.round((subscription.addonLiveMinutesPool || 0) * 60);
-          subscription.addonLiveMinutesPool = (subscription.addonLiveMinutesPool || 0) + (q.liveAddon.liveMinutes || 0);
-          subscription.addonLiveSecondsPool = prevAddonSec + (q.liveAddon.liveMinutes || 0) * 60;
-          subscription.lastPurchasedLiveAddonId = q.liveAddon.addonId;
-        }
+        subscription.addonLiveExhaustedNotified = false;
+        subscription.lastExpireWarnNotificationAt = undefined;
+        subscription.lastStorageWarnNotificationAt = undefined;
+        subscription.addonStorageBytes = q.storageAddon?.storageBytes || 0;
+        subscription.lastPurchasedStorageAddonId = q.storageAddon?.addonId;
+        subscription.addonLiveMinutesPool = q.liveAddon?.liveMinutes || 0;
+        subscription.addonLiveSecondsPool = (q.liveAddon?.liveMinutes || 0) * 60;
+        subscription.lastPurchasedLiveAddonId = q.liveAddon?.addonId;
 
         // Check Part 3 downgrade handling if queued plan has allowStorageTrim: true!
         if (q.allowStorageTrim) {
@@ -1193,7 +1189,16 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         if (q.txnId) {
           await Order.updateMany(
             { $or: [{ txnId: q.txnId }, { 'metadata.parentTxnId': q.txnId }] },
-            { $set: { status: 'completed' } }
+            {
+              $set: {
+                status: 'completed',
+                paymentStatus: 'paid',
+                planStatus: 'active',
+                activatedAt: now,
+                validityStart: newStartAt,
+                validityEnd: newExpireAt,
+              },
+            }
           ).catch(() => {});
         }
 
@@ -1262,15 +1267,26 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
 
     const liveRemaining = await LiveUsageService.getRemainingLiveMinutes(parentUserId);
 
+    const periodStartWindow = subscription.startAt
+      ? new Date(subscription.startAt.getTime() - 10000)
+      : new Date(0);
+    const activePeriodAddonOrders = await Order.find({
+      parentUserId,
+      type: { $in: ['storage_addon', 'live_addon'] },
+      status: 'completed',
+      $or: [
+        ...(subscription.txnId ? [{ 'metadata.parentTxnId': subscription.txnId }] : []),
+        { createdAt: { $gte: periodStartWindow } },
+      ],
+    })
+      .sort({ createdAt: 1 })
+      .lean()
+      .catch(() => [] as any[]);
+
     let totalLiveAddonMinutesPurchased = 0;
     try {
-      const liveAddonOrders = await Order.find({
-        parentUserId,
-        type: 'live_addon',
-        status: 'completed',
-        createdAt: { $gte: subscription.startAt }
-      });
-      totalLiveAddonMinutesPurchased = liveAddonOrders.reduce((sum, o) => {
+      const liveAddonOrders = activePeriodAddonOrders.filter((o: any) => o.type === 'live_addon');
+      totalLiveAddonMinutesPurchased = liveAddonOrders.reduce((sum: number, o: any) => {
         const mins = ((o.metadata as any)?.liveMinutes as number) || (o.planLabel ? parseInt(o.planLabel.match(/\d+/)?.[0] || '0') : 0);
         return sum + mins;
       }, 0);
@@ -1279,6 +1295,38 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       }
     } catch (_) {}
     totalLiveAddonMinutesPurchased = Math.max(totalLiveAddonMinutesPurchased, liveRemaining.addonPoolRemaining);
+
+    const basePlanPrice = Number((subscription.planSnapshot as any)?.price ?? 0);
+    const billingCurrency = (subscription.planSnapshot as any)?.currency || '₹';
+    const storageAddonsSummary = activePeriodAddonOrders
+      .filter((o: any) => o.type === 'storage_addon')
+      .map((o: any) => ({
+        addonId: o.addonId || '',
+        name: String(o.planLabel || 'Storage Booster').replace(/\s*\(Advance Queued\)\s*$/i, ''),
+        price: Number(o.amount || 0),
+        currency: o.currency || billingCurrency,
+        purchasedAt: o.createdAt,
+      }));
+    const liveAddonsSummary = activePeriodAddonOrders
+      .filter((o: any) => o.type === 'live_addon')
+      .map((o: any) => ({
+        addonId: o.addonId || '',
+        name: String(o.planLabel || 'Live Minutes Booster').replace(/\s*\(Advance Queued\)\s*$/i, ''),
+        price: Number(o.amount || 0),
+        currency: o.currency || billingCurrency,
+        purchasedAt: o.createdAt,
+      }));
+    const storageAddonTotal = storageAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0);
+    const liveAddonTotal = liveAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0);
+    const billingBreakdown = {
+      currency: billingCurrency,
+      basePlanPrice,
+      storageAddonTotal,
+      liveAddonTotal,
+      totalAmount: Number((basePlanPrice + storageAddonTotal + liveAddonTotal).toFixed(2)),
+      storageAddons: storageAddonsSummary,
+      liveAddons: liveAddonsSummary,
+    };
     const addonSecondsUsed = liveUsageDoc
       ? liveUsageDoc.addonSecondsUsed !== undefined
         ? liveUsageDoc.addonSecondsUsed
@@ -1294,6 +1342,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       hasEverPurchasedPlan,
       hasQueuedPlan,
       queuedPlan: subscription.queuedPlan,
+      billingBreakdown,
       lastPurchasedStorageAddonId: subscription.lastPurchasedStorageAddonId,
       lastPurchasedLiveAddonId: subscription.lastPurchasedLiveAddonId,
       storageUsage,
