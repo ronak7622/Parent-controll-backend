@@ -801,6 +801,7 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       youtubeShortsBlockSchedule: device.youtubeShortsBlockSchedule,
       youtubeRestrictedMode: device.youtubeRestrictedMode ?? false,
       youtubeBlockedKeywords: (device.youtubeBlockedKeywords || []).map((k: string) => decryptDeterministic(k, device.deviceId) || k),
+      monitoredKeywords: (device.monitoredKeywords || []).map((k: string) => decryptDeterministic(k, device.deviceId) || k),
       preventNotificationDisable: device.preventNotificationDisable ?? false,
       preventLocationDisable: device.preventLocationDisable ?? true,
       preventLocationTurnOff: device.preventLocationDisable ?? true,

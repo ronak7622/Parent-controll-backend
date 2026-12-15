@@ -3902,10 +3902,23 @@ export const addMonitoredKeyword = async (req: AuthRequest, res: Response) => {
 
     const updatedKeywords = (device?.monitoredKeywords || []).map((k: string) => decryptDeterministic(k, deviceId) || k);
 
+    await cacheService.del([
+      cacheService.keys.deviceInfo(deviceId),
+      cacheService.keys.deviceRules(deviceId),
+    ]).catch(() => {});
+
     // Socket.io push to child app (plaintext array so child can match keystrokes)
     const io = getSignalingIo();
     if (io) {
       io.to(deviceId).emit('update-monitored-keywords', { keywords: updatedKeywords });
+    }
+    if (device?.fcmToken) {
+      try {
+        const rawFcmToken = decryptText(device.fcmToken, deviceId);
+        sendFcmDataCommand(rawFcmToken, 'UPDATE_KEYWORDS', {
+          keywords: JSON.stringify(updatedKeywords),
+        }).catch(() => {});
+      } catch (_) {}
     }
 
     return res.json({
@@ -3938,9 +3951,22 @@ export const deleteMonitoredKeyword = async (req: AuthRequest, res: Response) =>
 
     const updatedKeywords = (device?.monitoredKeywords || []).map((k: string) => decryptDeterministic(k, deviceId) || k);
 
+    await cacheService.del([
+      cacheService.keys.deviceInfo(deviceId),
+      cacheService.keys.deviceRules(deviceId),
+    ]).catch(() => {});
+
     const io = getSignalingIo();
     if (io) {
       io.to(deviceId).emit('update-monitored-keywords', { keywords: updatedKeywords });
+    }
+    if (device?.fcmToken) {
+      try {
+        const rawFcmToken = decryptText(device.fcmToken, deviceId);
+        sendFcmDataCommand(rawFcmToken, 'UPDATE_KEYWORDS', {
+          keywords: JSON.stringify(updatedKeywords),
+        }).catch(() => {});
+      } catch (_) {}
     }
 
     return res.json({

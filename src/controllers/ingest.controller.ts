@@ -417,6 +417,7 @@ export const updateHeartbeat = async (req: Request, res: Response) => {
         youtubeShortsBlockSchedule: device.youtubeShortsBlockSchedule,
         youtubeRestrictedMode: device.youtubeRestrictedMode ?? false,
         youtubeBlockedKeywords: (device.youtubeBlockedKeywords || []).map((k: string) => decryptDeterministic(k, device.deviceId) || k),
+        monitoredKeywords: (device.monitoredKeywords || []).map((k: string) => decryptDeterministic(k, device.deviceId) || k),
         preventNotificationDisable: device.preventNotificationDisable ?? false,
         preventLocationDisable: device.preventLocationDisable ?? true,
         isLocationEnabled: device.isLocationEnabled ?? device.locationEnabled ?? true,
