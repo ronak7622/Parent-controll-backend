@@ -482,16 +482,35 @@ export const DEFAULT_OPTIONS = {
   ],
 };
 
+export const ADDON_WEB_OVERRIDE_KEYS = new Set<string>([
+  'showStorageAddonPlanForFirst',
+  'showLiveLimitAddonPlanForFirst',
+  'showStorageAddonPlanForRenew',
+  'showLiveLimitAddonPlanForRenew',
+  'showStorageAddonPlanForRenewButNotPreviouslyAdd',
+  'showLiveLimitAddonPlanForRenewButNotPreviouslyAdd',
+]);
+
 export class ConfigService {
-  private static cachedConfig: Record<string, any> | null = null;
+  private static cachedConfigByPlatform: Record<'app' | 'web', Record<string, any> | null> = {
+    app: null,
+    web: null,
+  };
   private static localizedCache: Map<string, { data: Record<string, any>; timestamp: number }> = new Map();
-  private static lastFetch: number = 0;
+  private static lastFetchByPlatform: Record<'app' | 'web', number> = {
+    app: 0,
+    web: 0,
+  };
   private static TTL_MS = 60000; // 1 min in-memory cache
 
-  static async getMergedOptions(): Promise<Record<string, any>> {
+  static async getMergedOptions(platform: 'app' | 'web' = 'app'): Promise<Record<string, any>> {
+    const resolvedPlatform: 'app' | 'web' = platform === 'web' ? 'web' : 'app';
     const now = Date.now();
-    if (this.cachedConfig && now - this.lastFetch < this.TTL_MS) {
-      return this.cachedConfig;
+    if (
+      this.cachedConfigByPlatform[resolvedPlatform] &&
+      now - this.lastFetchByPlatform[resolvedPlatform] < this.TTL_MS
+    ) {
+      return this.cachedConfigByPlatform[resolvedPlatform]!;
     }
 
     try {
@@ -560,10 +579,14 @@ export class ConfigService {
         }
       }
 
-      const missingDocs: { key: string; value: any }[] = [];
+      const missingDocs: { key: string; value: any; valuesForWeb?: any }[] = [];
       for (const [key, value] of Object.entries(DEFAULT_OPTIONS)) {
         if (!existingKeys.has(key)) {
-          missingDocs.push({ key, value });
+          missingDocs.push(
+            ADDON_WEB_OVERRIDE_KEYS.has(key)
+              ? { key, value, valuesForWeb: true }
+              : { key, value }
+          );
         }
       }
 
@@ -573,9 +596,41 @@ export class ConfigService {
         activeDbConfigs = await Config.find().lean();
       }
 
+      // Ensure the 6 addon visibility keys have valuesForWeb in DB without touching mobile `value`
+      try {
+        const addonWebBackfillOps: any[] = [];
+        for (const doc of activeDbConfigs as any[]) {
+          if (
+            ADDON_WEB_OVERRIDE_KEYS.has(doc.key) &&
+            doc.valuesForWeb === undefined &&
+            doc.valueForWeb === undefined
+          ) {
+            addonWebBackfillOps.push({
+              updateOne: {
+                filter: { _id: doc._id },
+                update: { $set: { valuesForWeb: true } },
+              },
+            });
+            doc.valuesForWeb = true;
+          }
+        }
+        if (addonWebBackfillOps.length > 0) {
+          await Config.bulkWrite(addonWebBackfillOps);
+        }
+      } catch (_) {}
+
       const dbMap: Record<string, any> = {};
-      for (const item of activeDbConfigs) {
-        dbMap[item.key] = item.value;
+      for (const item of activeDbConfigs as any[]) {
+        if (resolvedPlatform === 'web') {
+          dbMap[item.key] =
+            item.valuesForWeb !== undefined
+              ? item.valuesForWeb
+              : item.valueForWeb !== undefined
+                ? item.valueForWeb
+                : item.value;
+        } else {
+          dbMap[item.key] = item.value;
+        }
       }
 
       // Helper: repair string values previously corrupted into char-index objects ({ "0": "h", "1": "t", ... })
@@ -700,23 +755,27 @@ export class ConfigService {
           d?.minutes ?? (d?.days !== undefined ? d.days * 1440 : undefined));
       }
 
-      this.cachedConfig = { ...DEFAULT_OPTIONS, ...dbMap };
-      this.lastFetch = now;
-      return this.cachedConfig;
+      this.cachedConfigByPlatform[resolvedPlatform] = { ...DEFAULT_OPTIONS, ...dbMap };
+      this.lastFetchByPlatform[resolvedPlatform] = now;
+      return this.cachedConfigByPlatform[resolvedPlatform]!;
     } catch (err) {
       return DEFAULT_OPTIONS;
     }
   }
 
-  static async setOption(key: string, value: any): Promise<void> {
+  static async setOption(key: string, value: any, valuesForWeb?: any): Promise<void> {
+    const update: Record<string, any> = { key, value };
+    if (valuesForWeb !== undefined) {
+      update.valuesForWeb = valuesForWeb;
+    }
     await Config.findOneAndUpdate(
       { key },
-      { key, value },
+      update,
       { upsert: true, new: true }
     );
-    this.cachedConfig = null;
+    this.cachedConfigByPlatform = { app: null, web: null };
     this.localizedCache.clear();
-    this.lastFetch = 0;
+    this.lastFetchByPlatform = { app: 0, web: 0 };
   }
 
   /**
@@ -781,17 +840,19 @@ export class ConfigService {
    * Returns merged server options localized to the user's selected language
    * Uses language-keyed in-memory cache to guarantee zero overhead.
    */
-  static async getLocalizedOptions(lang: string = 'en'): Promise<Record<string, any>> {
+  static async getLocalizedOptions(lang: string = 'en', platform: 'app' | 'web' = 'app'): Promise<Record<string, any>> {
     const safeLang = normalizeLangCode(lang);
+    const resolvedPlatform: 'app' | 'web' = platform === 'web' ? 'web' : 'app';
+    const cacheKey = `${resolvedPlatform}:${safeLang}`;
     const now = Date.now();
-    const cached = this.localizedCache.get(safeLang);
+    const cached = this.localizedCache.get(cacheKey);
     if (cached && now - cached.timestamp < this.TTL_MS) {
       return cached.data;
     }
 
-    const rawOptions = await this.getMergedOptions();
+    const rawOptions = await this.getMergedOptions(resolvedPlatform);
     const localized = this.localize(rawOptions, safeLang);
-    this.localizedCache.set(safeLang, { data: localized, timestamp: now });
+    this.localizedCache.set(cacheKey, { data: localized, timestamp: now });
     return localized;
   }
 }

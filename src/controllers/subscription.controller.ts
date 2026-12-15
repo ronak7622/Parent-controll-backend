@@ -86,7 +86,9 @@ export const getOptionsConfig = async (req: Request, res: Response) => {
     const langQuery = Array.isArray(req.query.lang) ? req.query.lang[0] : req.query.lang;
     const rawLang = langQuery || req.headers['accept-language'] || (req as any).user?.languageCode || 'en';
     const lang = normalizeLangCode(rawLang);
-    const options = await ConfigService.getLocalizedOptions(lang);
+    const platformRaw = (req.query.platform || req.headers['x-platform'] || '').toString().toLowerCase().trim();
+    const resolvedPlatform: 'app' | 'web' = platformRaw === 'web' ? 'web' : 'app';
+    const options = await ConfigService.getLocalizedOptions(lang, resolvedPlatform);
     try {
       const turn = await getCloudflareTurnIceServers();
       if (turn.length > 0) {
@@ -533,11 +535,21 @@ export const getPlans = async (req: Request, res: Response) => {
         billingCycleText = `Billed every ${days} days (${currency}${price})`;
       }
 
+      const normalizedFeaturesI18n: Record<string, string[]> = {};
+      if (p.featuresI18n && typeof p.featuresI18n === 'object') {
+        for (const [k, arr] of Object.entries(p.featuresI18n)) {
+          if (Array.isArray(arr)) {
+            normalizedFeaturesI18n[k] = arr.map(extractTitle).filter(Boolean);
+          }
+        }
+      }
+
       return {
         ...p,
         name: localizedName,
         features: localizedFeatures,
         featuresList: localizedFeatures,
+        featuresI18n: normalizedFeaturesI18n,
         featureItems,
         allFeatureItems,
         resolvedPrice: price,
@@ -567,7 +579,19 @@ export const getPlans = async (req: Request, res: Response) => {
       };
     });
 
-    const formattedAddons = addons.map((a: any) => {
+    const visibleAddons = addons
+      .filter((a: any) => {
+        const isTest = Boolean(a?.isTestPlan) || String(a?.addonId || '').toLowerCase().includes('test');
+        return isTest ? canSeeTest : true;
+      })
+      .sort((a: any, b: any) => {
+        const ta = Boolean(a?.isTestPlan) ? 0 : 1;
+        const tb = Boolean(b?.isTestPlan) ? 0 : 1;
+        if (ta !== tb) return ta - tb;
+        return (a?.sortOrder ?? 99) - (b?.sortOrder ?? 99);
+      });
+
+    const formattedAddons = visibleAddons.map((a: any) => {
       const priceSource = resolvedPlatform === 'web'
         ? (a.webPriceByRegion || a.priceByRegion || {})
         : (a.appPriceByRegion || a.priceByRegion || {});
@@ -585,6 +609,9 @@ export const getPlans = async (req: Request, res: Response) => {
         currency,
         storageGB,
         planPriceDiscountPercen: typeof a.planPriceDiscountPercen === 'number' ? a.planPriceDiscountPercen : 0,
+        isTestPlan: Boolean(a.isTestPlan),
+        isRecommended: Boolean(a.isRecommended),
+        sortOrder: typeof a.sortOrder === 'number' ? a.sortOrder : 99,
         region: resolvedRegion,
         webPriceByRegion: a.webPriceByRegion,
         appPriceByRegion: a.appPriceByRegion,

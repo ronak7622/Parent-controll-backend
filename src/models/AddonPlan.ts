@@ -4,7 +4,7 @@ export interface IAddonPlan extends Document {
   addonId: string;
   name: string;
   /** Per-language addon name stored in DB */
-  nameI18n?: { en?: string; hi?: string; gu?: string; es?: string; fr?: string };
+  nameI18n?: Record<string, string>;
   type: 'storage' | 'live_minutes';
   webPriceByRegion: {
     IN_INR: number;
@@ -15,15 +15,12 @@ export interface IAddonPlan extends Document {
     OTHER_USD: number;
   };
   discountCompareToApp: number; // integer % shown on web only
-  priceByRegion?: {
-    IN_INR: number;
-    LOW_USD?: number;
-    HIGH_USD?: number;
-    OTHER_USD?: number;
-  };
   storageBytes: number;
   liveMinutes: number;
   planPriceDiscountPercen?: number;
+  isTestPlan?: boolean;
+  isRecommended?: boolean;
+  sortOrder?: number;
   isActive: boolean;
 }
 
@@ -31,13 +28,7 @@ const AddonPlanSchema: Schema = new Schema(
   {
     addonId: { type: String, required: true, unique: true, index: true },
     name: { type: String, required: true },
-    nameI18n: {
-      en: { type: String },
-      hi: { type: String },
-      gu: { type: String },
-      es: { type: String },
-      fr: { type: String },
-    },
+    nameI18n: { type: Schema.Types.Mixed },
     type: { type: String, enum: ['storage', 'live_minutes'], default: 'storage' },
     webPriceByRegion: {
       IN_INR: { type: Number, required: true, default: 99 },
@@ -48,15 +39,12 @@ const AddonPlanSchema: Schema = new Schema(
       OTHER_USD: { type: Number, required: true, default: 3.99 },
     },
     discountCompareToApp: { type: Number, default: 0 },
-    priceByRegion: {
-      IN_INR: { type: Number },
-      LOW_USD: { type: Number },
-      HIGH_USD: { type: Number },
-      OTHER_USD: { type: Number },
-    },
     storageBytes: { type: Number, default: 0 },
     liveMinutes: { type: Number, default: 0 },
     planPriceDiscountPercen: { type: Number, default: 0 },
+    isTestPlan: { type: Boolean, default: false, index: true },
+    isRecommended: { type: Boolean, default: false },
+    sortOrder: { type: Number, default: 0 },
     isActive: { type: Boolean, default: true, index: true },
   },
   { timestamps: true }
