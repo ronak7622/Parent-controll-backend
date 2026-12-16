@@ -12,7 +12,7 @@ import {
   verifyRazorpaySubscriptionSignature,
   verifyRazorpayWebhookSignature,
   getAmountInSmallestUnit,
-  refundRazorpayPayment,
+  fetchRazorpayOrderPayments,
 } from '../services/razorpay.service';
 import {
   isGooglePlayConfigured,
@@ -23,12 +23,21 @@ import {
 } from '../services/googlePlay.service';
 import { getRedisClient } from '../services/cache.service';
 import { applyEntitlement, buildPlanSnapshot } from '../services/entitlement.service';
+import {
+  EntitlementAutoRefundedError,
+  withRazorpayLock,
+  resolveAndGrantRazorpayOrderGroup,
+  markRazorpayOrderGroupFailedOrCancelled,
+  syncRazorpayOrderPaymentStatus,
+  revokeRazorpayOrderEntitlement,
+} from '../services/razorpayEntitlement.service';
 import { ConfigService } from '../services/ConfigService';
 import { resolveBillingRegion } from '../utils/geoRegion';
 
 /**
  * POST /payment/razorpay/create
- * Initiates Razorpay checkout: creates a pending Order + Razorpay Subscription (plans) or Order (addons).
+ * Initiates Razorpay checkout: creates a pending Order + Razorpay Order (plans, combos, or addons).
+ * Enforces a smart per-user lock & live Razorpay check on any open 'processing' orders to prevent double charges.
  */
 export const createRazorpayPayment = async (req: Request, res: Response) => {
   try {
@@ -52,6 +61,74 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     if (!planId && !addonId) {
       return res.status(400).json({ success: false, message: 'Either planId or addonId is required' });
     }
+
+    return await withRazorpayLock(`create:user:${parentUserId}`, 15000, async () => {
+      // ─────────────────────────────────────────────────────────────
+      // 0. SMART PROCESSING GUARD: Live-reconcile any open Razorpay 'processing' orders
+      //    - If captured -> grant now & block duplicate charge
+      //    - If authorized/bank-pending -> block new checkout (409 PAYMENT_IN_PROGRESS)
+      //    - If abandoned/failed -> mark cancelled/failed & allow immediate retry
+      // ─────────────────────────────────────────────────────────────
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const openProcessing = await Order.find({
+        parentUserId,
+        paymentProvider: 'razorpay',
+        paymentStatus: 'processing',
+        status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
+        createdAt: { $gt: twoHoursAgo },
+      }).sort({ createdAt: -1 });
+
+      if (openProcessing.length > 0) {
+        const seenOrderIds = new Set<string>();
+        for (const pOrd of openProcessing) {
+          const pOrderId = pOrd.providerOrderId;
+          if (!pOrderId || seenOrderIds.has(pOrderId)) continue;
+          seenOrderIds.add(pOrderId);
+
+          const syncRes = await syncRazorpayOrderPaymentStatus({
+            providerOrderId: pOrderId,
+            parentUserId,
+            treatNoPaymentAs: 'cancelled',
+          });
+
+          if (syncRes?.state === 'captured') {
+            return res.status(409).json({
+              success: false,
+              code: 'PAYMENT_ALREADY_CAPTURED_ACTIVATED',
+              message: 'Your previous payment succeeded and has now been activated!',
+              subscription: syncRes.grantResult.subscription,
+              order: syncRes.grantResult.order,
+              totalCombinedPrice: syncRes.grantResult.totalCombinedPrice,
+              isQueued: syncRes.grantResult.isQueued,
+            });
+          }
+
+          if (syncRes?.state === 'in_progress') {
+            const linked = openProcessing.filter((o) => o.providerOrderId === pOrderId);
+            const totalPendingAmount = Number(
+              (syncRes.primaryOrder.metadata as any)?.totalCombinedPrice ??
+                linked.reduce((s, o) => s + Number(o.amount || 0), 0)
+            );
+            return res.status(409).json({
+              success: false,
+              code: 'PAYMENT_IN_PROGRESS',
+              message:
+                'A previous payment is currently confirming with your bank/UPI. Please wait for verification before starting another purchase.',
+              pendingOrder: {
+                providerOrderId: pOrderId,
+                txnId: syncRes.primaryOrder.txnId,
+                planLabel: syncRes.primaryOrder.planLabel,
+                amount: totalPendingAmount,
+                currency: syncRes.primaryOrder.currency,
+                type: syncRes.primaryOrder.type,
+                gatewayStatus: syncRes.gatewayStatus,
+                createdAt: syncRes.primaryOrder.createdAt,
+                reconcileBy: syncRes.primaryOrder.reconcileBy,
+              },
+            });
+          }
+        }
+      }
 
     // ─────────────────────────────────────────────────────────────
     // 1. ADDON PAYMENT CREATION (One-time Razorpay Order)
@@ -297,15 +374,16 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       });
     }
 
-    return res.json({
-      success: true,
-      type: 'plan',
-      orderId: rzpOrder.orderId,
-      amount: rzpOrder.amount, // in paise / cents
-      currency: rzpOrder.currency,
-      keyId: config.razorpay.keyId,
-      internalOrderId: internalOrder._id,
-      totalAmount: totalCombinedPrice,
+      return res.json({
+        success: true,
+        type: 'plan',
+        orderId: rzpOrder.orderId,
+        amount: rzpOrder.amount, // in paise / cents
+        currency: rzpOrder.currency,
+        keyId: config.razorpay.keyId,
+        internalOrderId: internalOrder._id,
+        totalAmount: totalCombinedPrice,
+      });
     });
   } catch (err: any) {
     console.error('[Payment] Error creating Razorpay checkout:', err);
@@ -339,24 +417,33 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 1. DEDUPLICATION GUARD: Guard against webhook-before-verify race
+    // 1. DEDUPLICATION GUARD: Guard against webhook-before-verify race (includes 'queued' advance plans)
     // ─────────────────────────────────────────────────────────────
-    const alreadyCompleted = await Order.findOne({
+    const alreadyApplied = await Order.findOne({
       parentUserId,
+      status: { $in: ['completed', 'queued'] },
       $or: [
-        { providerPaymentId: razorpay_payment_id, status: 'completed' },
-        ...(razorpay_order_id ? [{ providerOrderId: razorpay_order_id, status: 'completed' }] : []),
+        { providerPaymentId: razorpay_payment_id },
+        ...(razorpay_order_id ? [{ providerOrderId: razorpay_order_id }] : []),
       ],
     });
 
-    if (alreadyCompleted) {
+    if (alreadyApplied) {
       const currentSub = await Subscription.findOne({ parentUserId });
+      const primaryApplied = razorpay_order_id
+        ? (await Order.findOne({ parentUserId, providerOrderId: razorpay_order_id, type: 'plan' })) || alreadyApplied
+        : alreadyApplied;
+      const isQueued = primaryApplied.status === 'queued';
       return res.json({
         success: true,
         message: 'Payment already verified and applied.',
         subscription: currentSub,
-        order: alreadyCompleted,
-        isQueued: false,
+        order: primaryApplied,
+        totalCombinedPrice: Number((primaryApplied.metadata as any)?.totalCombinedPrice ?? primaryApplied.amount ?? 0),
+        isQueued,
+        planStatus: isQueued ? 'pending_to_active' : 'active',
+        paymentStatus: 'paid',
+        activatesOn: (primaryApplied as any).activatesOn,
       });
     }
 
@@ -374,11 +461,14 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
     }
 
     if (!isValid) {
-      if (internalOrderId) {
-        await Order.findByIdAndUpdate(internalOrderId, {
-          $set: { status: 'failed', paymentStatus: 'failed', planStatus: 'in_active', failedAt: new Date(), failureReason: 'Invalid Razorpay signature' },
-        });
-      }
+      await markRazorpayOrderGroupFailedOrCancelled({
+        providerOrderId: razorpay_order_id,
+        internalOrderId,
+        parentUserId,
+        targetState: 'failed',
+        reason: 'Invalid Razorpay signature',
+        paymentId: razorpay_payment_id,
+      });
       return res.status(400).json({
         success: false,
         code: 'INVALID_SIGNATURE',
@@ -387,183 +477,49 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
     }
 
     // ─────────────────────────────────────────────────────────────
-    // 3. ORDER PROCESSING & ENTITLEMENT APPLICATION
+    // 3. ATOMIC ORDER GROUP RESOLUTION (Plans, Combos, Add-ons, Advance Queued)
     // ─────────────────────────────────────────────────────────────
-    let order = internalOrderId
-      ? await Order.findOne({ _id: internalOrderId, parentUserId })
-      : await Order.findOne({
-          parentUserId,
-          $or: [
-            ...(razorpay_subscription_id ? [{ providerSubscriptionId: razorpay_subscription_id }] : []),
-            ...(razorpay_order_id ? [{ providerOrderId: razorpay_order_id }] : []),
-          ],
-        });
-
-    if (order) {
-      order.status = 'processing';
-      order.providerPaymentId = razorpay_payment_id;
-      await order.save();
+    let resolvedOrderId = razorpay_order_id;
+    if (!resolvedOrderId && internalOrderId) {
+      const ord = await Order.findOne({ _id: internalOrderId, parentUserId }).lean();
+      resolvedOrderId = ord?.providerOrderId;
     }
 
-    // Apply Entitlement (idempotently) with refund-on-failed-grant protection
     try {
-      const linkedAddons =
-        razorpay_order_id && (order?.type === 'plan' || !order?.type)
-          ? await Order.find({
-              parentUserId,
-              providerOrderId: razorpay_order_id,
-              type: { $in: ['storage_addon', 'live_addon'] },
-              status: { $ne: 'completed' },
-            })
-          : [];
-
-      const linkedStorageOrd = linkedAddons.find((a) => a.type === 'storage_addon');
-      const linkedLiveOrd = linkedAddons.find((a) => a.type === 'live_addon');
-      const [storageAddonDoc, liveAddonDoc] = await Promise.all([
-        linkedStorageOrd?.addonId ? AddonPlan.findOne({ addonId: linkedStorageOrd.addonId }).lean() : Promise.resolve(null),
-        linkedLiveOrd?.addonId ? AddonPlan.findOne({ addonId: linkedLiveOrd.addonId }).lean() : Promise.resolve(null),
-      ]);
-
-      const result = await applyEntitlement({
-        parentUserId,
-        type: order?.type || (isSubscription ? 'plan' : 'storage_addon'),
-        planId: order?.planId,
-        addonId: order?.addonId,
-        region: order?.metadata?.region || 'OTHER_USD',
-        platform: 'web',
-        paymentProvider: 'razorpay',
-        providerOrderId: razorpay_order_id,
-        providerPaymentId: razorpay_payment_id,
+      const grantResult = await resolveAndGrantRazorpayOrderGroup({
+        providerOrderId: resolvedOrderId || String(internalOrderId || razorpay_payment_id),
+        paymentId: razorpay_payment_id,
         providerSubscriptionId: razorpay_subscription_id,
-        autoRenew: isSubscription,
-        allowStorageTrim: Boolean(order?.metadata?.allowStorageTrim),
-        existingOrderId: order?._id?.toString(),
-        extraStorageBytes: storageAddonDoc ? Number((storageAddonDoc as any).storageBytes || 0) : 0,
-        queuedStorageAddon: storageAddonDoc
-          ? {
-              addonId: (storageAddonDoc as any).addonId,
-              name: (storageAddonDoc as any).name,
-              storageBytes: Number((storageAddonDoc as any).storageBytes || 0),
-              price: Number(linkedStorageOrd?.amount || 0),
-            }
-          : undefined,
-        queuedLiveAddon: liveAddonDoc
-          ? {
-              addonId: (liveAddonDoc as any).addonId,
-              name: (liveAddonDoc as any).name,
-              liveMinutes: Number((liveAddonDoc as any).liveMinutes || 0),
-              price: Number(linkedLiveOrd?.amount || 0),
-            }
-          : undefined,
+        isSubscription,
+        parentUserIdHint: parentUserId,
+        internalOrderIdHint: internalOrderId,
+        platform: 'web',
       });
 
-      const planStatusVal = result.isQueued ? 'pending_to_active' : 'active';
-      const activatesOnVal = result.isQueued ? (result.subscription as any)?.expireAt : undefined;
-      try {
-        if ((result.order as any)?._id) {
-          await Order.findByIdAndUpdate((result.order as any)._id, {
-            $set: {
-              paymentStatus: 'paid',
-              planStatus: planStatusVal,
-              activatedAt: new Date(),
-              ...(activatesOnVal ? { activatesOn: activatesOnVal } : {}),
-            },
-          });
-        }
-        (result.order as any).paymentStatus = 'paid';
-        (result.order as any).planStatus = planStatusVal;
-        if (activatesOnVal) (result.order as any).activatesOn = activatesOnVal;
-      } catch {}
-
-      // Handle linked bundled add-on orders:
-      // - If the main plan was queued for advance activation, mark them queued (already saved on queuedPlan)
-      // - If the main plan activated immediately, apply add-on entitlements now
-      let latestSubscription: any = result.subscription;
-      if (linkedAddons.length > 0) {
-        try {
-          for (const addonOrd of linkedAddons) {
-            if (result.isQueued) {
-              addonOrd.status = 'queued';
-              addonOrd.paymentStatus = 'paid';
-              addonOrd.planStatus = 'pending_to_active';
-              addonOrd.providerPaymentId = razorpay_payment_id;
-              addonOrd.activatedAt = new Date();
-              if (activatesOnVal) (addonOrd as any).activatesOn = activatesOnVal;
-              if ((result.order as any)?.validityStart) addonOrd.validityStart = (result.order as any).validityStart;
-              if ((result.order as any)?.validityEnd) addonOrd.validityEnd = (result.order as any).validityEnd;
-              if (addonOrd.planLabel && !addonOrd.planLabel.includes('Advance Queued')) {
-                addonOrd.planLabel = `${addonOrd.planLabel} (Advance Queued)`;
-              }
-              addonOrd.metadata = { ...(addonOrd.metadata || {}), queued: true };
-              await addonOrd.save();
-            } else {
-              try {
-                const addonRes = await applyEntitlement({
-                  parentUserId,
-                  type: addonOrd.type,
-                  addonId: addonOrd.addonId,
-                  region: addonOrd.metadata?.region || 'IN_INR',
-                  platform: 'web',
-                  paymentProvider: 'razorpay',
-                  providerOrderId: razorpay_order_id,
-                  providerPaymentId: razorpay_payment_id,
-                  existingOrderId: addonOrd._id.toString(),
-                });
-                latestSubscription = addonRes.subscription;
-                addonOrd.status = 'completed';
-                addonOrd.paymentStatus = 'paid';
-                addonOrd.planStatus = 'active';
-                addonOrd.activatedAt = new Date();
-                await addonOrd.save();
-              } catch (aErr: any) {
-                console.error('[Payment] Linked addon applyEntitlement failed:', aErr?.message);
-              }
-            }
-          }
-        } catch (lErr: any) {
-          console.error('[Payment] Error resolving linked addon orders:', lErr?.message);
-        }
+      if (!grantResult) {
+        return res.status(404).json({ success: false, message: 'Matching order not found' });
       }
-
-      const totalCombinedPrice = Number(
-        (order?.metadata as any)?.totalCombinedPrice ??
-        (result.order as any)?.metadata?.totalCombinedPrice ??
-        (result.order as any)?.amount ??
-        0
-      );
 
       return res.json({
         success: true,
         message: 'Payment verified successfully and entitlement applied.',
-        subscription: latestSubscription,
-        order: result.order,
-        totalCombinedPrice,
-        isQueued: result.isQueued,
-        planStatus: planStatusVal,
+        subscription: grantResult.subscription,
+        order: grantResult.order,
+        totalCombinedPrice: grantResult.totalCombinedPrice,
+        isQueued: grantResult.isQueued,
+        planStatus: grantResult.planStatus,
         paymentStatus: 'paid',
-        activatesOn: activatesOnVal,
+        activatesOn: (grantResult.order as any)?.activatesOn,
       });
     } catch (grantErr: any) {
-      console.error('[Payment] applyEntitlement failed after capture. Triggering refund:', grantErr?.message);
-      // Auto-refund payment so user never loses money on failed grant
-      try {
-        await refundRazorpayPayment(razorpay_payment_id, undefined, 'Entitlement grant failure');
-        if (order) {
-          order.status = 'refunded';
-          order.paymentStatus = 'refunded';
-          order.planStatus = 'in_active';
-          order.refundInfo = { amount: order.amount, startedAt: new Date(), at: new Date(), reason: 'Payment received but activation failed - auto-refund initiated', status: 'created' };
-          order.failureReason = `Entitlement grant failed: ${grantErr?.message || 'Unknown error'}. Auto-refunded.`;
-          await order.save();
-        }
-      } catch (refundErr: any) {
-        console.error('[Payment] Automatic refund failed:', refundErr?.message);
+      if (grantErr instanceof EntitlementAutoRefundedError) {
+        return res.status(500).json({
+          success: false,
+          code: 'ENTITLEMENT_FAILED_REFUNDED',
+          message: 'Payment was captured but activating your subscription failed. A refund has been automatically initiated.',
+        });
       }
-      return res.status(500).json({
-        success: false,
-        code: 'ENTITLEMENT_FAILED_REFUNDED',
-        message: 'Payment was captured but activating your subscription failed. A refund has been automatically initiated.',
-      });
+      throw grantErr;
     }
   } catch (err: any) {
     console.error('[Payment] Error verifying Razorpay payment:', err);
@@ -574,7 +530,6 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
 /**
  * POST /payment/razorpay/cancel
  * Client invokes this when user closes/cancels Razorpay checkout modal without completing payment.
- * Immediately transitions the pending order(s) to 'cancelled' so user is not shown 15m 'processing'.
  */
 export const cancelRazorpayPayment = async (req: Request, res: Response) => {
   try {
@@ -595,26 +550,13 @@ export const cancelRazorpayPayment = async (req: Request, res: Response) => {
       return res.json({ success: true, message: 'No pending order found or already resolved' });
     }
 
-    const targetProviderOrderId = primaryOrder.providerOrderId || providerOrderId;
-    const ordersToCancel = targetProviderOrderId
-      ? await Order.find({
-          parentUserId,
-          $or: [
-            { providerOrderId: targetProviderOrderId },
-            { _id: primaryOrder._id },
-          ],
-          paymentStatus: { $in: ['processing', 'pending'] },
-        })
-      : [primaryOrder];
-
-    for (const ord of ordersToCancel) {
-      ord.status = 'cancelled';
-      ord.paymentStatus = 'cancelled';
-      ord.planStatus = 'in_active';
-      ord.failedAt = new Date();
-      ord.failureReason = 'Payment was cancelled before completion. No amount was charged.';
-      await ord.save();
-    }
+    await markRazorpayOrderGroupFailedOrCancelled({
+      providerOrderId: primaryOrder.providerOrderId || providerOrderId,
+      internalOrderId: primaryOrder._id.toString(),
+      parentUserId,
+      targetState: 'cancelled',
+      reason: 'Payment was cancelled before completion. No amount was charged.',
+    });
 
     return res.json({ success: true, message: 'Payment cancelled successfully' });
   } catch (err: any) {
@@ -624,9 +566,127 @@ export const cancelRazorpayPayment = async (req: Request, res: Response) => {
 };
 
 /**
+ * POST /payment/razorpay/fail
+ * Client invokes this immediately when Razorpay modal emits 'payment.failed',
+ * so order history updates immediately without waiting for webhook/15-min reconciliation.
+ */
+export const failRazorpayPayment = async (req: Request, res: Response) => {
+  try {
+    const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
+    if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+    const { internalOrderId, providerOrderId, paymentId, reason } = req.body || {};
+    if (!internalOrderId && !providerOrderId) {
+      return res.status(400).json({ success: false, message: 'OrderId required to mark failure' });
+    }
+
+    await markRazorpayOrderGroupFailedOrCancelled({
+      providerOrderId,
+      internalOrderId,
+      parentUserId,
+      targetState: 'failed',
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Payment transaction failed',
+      paymentId: typeof paymentId === 'string' ? paymentId : undefined,
+    });
+
+    return res.json({ success: true, message: 'Order marked as failed' });
+  } catch (err: any) {
+    console.error('[Payment] Error marking Razorpay failure:', err);
+    return res.status(500).json({ success: false, message: err?.message || 'Failed to update order status' });
+  }
+};
+
+/**
+ * POST /payment/razorpay/check-pending
+ * Checks live Razorpay payment status for any 'processing' Razorpay orders owned by the user.
+ * Safely activates 'captured' orders and leaves active <15m checkouts untouched unless settled/failed.
+ */
+export const checkPendingRazorpayOrders = async (req: Request, res: Response) => {
+  try {
+    const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
+    if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+    if (!isRazorpayConfigured()) {
+      return res.json({ success: true, resolvedCount: 0, stillProcessing: false });
+    }
+
+    const openOrders = await Order.find({
+      parentUserId,
+      paymentProvider: 'razorpay',
+      paymentStatus: 'processing',
+      status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
+    }).sort({ createdAt: -1 }).limit(10);
+
+    let resolvedCount = 0;
+    let activatedOrder: any = null;
+    let activatedSubscription: any = null;
+    let stillProcessing = false;
+    const now = new Date();
+    const seen = new Set<string>();
+
+    for (const ord of openOrders) {
+      const pOrderId = ord.providerOrderId;
+      if (!pOrderId || seen.has(pOrderId)) continue;
+      seen.add(pOrderId);
+
+      const isPastReconcileDeadline = ord.reconcileBy ? now > ord.reconcileBy : (now.getTime() - ord.createdAt.getTime() > 15 * 60 * 1000);
+      if (isPastReconcileDeadline) {
+        const syncRes = await syncRazorpayOrderPaymentStatus({
+          providerOrderId: pOrderId,
+          parentUserId,
+          treatNoPaymentAs: 'failed',
+        });
+        if (syncRes?.state === 'captured') {
+          resolvedCount++;
+          activatedOrder = syncRes.grantResult.order;
+          activatedSubscription = syncRes.grantResult.subscription;
+        } else if (syncRes?.state === 'in_progress') {
+          stillProcessing = true;
+        } else {
+          resolvedCount++;
+        }
+      } else {
+        // Within 15m window: check live payments without prematurely cancelling an open checkout modal
+        const payments = await fetchRazorpayOrderPayments(pOrderId);
+        const hasCaptured = payments.some((p: any) => p?.status === 'captured');
+        const hasFailedOnly = payments.length > 0 && payments.every((p: any) => p?.status === 'failed');
+        if (hasCaptured || hasFailedOnly) {
+          const syncRes = await syncRazorpayOrderPaymentStatus({
+            providerOrderId: pOrderId,
+            parentUserId,
+            treatNoPaymentAs: 'failed',
+          });
+          if (syncRes?.state === 'captured') {
+            resolvedCount++;
+            activatedOrder = syncRes.grantResult.order;
+            activatedSubscription = syncRes.grantResult.subscription;
+          } else if (syncRes?.state === 'failed') {
+            resolvedCount++;
+          }
+        } else {
+          stillProcessing = true;
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      resolvedCount,
+      stillProcessing,
+      activatedOrder,
+      subscription: activatedSubscription,
+    });
+  } catch (err: any) {
+    console.error('[Payment] Error checking pending Razorpay orders:', err);
+    return res.status(500).json({ success: false, message: err?.message || 'Failed to check pending orders' });
+  }
+};
+
+/**
  * POST /payment/razorpay/webhook
  * Handles asynchronous server-to-server webhook notifications from Razorpay.
- * Idempotent, verify-signature-protected, handles order.paid, payment.captured, payment.failed.
+ * Idempotent, signature-protected, handles ALL 7 active events:
+ * order.paid, payment.captured, payment.authorized, payment.failed,
+ * refund.created, refund.processed, refund.failed.
  */
 export const handleRazorpayWebhook = async (req: Request, res: Response) => {
   try {
@@ -635,7 +695,6 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Missing webhook signature' });
     }
 
-    // Must have rawBody captured from express.json verify hook - fail closed if missing
     const rawBody = (req as any).rawBody;
     if (!rawBody) {
       console.warn('[Razorpay Webhook] Raw request body missing for signature verification; rejecting.');
@@ -649,13 +708,12 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
     }
 
     const event = req.body.event;
-    const payload = req.body.payload;
+    const payload = req.body.payload || {};
 
     console.log(`[Razorpay Webhook] Received verified event: ${event}`);
 
     // ─────────────────────────────────────────────────────────────
-    // EVENT 1: order.paid / payment.captured (Durability for Plans & Addons)
-    // Guarantees entitlement even if client-side /verify network call dropped
+    // EVENT 1: order.paid / payment.captured (Plans, Combos, Addons, Advance Queued)
     // ─────────────────────────────────────────────────────────────
     if (event === 'order.paid' || event === 'payment.captured') {
       const paymentEntity = payload.payment?.entity;
@@ -663,185 +721,181 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
 
       const orderId = orderEntity?.id || paymentEntity?.order_id;
       const paymentId = paymentEntity?.id;
+      const paymentMethod = paymentEntity?.method;
 
       if (orderId) {
-        const order = await Order.findOne({ providerOrderId: orderId });
-        if (order && order.status !== 'completed') {
-          console.log(`[Razorpay Webhook] Applying entitlement from webhook durability for order: ${orderId}`);
-          try {
-            const whResult = await applyEntitlement({
-              parentUserId: order.parentUserId,
-              type: order.type,
-              planId: order.planId,
-              addonId: order.addonId,
-              region: order.metadata?.region || 'OTHER_USD',
-              platform: 'web',
-              paymentProvider: 'razorpay',
-              providerOrderId: orderId,
-              providerPaymentId: paymentId,
-              autoRenew: false,
-              allowStorageTrim: order.metadata?.allowStorageTrim,
-              existingOrderId: order._id.toString(),
-            });
-            try {
-              const whPlanStatus = (whResult && (whResult as any).isQueued) ? 'pending_to_active' : 'active';
-              const whActivatesOn = (whResult && (whResult as any).isQueued) ? (whResult as any).subscription?.expireAt : undefined;
-              order.paymentStatus = 'paid';
-              order.planStatus = whPlanStatus as any;
-              order.activatedAt = new Date();
-              if (whActivatesOn) order.activatesOn = whActivatesOn;
-              if (paymentEntity?.method) order.paymentMethod = paymentEntity.method;
-              await order.save();
-            } catch {}
-
-            // Also activate any linked bundled addon orders for this providerOrderId
-            try {
-              const linkedAddonOrders = await Order.find({
-                parentUserId: order.parentUserId,
-                providerOrderId: orderId,
-                type: { $in: ['storage_addon', 'live_addon'] },
-                status: { $ne: 'completed' },
-              });
-              for (const aOrd of linkedAddonOrders) {
-                try {
-                  await applyEntitlement({
-                    parentUserId: aOrd.parentUserId,
-                    type: aOrd.type,
-                    addonId: aOrd.addonId,
-                    region: aOrd.metadata?.region || 'OTHER_USD',
-                    platform: 'web',
-                    paymentProvider: 'razorpay',
-                    providerOrderId: orderId,
-                    providerPaymentId: paymentId,
-                    autoRenew: false,
-                    existingOrderId: aOrd._id.toString(),
-                  });
-                  aOrd.status = 'completed';
-                  aOrd.paymentStatus = 'paid';
-                  aOrd.planStatus = 'active';
-                  aOrd.activatedAt = new Date();
-                  if (paymentEntity?.method) aOrd.paymentMethod = paymentEntity.method;
-                  await aOrd.save();
-                } catch (aErr: any) {
-                  console.error('[Razorpay Webhook] Failed applying bundled addon entitlement:', aErr?.message);
-                }
-              }
-            } catch (linkErr: any) {
-              console.error('[Razorpay Webhook] Error processing linked addon orders:', linkErr?.message);
-            }
-          } catch (grantErr: any) {
-            console.error('[Razorpay Webhook] applyEntitlement failed for order:', orderId, grantErr?.message);
-            if (paymentId) {
-              try {
-                await refundRazorpayPayment(paymentId, undefined, 'Entitlement grant failure in webhook');
-                order.status = 'refunded';
-                order.paymentStatus = 'refunded';
-                order.planStatus = 'in_active';
-                order.refundInfo = { amount: order.amount, startedAt: new Date(), at: new Date(), reason: 'Payment received but activation failed - auto-refund initiated', status: 'created' };
-                order.failureReason = `Webhook entitlement grant failed: ${grantErr?.message || 'Unknown error'}. Auto-refunded.`;
-                await order.save();
-              } catch (rfErr: any) {
-                console.error('[Razorpay Webhook] Auto-refund failed:', rfErr?.message);
-              }
-            }
+        try {
+          await resolveAndGrantRazorpayOrderGroup({
+            providerOrderId: orderId,
+            paymentId,
+            paymentMethod,
+            platform: 'web',
+          });
+        } catch (whErr: any) {
+          if (!(whErr instanceof EntitlementAutoRefundedError)) {
+            console.error('[Razorpay Webhook] Error resolving order:', orderId, whErr?.message);
           }
         }
       }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // EVENT 2: payment.failed
+    // EVENT 2: payment.authorized (Track authorized payment awaiting capture)
+    // ─────────────────────────────────────────────────────────────
+    else if (event === 'payment.authorized') {
+      const paymentEntity = payload.payment?.entity;
+      const orderId = paymentEntity?.order_id;
+      const paymentId = paymentEntity?.id;
+      const paymentMethod = paymentEntity?.method;
+
+      if (orderId) {
+        await Order.updateMany(
+          {
+            providerOrderId: orderId,
+            status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
+          },
+          {
+            $set: {
+              ...(paymentId ? { providerPaymentId: paymentId } : {}),
+              ...(paymentMethod ? { paymentMethod } : {}),
+              'metadata.authorizedAt': new Date(),
+              'metadata.gatewayStatus': 'authorized',
+            },
+          }
+        );
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // EVENT 3: payment.failed
     // ─────────────────────────────────────────────────────────────
     else if (event === 'payment.failed') {
       const paymentEntity = payload.payment?.entity;
       const orderId = paymentEntity?.order_id;
+      const paymentId = paymentEntity?.id;
+      const paymentMethod = paymentEntity?.method;
       const errorDesc = paymentEntity?.error_description || 'Payment failed';
 
       if (orderId) {
-        await Order.updateMany(
-          { providerOrderId: orderId, status: { $ne: 'completed' } },
-          {
-            $set: {
-              status: 'failed',
-              paymentStatus: 'failed',
-              planStatus: 'in_active',
-              failedAt: new Date(),
-              failureReason: errorDesc,
-            },
-          }
-        );
+        await markRazorpayOrderGroupFailedOrCancelled({
+          providerOrderId: orderId,
+          targetState: 'failed',
+          reason: errorDesc,
+          paymentId,
+          paymentMethod,
+        });
       }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // EVENT 3: refund.created / refund.processed
+    // EVENT 4: refund.created (Combo-safe updateMany + surgical entitlement revocation)
     // ─────────────────────────────────────────────────────────────
     else if (event === 'refund.created') {
       const refundEntity = payload.refund?.entity;
       const paymentId = refundEntity?.payment_id;
+      const orderId = refundEntity?.notes?.order_id || payload.payment?.entity?.order_id;
       const refundId = refundEntity?.id;
       const refundAmt = typeof refundEntity?.amount === 'number' ? refundEntity.amount / 100 : undefined;
-      if (paymentId) {
-        await Order.updateOne(
-          { providerPaymentId: paymentId },
-          {
-            $set: {
-              status: 'refunded',
-              paymentStatus: 'refunded',
-              planStatus: 'in_active',
-              'refundInfo.refundId': refundId,
-              'refundInfo.amount': refundAmt,
-              'refundInfo.startedAt': new Date(),
-              'refundInfo.status': 'created',
-              'refundInfo.reason': 'Refund initiated at gateway',
-            },
-          }
-        );
-      }
-    } else if (event === 'refund.processed') {
-      const refundEntity = payload.refund?.entity;
-      const paymentId = refundEntity?.payment_id;
-      const refundId = refundEntity?.id;
-      if (paymentId) {
-        await Order.updateOne(
-          { providerPaymentId: paymentId },
-          {
-            $set: {
-              status: 'refunded',
-              paymentStatus: 'refunded',
-              planStatus: 'in_active',
-              'refundInfo.refundId': refundId,
-              'refundInfo.completedAt': new Date(),
-              'refundInfo.status': 'processed',
-            },
-          }
-        );
+      const refundReason = refundEntity?.notes?.reason || 'Refund initiated at gateway';
+
+      const refundFilter: any =
+        paymentId && orderId
+          ? { $or: [{ providerPaymentId: paymentId }, { providerOrderId: orderId }] }
+          : paymentId
+          ? { providerPaymentId: paymentId }
+          : orderId
+          ? { providerOrderId: orderId }
+          : null;
+
+      if (refundFilter) {
+        const matchingOrders = await Order.find(refundFilter);
+        await revokeRazorpayOrderEntitlement(matchingOrders);
+        await Order.updateMany(refundFilter, {
+          $set: {
+            status: 'refunded',
+            paymentStatus: 'refunded',
+            planStatus: 'in_active',
+            ...(paymentId ? { providerPaymentId: paymentId } : {}),
+            'refundInfo.refundId': refundId,
+            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
+            'refundInfo.startedAt': new Date(),
+            'refundInfo.at': new Date(),
+            'refundInfo.status': 'created',
+            'refundInfo.reason': refundReason,
+          },
+        });
       }
     }
 
     // ─────────────────────────────────────────────────────────────
-    // EVENT 4: refund.failed
+    // EVENT 5: refund.processed
+    // ─────────────────────────────────────────────────────────────
+    else if (event === 'refund.processed') {
+      const refundEntity = payload.refund?.entity;
+      const paymentId = refundEntity?.payment_id;
+      const orderId = refundEntity?.notes?.order_id || payload.payment?.entity?.order_id;
+      const refundId = refundEntity?.id;
+      const refundAmt = typeof refundEntity?.amount === 'number' ? refundEntity.amount / 100 : undefined;
+
+      const refundFilter: any =
+        paymentId && orderId
+          ? { $or: [{ providerPaymentId: paymentId }, { providerOrderId: orderId }] }
+          : paymentId
+          ? { providerPaymentId: paymentId }
+          : orderId
+          ? { providerOrderId: orderId }
+          : null;
+
+      if (refundFilter) {
+        const matchingOrders = await Order.find(refundFilter);
+        // Ensure surgical revocation runs even if refund.processed arrives before refund.created
+        await revokeRazorpayOrderEntitlement(matchingOrders);
+        await Order.updateMany(refundFilter, {
+          $set: {
+            status: 'refunded',
+            paymentStatus: 'refunded',
+            planStatus: 'in_active',
+            ...(paymentId ? { providerPaymentId: paymentId } : {}),
+            'refundInfo.refundId': refundId,
+            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
+            'refundInfo.completedAt': new Date(),
+            'refundInfo.status': 'processed',
+          },
+        });
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // EVENT 6: refund.failed
     // ─────────────────────────────────────────────────────────────
     else if (event === 'refund.failed') {
       const refundEntity = payload.refund?.entity;
       const paymentId = refundEntity?.payment_id;
+      const orderId = refundEntity?.notes?.order_id || payload.payment?.entity?.order_id;
       const refundId = refundEntity?.id;
       const refundAmt = typeof refundEntity?.amount === 'number' ? refundEntity.amount / 100 : undefined;
       const reason = refundEntity?.notes?.reason || refundEntity?.status_reason || 'Refund failed at gateway';
-      if (paymentId) {
-        await Order.updateOne(
-          { providerPaymentId: paymentId },
-          {
-            $set: {
-              'refundInfo.refundId': refundId,
-              'refundInfo.amount': refundAmt,
-              'refundInfo.at': new Date(),
-              'refundInfo.reason': reason,
-              'refundInfo.status': 'failed',
-              'refundInfo.expectedBy': new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-            },
-          }
-        );
+
+      const refundFilter: any =
+        paymentId && orderId
+          ? { $or: [{ providerPaymentId: paymentId }, { providerOrderId: orderId }] }
+          : paymentId
+          ? { providerPaymentId: paymentId }
+          : orderId
+          ? { providerOrderId: orderId }
+          : null;
+
+      if (refundFilter) {
+        await Order.updateMany(refundFilter, {
+          $set: {
+            'refundInfo.refundId': refundId,
+            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
+            'refundInfo.at': new Date(),
+            'refundInfo.reason': reason,
+            'refundInfo.status': 'failed',
+            'refundInfo.expectedBy': new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          },
+        });
       }
     }
 

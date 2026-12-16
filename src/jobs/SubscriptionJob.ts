@@ -5,7 +5,7 @@ import { User } from '../models/User';
 import { Device } from '../models/Device';
 import { Order } from '../models/Order';
 import { applyEntitlement } from '../services/entitlement.service';
-import { fetchRazorpayOrderPayments, refundRazorpayPayment } from '../services/razorpay.service';
+import { syncRazorpayOrderPaymentStatus } from '../services/razorpayEntitlement.service';
 import { ConfigService } from '../services/ConfigService';
 import { StorageDeleteService } from '../services/StorageDeleteService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
@@ -381,8 +381,7 @@ export class SubscriptionJob {
 
   /**
    * Payment reconciliation: resolves orders stuck in 'processing' by checking Razorpay.
-   * captured -> grant (active/pending_to_active); authorized-not-captured past deadline -> failed;
-   * nothing received -> failed (bank auto-reverses to user). Captured-but-grant-fail -> auto-refund.
+   * Groups combo orders by providerOrderId via syncRazorpayOrderPaymentStatus so plans + bundled addons stay in sync.
    */
   static async processPaymentReconciliation(): Promise<void> {
     try {
@@ -390,73 +389,30 @@ export class SubscriptionJob {
       const stuck = await Order.find({
         paymentProvider: 'razorpay',
         paymentStatus: 'processing',
+        status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
         reconcileBy: { $lt: now },
-      }).limit(200);
+      })
+        .select('providerOrderId parentUserId')
+        .limit(300)
+        .lean();
 
+      const seenOrderIds = new Set<string>();
       for (const order of stuck) {
-        try {
-          if (!order.providerOrderId) continue;
-          const payments = await fetchRazorpayOrderPayments(order.providerOrderId);
-          const captured = payments.find((p: any) => p.status === 'captured');
-          const authorized = payments.find((p: any) => p.status === 'authorized');
+        const providerOrderId = order.providerOrderId;
+        if (!providerOrderId || seenOrderIds.has(providerOrderId)) continue;
+        seenOrderIds.add(providerOrderId);
 
-          if (captured) {
-            try {
-              const result = await applyEntitlement({
-                parentUserId: order.parentUserId,
-                type: order.type,
-                planId: order.planId,
-                addonId: order.addonId,
-                region: (order.metadata as any)?.region || 'OTHER_USD',
-                platform: 'web',
-                paymentProvider: 'razorpay',
-                providerOrderId: order.providerOrderId,
-                providerPaymentId: captured.id,
-                autoRenew: false,
-                allowStorageTrim: (order.metadata as any)?.allowStorageTrim,
-                existingOrderId: order._id.toString(),
-              });
-              const ps = (result as any).isQueued ? 'pending_to_active' : 'active';
-              const ao = (result as any).isQueued ? (result as any).subscription?.expireAt : undefined;
-              order.paymentStatus = 'paid';
-              order.planStatus = ps as any;
-              order.activatedAt = new Date();
-              if (ao) order.activatesOn = ao;
-              if ((captured as any).method) order.paymentMethod = (captured as any).method;
-              await order.save();
-              console.log(`[PAYMENT-RECONCILE] Granted order ${order._id} -> ${ps}`);
-            } catch (grantErr: any) {
-              try { await refundRazorpayPayment(captured.id, undefined, 'Reconcile grant failure'); } catch {}
-              order.status = 'refunded';
-              order.paymentStatus = 'refunded';
-              order.planStatus = 'in_active';
-              order.refundInfo = { amount: order.amount, startedAt: new Date(), at: new Date(), reason: 'Payment received but activation failed - auto-refund initiated', status: 'created' };
-              await order.save();
-              console.warn(`[PAYMENT-RECONCILE] Captured but grant failed, refunded order ${order._id}`);
-            }
-          } else if (authorized) {
-            const hardDeadline = new Date(order.createdAt.getTime() + 60 * 60 * 1000);
-            if (now > hardDeadline) {
-              order.status = 'failed';
-              order.paymentStatus = 'failed';
-              order.planStatus = 'in_active';
-              order.failedAt = new Date();
-              order.failureReason = 'Payment authorized but not captured in time; auto-refunded by gateway.';
-              await order.save();
-            } else {
-              order.reconcileBy = new Date(now.getTime() + 10 * 60 * 1000);
-              await order.save();
-            }
-          } else {
-            order.status = 'failed';
-            order.paymentStatus = 'failed';
-            order.planStatus = 'in_active';
-            order.failedAt = new Date();
-            order.failureReason = 'Payment not received by gateway; any debit is auto-reversed by the bank.';
-            await order.save();
+        try {
+          const syncRes = await syncRazorpayOrderPaymentStatus({
+            providerOrderId,
+            parentUserId: order.parentUserId,
+            treatNoPaymentAs: 'failed',
+          });
+          if (syncRes) {
+            console.log(`[PAYMENT-RECONCILE] Order group ${providerOrderId} -> ${syncRes.state}`);
           }
         } catch (perr: any) {
-          console.error('[PAYMENT-RECONCILE] order error', order._id?.toString(), perr?.message);
+          console.error('[PAYMENT-RECONCILE] order error', providerOrderId, perr?.message);
         }
       }
 

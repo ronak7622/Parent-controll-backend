@@ -261,21 +261,24 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
   // ══════════════════════════════════════════════════════════════════════
   // Deduplication / Idempotency check across payment ID, purchase token, or gateway order ID (scoped by type)
   if (providerPaymentId || providerPurchaseToken || providerOrderId) {
-    const existingCompleted = await Order.findOne({
+    const existingApplied = await Order.findOne({
       parentUserId,
       type,
       ...(addonId ? { addonId } : {}),
+      status: { $in: ['completed', 'queued'] },
       $or: [
-        ...(providerPaymentId ? [{ providerPaymentId, status: 'completed' }] : []),
-        ...(providerPurchaseToken ? [{ providerPurchaseToken, status: 'completed' }] : []),
-        ...(providerOrderId ? [{ providerOrderId, status: 'completed' }] : []),
-      ] });
-    if (existingCompleted) {
+        ...(providerPaymentId ? [{ providerPaymentId }] : []),
+        ...(providerPurchaseToken ? [{ providerPurchaseToken }] : []),
+        ...(providerOrderId ? [{ providerOrderId }] : []),
+      ],
+    });
+    if (existingApplied) {
       const currentSub = await Subscription.findOne({ parentUserId });
       return {
         subscription: currentSub!,
-        order: existingCompleted,
-        isQueued: false };
+        order: existingApplied,
+        isQueued: existingApplied.status === 'queued',
+      };
     }
   }
 

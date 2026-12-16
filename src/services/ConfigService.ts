@@ -315,6 +315,10 @@ export const DEFAULT_OPTIONS = {
   showStorageAddonPlanForRenewButNotPreviouslyAdd: true,
   showLiveLimitAddonPlanForRenewButNotPreviouslyAdd: true,
 
+  // Parent App Rate Us Dialog (lowest-priority startup prompt)
+  parentAppRateDialogIntervalInMinutes: 10080, // 7 days
+  parentAppRateDialogShowOrNot: false,
+
   regionTierMap: {
     IN: 'IN_INR',
     DEFAULT: 'OTHER_USD',

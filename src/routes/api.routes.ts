@@ -23,6 +23,8 @@ import {
   createRazorpayPayment,
   verifyRazorpayPayment,
   cancelRazorpayPayment,
+  failRazorpayPayment,
+  checkPendingRazorpayOrders,
   handleRazorpayWebhook,
   verifyGooglePayment,
   recordGooglePendingPurchase,
@@ -240,6 +242,8 @@ router.delete('/admin/blogs/:id', requireAdmin, deleteAdminBlog);
 router.post('/payment/razorpay/create', authenticateJwt, createRazorpayPayment);
 router.post('/payment/razorpay/verify', authenticateJwt, verifyRazorpayPayment);
 router.post('/payment/razorpay/cancel', authenticateJwt, cancelRazorpayPayment);
+router.post('/payment/razorpay/fail', authenticateJwt, failRazorpayPayment);
+router.post('/payment/razorpay/check-pending', authenticateJwt, checkPendingRazorpayOrders);
 router.post('/payment/razorpay/webhook', handleRazorpayWebhook);
 router.post('/payment/google/verify', authenticateJwt, verifyGooglePayment);
 router.post('/payment/google/pending', authenticateJwt, recordGooglePendingPurchase);
