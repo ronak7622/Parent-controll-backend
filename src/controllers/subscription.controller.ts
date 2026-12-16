@@ -1523,6 +1523,25 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
     const rawOrders = await Order.find({ parentUserId }).sort({ createdAt: -1 }).lean();
     const now = new Date();
 
+    const planIds = Array.from(
+      new Set(rawOrders.map((o: any) => o.planId).filter((id: any) => typeof id === 'string' && id.trim().length > 0))
+    );
+    const addonIds = Array.from(
+      new Set(
+        rawOrders
+          .flatMap((o: any) => [o.addonId, o.metadata?.bundledStorageAddonId, o.metadata?.bundledLiveAddonId])
+          .filter((id: any) => typeof id === 'string' && id.trim().length > 0)
+      )
+    );
+
+    const [planDocs, addonDocs, parentUserDoc] = await Promise.all([
+      planIds.length > 0 ? Plan.find({ planId: { $in: planIds } }).lean() : Promise.resolve([]),
+      addonIds.length > 0 ? AddonPlan.find({ addonId: { $in: addonIds } }).lean() : Promise.resolve([]),
+      User.findById(parentUserId).select('name email phoneNumber firebaseUid createdAt').lean(),
+    ]);
+    const planById = new Map<string, any>(planDocs.map((p: any) => [p.planId, p]));
+    const addonById = new Map<string, any>(addonDocs.map((a: any) => [a.addonId, a]));
+
     // Auto-reconcile queued orders: if validityStart has arrived or passed, update status to completed
     for (const o of rawOrders) {
       if (o.status === 'queued' && o.validityStart && new Date(o.validityStart) <= now) {
@@ -1564,6 +1583,35 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
       if (((o as any).paymentStatus === 'failed' || (o as any).paymentStatus === 'cancelled') && !(o as any).failedAt) {
         (o as any).failedAt = (o as any).updatedAt || (o as any).createdAt;
       }
+
+      // Attach Plan / Add-on quota & capability specs for rich invoices & support tickets
+      if (o.type === 'plan' && (o as any).planId) {
+        const pDoc = planById.get((o as any).planId);
+        if (pDoc) {
+          (o as any).planDetails = {
+            planId: pDoc.planId,
+            name: pDoc.name,
+            storageBytes: Number(pDoc.storageBytes || 0),
+            liveLimitPerDayInMinutes: Number(pDoc.liveLimitPerDayInMinutes || 0),
+            liveLimitTotalInMinute: Number(pDoc.liveLimitTotalInMinute || 0),
+            deviceLimit: Number(pDoc.deviceLimit || 0),
+            planDurationValueInMinute: Number(pDoc.planDurationValueInMinute || 0),
+            planDurationUnit: pDoc.planDurationUnit || 'minutes',
+            graceTimeInMinute: Number(pDoc.graceTimeInMinute || 0),
+          };
+        }
+      } else if ((o.type === 'storage_addon' || o.type === 'live_addon') && (o as any).addonId) {
+        const aDoc = addonById.get((o as any).addonId);
+        if (aDoc) {
+          (o as any).addonDetails = {
+            addonId: aDoc.addonId,
+            name: aDoc.name,
+            type: aDoc.type,
+            storageBytes: Number(aDoc.storageBytes || 0),
+            liveMinutes: Number(aDoc.liveMinutes || 0),
+          };
+        }
+      }
     }
 
     // Group addons under their respective parent plan
@@ -1585,10 +1633,22 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
           if (parentOrderId && String(p._id) === String(parentOrderId)) return true;
           if (parentTxnId && p.txnId === parentTxnId) return true;
           if (p.providerOrderId && order.providerOrderId && p.providerOrderId === order.providerOrderId) return true;
-          if (p.txnId && order.txnId && order.txnId.startsWith(p.txnId)) return true;
+          if (p.txnId && order.txnId && order.txnId.startsWith(`${p.txnId}_`)) return true;
           if (p.validityEnd && order.validityEnd && new Date(p.validityEnd).getTime() === new Date(order.validityEnd).getTime()) return true;
           return false;
         });
+
+        const isBundled = Boolean(
+          matchingPlan &&
+            (order.metadata?.isBundledWithPlan === true ||
+              order.metadata?.queued === true ||
+              (matchingPlan.providerOrderId && order.providerOrderId && matchingPlan.providerOrderId === order.providerOrderId) ||
+              (matchingPlan.txnId && order.txnId && order.txnId.startsWith(`${matchingPlan.txnId}_`)) ||
+              (order.createdAt &&
+                matchingPlan.createdAt &&
+                Math.abs(new Date(order.createdAt).getTime() - new Date(matchingPlan.createdAt).getTime()) <= 15000))
+        );
+        (order as any).isBundledWithPlan = isBundled;
 
         if (matchingPlan) {
           matchingPlan.addons.push(order);
@@ -1598,10 +1658,40 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
       }
     }
 
+    for (const pOrder of planOrders) {
+      const basePlanAmount = Number(pOrder.amount ?? 0);
+      const addonsList = (pOrder.addons || []) as any[];
+      const paidAddons = addonsList.filter((a) => (a.paymentStatus || 'paid') === 'paid');
+      const bundledAddonsAmount = paidAddons
+        .filter((a) => a.isBundledWithPlan)
+        .reduce((s, a) => s + Number(a.amount ?? 0), 0);
+      const separateAddonsAmount = paidAddons
+        .filter((a) => !a.isBundledWithPlan)
+        .reduce((s, a) => s + Number(a.amount ?? 0), 0);
+      pOrder.billingSummary = {
+        basePlanAmount,
+        bundledAddonsAmount,
+        separateAddonsAmount,
+        totalAddonsAmount: bundledAddonsAmount + separateAddonsAmount,
+        initialCheckoutTotal: basePlanAmount + bundledAddonsAmount,
+        totalPaidCombined: basePlanAmount + bundledAddonsAmount + separateAddonsAmount,
+      };
+    }
+
     return res.json({
       success: true,
       orders: rawOrders,
       groupedOrders: [...planOrders, ...standaloneAddons],
+      accountSummary: parentUserDoc
+        ? {
+            id: String(parentUserDoc._id),
+            name: parentUserDoc.name || '',
+            email: parentUserDoc.email || '',
+            phoneNumber: parentUserDoc.phoneNumber || '',
+            firebaseUid: parentUserDoc.firebaseUid || '',
+            createdAt: parentUserDoc.createdAt || null,
+          }
+        : null,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err?.message });
