@@ -281,8 +281,8 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     // Check Single Advance Queue limit
     const currentSub = await Subscription.findOne({ parentUserId });
     const now = new Date();
-    const isRealPlanActive = currentSub && currentSub.status === 'active' && !currentSub.isTrial && currentSub.expireAt > now;
-    if (isRealPlanActive && currentSub?.queuedPlan && (currentSub.queuedPlan as any).planSnapshot) {
+    const isAnyPlanActive = Boolean(currentSub && currentSub.status === 'active' && currentSub.expireAt > now);
+    if (isAnyPlanActive && currentSub?.queuedPlan && (currentSub.queuedPlan as any).planSnapshot) {
       return res.status(400).json({
         success: false,
         code: 'ADVANCE_PLAN_ALREADY_QUEUED',
@@ -327,15 +327,15 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       },
     });
 
-    const validityStartDt = isRealPlanActive ? currentSub.expireAt : now;
-    const validityEndDt = new Date((isRealPlanActive ? currentSub.expireAt.getTime() : now.getTime()) + durationMs);
+    const validityStartDt = isAnyPlanActive && currentSub ? currentSub.expireAt : now;
+    const validityEndDt = new Date((isAnyPlanActive && currentSub ? currentSub.expireAt.getTime() : now.getTime()) + durationMs);
 
     // Create a 'pending' internal Order for the primary plan
     const internalOrder = await Order.create({
       parentUserId,
       type: 'plan',
       planId: plan.planId,
-      planLabel: isRealPlanActive ? `${plan.name} (Advance Queued)` : plan.name,
+      planLabel: isAnyPlanActive ? `${plan.name} (Advance Queued)` : plan.name,
       amount: effectivePlanPrice,
       currency,
       validityStart: validityStartDt,
@@ -352,7 +352,7 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
         region,
         allowStorageTrim,
         rzpAmount: rzpOrder.amount,
-        hadActivePlan: isRealPlanActive,
+        hadActivePlan: isAnyPlanActive,
         totalCombinedPrice,
         bundledStorageAddonId: storageAddon?.addonId,
         bundledLiveAddonId: liveAddon?.addonId,

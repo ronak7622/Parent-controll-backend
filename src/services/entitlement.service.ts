@@ -427,13 +427,13 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     throw new Error('STORAGE_DOWNGRADE_NEEDS_CONFIRM: Plan storage limit is smaller than current data usage.');
   }
 
-  const isRealPlanActive = Boolean(currentSub && currentSub.status === 'active' && !currentSub.isTrial && currentSub.expireAt > now);
+  const isAnyPlanActive = Boolean(currentSub && currentSub.status === 'active' && currentSub.expireAt > now);
 
   // ----------------------------------------------------------------------
   // SUB-CASE 2A: ADVANCE QUEUED PLAN
-  // If user already has an active paid plan, pre-buy for the next period
+  // If user already has an active plan (paid OR trial), pre-buy for the next period
   // ----------------------------------------------------------------------
-  if (currentSub && isRealPlanActive) {
+  if (currentSub && isAnyPlanActive) {
     if (currentSub.queuedPlan && (currentSub.queuedPlan as any).planSnapshot) {
       throw new Error('ADVANCE_PLAN_ALREADY_QUEUED: Only 1 advance plan is allowed in queue.');
     }
