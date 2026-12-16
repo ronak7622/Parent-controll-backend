@@ -26,6 +26,7 @@ export interface ApplyEntitlementParams {
   allowStorageTrim?: boolean;
   existingOrderId?: string;
   customTxnId?: string;
+  parentTxnId?: string;
   idempotencyKey?: string;
   platform?: 'web' | 'app';
   extraStorageBytes?: number;
@@ -37,6 +38,70 @@ export interface ApplyEntitlementResult {
   subscription: ISubscription;
   order: IOrder;
   isQueued: boolean;
+}
+
+export interface FeatureItemSnapshot {
+  title: string;
+  imageUrl?: string | null;
+}
+
+const extractFeatureTitle = (item: any): string =>
+  typeof item === 'string'
+    ? item.trim()
+    : String(item?.title || item?.text || item?.label || item?.name || '').trim();
+
+const extractFeatureImageUrl = (item: any): string | null =>
+  typeof item === 'object' && item !== null
+    ? (item.imageUrl || item.iconUrl || item.image || null)
+    : null;
+
+const mapRawFeatureList = (rawList: any[], fallbackRaw: any[]): FeatureItemSnapshot[] =>
+  rawList
+    .map((item: any, idx: number): FeatureItemSnapshot | null => {
+      const title = extractFeatureTitle(item);
+      if (!title) return null;
+      const imageUrl = extractFeatureImageUrl(item) ?? extractFeatureImageUrl(fallbackRaw[idx]);
+      return { title, imageUrl };
+    })
+    .filter((x): x is FeatureItemSnapshot => x !== null);
+
+/**
+ * Resolves localized plan name, feature items (with icons), and i18n maps from a Plan or PlanSnapshot-like source.
+ */
+export function resolvePlanLocalizedFields(plan: any, cleanLang = 'en'): {
+  localizedName: string;
+  features: string[];
+  featureItems: FeatureItemSnapshot[];
+  allFeatureItems: FeatureItemSnapshot[];
+  featuresI18n?: Record<string, any[]>;
+} {
+  const lang = String(cleanLang || 'en').trim().toLowerCase() || 'en';
+  const localizedName = String((plan?.nameI18n as any)?.[lang] || (plan?.nameI18n as any)?.en || plan?.name || '').trim();
+
+  const baseFeaturesRaw: any[] = Array.isArray(plan?.features) ? plan.features : [];
+  const rawLocalizedFeatures: any[] = Array.isArray((plan?.featuresI18n as any)?.[lang])
+    ? (plan.featuresI18n as any)[lang]
+    : baseFeaturesRaw;
+  const featureItems = mapRawFeatureList(rawLocalizedFeatures, baseFeaturesRaw);
+  const features = featureItems.map((f) => f.title);
+
+  const baseAllRaw: any[] = Array.isArray(plan?.allFeatures)
+    ? plan.allFeatures
+    : (Array.isArray(plan?.allFeatureItems) ? plan.allFeatureItems : []);
+  const rawLocalizedAll: any[] = Array.isArray((plan?.allFeaturesI18n as any)?.[lang])
+    ? (plan.allFeaturesI18n as any)[lang]
+    : baseAllRaw;
+  const allFeatureItems = rawLocalizedAll.length > 0
+    ? mapRawFeatureList(rawLocalizedAll, baseAllRaw)
+    : featureItems;
+
+  return {
+    localizedName,
+    features,
+    featureItems,
+    allFeatureItems,
+    featuresI18n: plan?.featuresI18n,
+  };
 }
 
 /**
@@ -80,12 +145,15 @@ export async function buildPlanSnapshot(
 
   const liveLimitPerDay = plan.liveLimitPerDayInMinutes ?? (plan as any).liveLimitPerDay ?? 60;
   const liveMinutesTotal = plan.liveLimitTotalInMinute ?? (plan as any).liveMinutesTotal ?? (liveLimitPerDay > 0 ? liveLimitPerDay * durationDays : 0);
+  const resolvedFeatures = resolvePlanLocalizedFields(plan, 'en');
 
   const planSnapshot: IPlanSnapshot = {
     planId: plan.planId,
     name: plan.name,
     type: plan.type,
     price,
+    currency,
+    nameI18n: (plan as any).nameI18n,
     storageBytes: plan.storageBytes,
     liveMinutesTotal,
     liveLimitTotalInMinute: liveMinutesTotal,
@@ -101,9 +169,10 @@ export async function buildPlanSnapshot(
     durationMs,
     graceDays,
     storageWarnPercent: options.storageWarnDialogPercent || options.storageWarnNotificationPercent || 80,
-    features: (plan.features || []).map((f: any) =>
-      typeof f === 'string' ? f : String(f?.title || f?.text || f?.label || f?.name || '').trim()
-    ).filter(Boolean),
+    features: resolvedFeatures.features,
+    featuresI18n: (plan as any).featuresI18n,
+    featureItems: resolvedFeatures.featureItems,
+    allFeatureItems: resolvedFeatures.allFeatureItems,
     isAllowSocialAppChatHistory: (plan as any).isAllowSocialAppChatHistory ?? false,
     isAllowLiveFeatures: (plan as any).isAllowLiveFeatures ?? true,
   };
@@ -159,6 +228,7 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     allowStorageTrim = false,
     existingOrderId,
     customTxnId,
+    parentTxnId,
     idempotencyKey } = params;
 
   const now = new Date();
@@ -322,7 +392,7 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
         providerPurchaseToken,
         autoRenew: false,
         ...computeGstFields(price),
-        metadata: { region, addonType: addon.type } });
+        metadata: { region, addonType: addon.type, ...(parentTxnId ? { parentTxnId } : {}) } });
     }
 
     return { subscription: updatedSub, order, isQueued: false };

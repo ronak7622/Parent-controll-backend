@@ -859,6 +859,23 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
 /**
  * In-memory fallback messageId deduplication set (up to 5000 items)
  */
+const resolveGoogleBillingRegion = async (
+  req: Request,
+  region?: unknown,
+  currencyCode?: unknown
+) => {
+  const configOptions = await ConfigService.getMergedOptions();
+  const explicitRegionOverride =
+    typeof region === 'string' && region.trim().length > 0
+      ? region.trim()
+      : typeof currencyCode === 'string' && currencyCode.trim().toUpperCase() === 'INR'
+        ? 'IN_INR'
+        : typeof currencyCode === 'string' && currencyCode.trim().length > 0
+          ? 'OTHER_USD'
+          : undefined;
+  return resolveBillingRegion(req, configOptions.regionTierMap, explicitRegionOverride).resolvedRegion;
+};
+
 const processedPubsubMessages = new Set<string>();
 
 export const verifyGooglePayment = async (req: Request, res: Response) => {
@@ -874,7 +891,7 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
       });
     }
 
-    const { productId, purchaseToken, type, allowStorageTrim = false, region = 'HIGH_USD' } = req.body;
+    const { productId, purchaseToken, type, allowStorageTrim = false, region, currencyCode } = req.body;
 
     if (!productId || !purchaseToken) {
       return res.status(400).json({
@@ -928,7 +945,7 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
       });
     }
 
-    const normRegion = region === 'IN_INR' || region === 'IN' ? 'IN_INR' : 'OTHER_USD';
+    const normRegion = await resolveGoogleBillingRegion(req, region, currencyCode);
 
     if (resolvedType === 'addon') {
       const addon = await AddonPlan.findOne({ addonId: internalId, isActive: true });
@@ -1073,6 +1090,7 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
                 providerPurchaseToken: purchaseToken,
                 autoRenew: false,
                 customTxnId: `${parentTxnId}_${a.addonId}`,
+                parentTxnId,
               });
               latestSubscription = addonRes.subscription;
             } catch (aErr: any) {
@@ -1115,7 +1133,7 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
     if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-    const { productId, purchaseToken, type, region = 'OTHER_USD' } = req.body;
+    const { productId, purchaseToken, type, region, currencyCode } = req.body;
     if (!productId || !purchaseToken) {
       return res.status(400).json({ success: false, message: 'productId and purchaseToken are required' });
     }
@@ -1130,7 +1148,7 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
     const comboAddonIds = mapped?.addonIds || [];
     const resolvedType = comboAddonIds.length > 0 ? 'plan' : (mapped?.type || type || 'plan');
     const internalId = mapped?.internalId || productId;
-    const normRegion = region === 'IN_INR' || region === 'IN' ? 'IN_INR' : 'OTHER_USD';
+    const normRegion = await resolveGoogleBillingRegion(req, region, currencyCode);
 
     let orderType: 'plan' | 'storage_addon' | 'live_addon' = 'plan';
     let planLabel = 'Purchase';

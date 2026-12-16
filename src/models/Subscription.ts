@@ -20,7 +20,12 @@ export interface IPlanSnapshot {
   durationMs?: number;
   graceDays?: number;
   storageWarnPercent: number;
+  currency?: string;
+  nameI18n?: Record<string, string>;
   features: string[];
+  featuresI18n?: Record<string, any[]>;
+  featureItems?: Array<{ title: string; imageUrl?: string | null }>;
+  allFeatureItems?: Array<{ title: string; imageUrl?: string | null }>;
   isAllowSocialAppChatHistory?: boolean;
   isAllowLiveFeatures?: boolean;
 }
@@ -100,7 +105,12 @@ const PlanSnapshotSchema: Schema = new Schema(
     durationMs: { type: Number, default: 0 },
     graceDays: { type: Number, default: 3 },
     storageWarnPercent: { type: Number, default: 80 },
+    currency: { type: String },
+    nameI18n: { type: Schema.Types.Mixed },
     features: [{ type: String }],
+    featuresI18n: { type: Schema.Types.Mixed },
+    featureItems: [{ title: { type: String }, imageUrl: { type: String }, _id: false }],
+    allFeatureItems: [{ title: { type: String }, imageUrl: { type: String }, _id: false }],
     isAllowSocialAppChatHistory: { type: Boolean, default: false },
     isAllowLiveFeatures: { type: Boolean, default: true },
   },

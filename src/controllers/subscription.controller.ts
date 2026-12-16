@@ -29,6 +29,7 @@ import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { cacheService } from '../services/cache.service';
 import { toMs, DurationUnit } from '../utils/duration';
 import { resolveBillingRegion } from '../utils/geoRegion';
+import { resolvePlanLocalizedFields } from '../services/entitlement.service';
 // plansI18n imported ONLY for seeding/migration – NOT used in request response path
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
 import { SUPPORTED_LANG_CODES, normalizeLangCode } from '../utils/lang';
@@ -925,11 +926,14 @@ export const activateTrial = async (req: Request, res: Response) => {
     const liveLimitPerDay = trialOptions.liveLimitPerDayInMinutes ?? trialOptions.liveLimitPerDay ?? 10;
     const durationDays = Math.round(durationMinutes / 1440) || 1;
 
+    const resolvedTrialFeatures = resolvePlanLocalizedFields(trialOptions, 'en');
     const planSnapshot = {
       planId: trialOptions.planId || 'plan_1_day_trial',
       name: trialOptions.name || '1 Day Free Trial',
       type: 'trial',
       price: 0,
+      currency: '₹',
+      nameI18n: (trialOptions as any).nameI18n,
       storageBytes: storageBytesVal,
       liveMinutesTotal: liveMinutes,
       liveLimitTotalInMinute: liveMinutes,
@@ -947,31 +951,10 @@ export const activateTrial = async (req: Request, res: Response) => {
       storageWarnPercent: options.storageWarnDialogPercent || options.storageWarnNotificationPercent || 80,
       isAllowSocialAppChatHistory: false,
       isAllowLiveFeatures: (trialOptions as any).isAllowLiveFeatures ?? true,
-      features: trialOptions.features || [
-        'No ads',
-        '1 Connected device',
-        'Live screen mirro',
-        'Live video camera',
-        'Live Audio',
-        'Screenshot schedule and capture silent screenshot',
-        'Youtube history and Control',
-        'Browser history and control',
-        'Live location trakcer',
-        'Location history',
-        'Driving detection',
-        'Call history',
-        'contact management',
-        'auto call recording',
-        'sms message history',
-        'App uses and screen time',
-        'App mangement block schedule and uses time limit',
-        'wifi logger',
-        'internet logger',
-        'keyword trackker and key logger',
-        'all apps Notifications',
-        'Remotly rec video audio and screen recording',
-        '100 MB storage',
-      ],
+      features: resolvedTrialFeatures.features,
+      featuresI18n: (trialOptions as any).featuresI18n,
+      featureItems: resolvedTrialFeatures.featureItems,
+      allFeatureItems: resolvedTrialFeatures.allFeatureItems,
     };
 
     const txnId = `trial_${Date.now()}`;
@@ -1267,21 +1250,50 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
 
     const liveRemaining = await LiveUsageService.getRemainingLiveMinutes(parentUserId);
 
+    const langQuery = Array.isArray(req.query.lang) ? req.query.lang[0] : req.query.lang;
+    const rawLang = langQuery || req.headers['accept-language'] || (req as any).user?.languageCode || 'en';
+    const cleanLang = normalizeLangCode(rawLang);
+
     const periodStartWindow = subscription.startAt
       ? new Date(subscription.startAt.getTime() - 10000)
       : new Date(0);
-    const activePeriodAddonOrders = await Order.find({
-      parentUserId,
-      type: { $in: ['storage_addon', 'live_addon'] },
-      status: 'completed',
-      $or: [
-        ...(subscription.txnId ? [{ 'metadata.parentTxnId': subscription.txnId }] : []),
-        { createdAt: { $gte: periodStartWindow } },
-      ],
-    })
-      .sort({ createdAt: 1 })
-      .lean()
-      .catch(() => [] as any[]);
+    const escapedTxnPrefix = subscription.txnId
+      ? String(subscription.txnId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      : '';
+
+    const [basePlanDoc, baseOrder, activePeriodAddonOrders] = await Promise.all([
+      subscription.planSnapshot?.planId
+        ? Plan.findOne({ planId: subscription.planSnapshot.planId }).lean().catch(() => null)
+        : Promise.resolve(null),
+      subscription.txnId
+        ? Order.findOne({ parentUserId, txnId: subscription.txnId }).lean().catch(() => null)
+        : Promise.resolve(null),
+      Order.find({
+        parentUserId,
+        type: { $in: ['storage_addon', 'live_addon'] },
+        status: 'completed',
+        $or: [
+          ...(subscription.txnId
+            ? [
+                { 'metadata.parentTxnId': subscription.txnId },
+                { txnId: new RegExp(`^${escapedTxnPrefix}_`) },
+              ]
+            : []),
+          { createdAt: { $gte: periodStartWindow } },
+        ],
+      })
+        .sort({ createdAt: 1 })
+        .lean()
+        .catch(() => [] as any[]),
+    ]);
+
+    const resolvedAddonIds = Array.from(
+      new Set(activePeriodAddonOrders.map((o: any) => o.addonId).filter(Boolean))
+    );
+    const addonDocs = resolvedAddonIds.length > 0
+      ? await AddonPlan.find({ addonId: { $in: resolvedAddonIds } }, { addonId: 1, name: 1, nameI18n: 1 }).lean().catch(() => [] as any[])
+      : [];
+    const addonMap = new Map<string, any>(addonDocs.map((a: any) => [String(a.addonId), a]));
 
     let totalLiveAddonMinutesPurchased = 0;
     try {
@@ -1296,13 +1308,28 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
     } catch (_) {}
     totalLiveAddonMinutesPurchased = Math.max(totalLiveAddonMinutesPurchased, liveRemaining.addonPoolRemaining);
 
-    const basePlanPrice = Number((subscription.planSnapshot as any)?.price ?? 0);
-    const billingCurrency = (subscription.planSnapshot as any)?.currency || '₹';
+    const subRegion = String(subscription.region || '').toUpperCase();
+    const inferredCurrency = subRegion === 'IN_INR' || subRegion === 'IN' ? '₹' : (subRegion ? '$' : '₹');
+    const billingCurrency =
+      (baseOrder as any)?.currency ||
+      (subscription.planSnapshot as any)?.currency ||
+      inferredCurrency;
+    const basePlanPrice =
+      (baseOrder as any)?.amount !== undefined && (baseOrder as any)?.amount !== null
+        ? Number((baseOrder as any).amount)
+        : Number((subscription.planSnapshot as any)?.price ?? 0);
+
+    const resolveAddonName = (o: any, fallback: string) => {
+      const aDoc = o.addonId ? addonMap.get(String(o.addonId)) : null;
+      const locName = aDoc?.nameI18n?.[cleanLang] || aDoc?.nameI18n?.en || aDoc?.name;
+      return String(locName || o.planLabel || fallback).replace(/\s*\(Advance Queued\)\s*$/i, '');
+    };
+
     const storageAddonsSummary = activePeriodAddonOrders
       .filter((o: any) => o.type === 'storage_addon')
       .map((o: any) => ({
         addonId: o.addonId || '',
-        name: String(o.planLabel || 'Storage Booster').replace(/\s*\(Advance Queued\)\s*$/i, ''),
+        name: resolveAddonName(o, 'Storage Booster'),
         price: Number(o.amount || 0),
         currency: o.currency || billingCurrency,
         purchasedAt: o.createdAt,
@@ -1311,13 +1338,13 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       .filter((o: any) => o.type === 'live_addon')
       .map((o: any) => ({
         addonId: o.addonId || '',
-        name: String(o.planLabel || 'Live Minutes Booster').replace(/\s*\(Advance Queued\)\s*$/i, ''),
+        name: resolveAddonName(o, 'Live Minutes Booster'),
         price: Number(o.amount || 0),
         currency: o.currency || billingCurrency,
         purchasedAt: o.createdAt,
       }));
-    const storageAddonTotal = storageAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0);
-    const liveAddonTotal = liveAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0);
+    const storageAddonTotal = Number(storageAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0).toFixed(2));
+    const liveAddonTotal = Number(liveAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0).toFixed(2));
     const billingBreakdown = {
       currency: billingCurrency,
       basePlanPrice,
@@ -1327,6 +1354,56 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       storageAddons: storageAddonsSummary,
       liveAddons: liveAddonsSummary,
     };
+
+    const subObj: any = typeof subscription.toObject === 'function' ? subscription.toObject() : { ...subscription };
+    const snapSource = basePlanDoc
+      ? {
+          ...(subObj.planSnapshot || {}),
+          name: basePlanDoc.name || subObj.planSnapshot?.name,
+          nameI18n: (basePlanDoc as any).nameI18n || subObj.planSnapshot?.nameI18n,
+          features: Array.isArray(basePlanDoc.features) && basePlanDoc.features.length > 0
+            ? basePlanDoc.features
+            : subObj.planSnapshot?.features,
+          featuresI18n: (basePlanDoc as any).featuresI18n || subObj.planSnapshot?.featuresI18n,
+          allFeatures: (basePlanDoc as any).allFeatures || subObj.planSnapshot?.allFeatureItems,
+          allFeaturesI18n: (basePlanDoc as any).allFeaturesI18n,
+        }
+      : subObj.planSnapshot;
+    const resolvedSnap = resolvePlanLocalizedFields(snapSource, cleanLang);
+
+    subObj.planSnapshot = {
+      ...(subObj.planSnapshot || {}),
+      name: resolvedSnap.localizedName || subObj.planSnapshot?.name || 'Protection Plan',
+      price: basePlanPrice,
+      currency: billingCurrency,
+      nameI18n: (snapSource as any)?.nameI18n,
+      features: resolvedSnap.features.length > 0 ? resolvedSnap.features : (subObj.planSnapshot?.features || []),
+      featuresI18n: resolvedSnap.featuresI18n,
+      featureItems: resolvedSnap.featureItems,
+      allFeatureItems: resolvedSnap.allFeatureItems,
+      liveLimitPerDayInMinutes:
+        subObj.planSnapshot?.liveLimitPerDayInMinutes ??
+        subObj.planSnapshot?.liveLimitPerDay ??
+        (basePlanDoc as any)?.liveLimitPerDayInMinutes ??
+        liveRemaining.dailyLimit,
+      liveLimitPerDay:
+        subObj.planSnapshot?.liveLimitPerDay ??
+        subObj.planSnapshot?.liveLimitPerDayInMinutes ??
+        (basePlanDoc as any)?.liveLimitPerDayInMinutes ??
+        liveRemaining.dailyLimit,
+      liveLimitTotalInMinute:
+        subObj.planSnapshot?.liveLimitTotalInMinute ??
+        subObj.planSnapshot?.liveMinutesTotal ??
+        (basePlanDoc as any)?.liveLimitTotalInMinute ??
+        liveRemaining.planTotalLimit,
+      liveMinutesTotal:
+        subObj.planSnapshot?.liveMinutesTotal ??
+        subObj.planSnapshot?.liveLimitTotalInMinute ??
+        (basePlanDoc as any)?.liveLimitTotalInMinute ??
+        liveRemaining.planTotalLimit,
+      deviceLimit: subObj.planSnapshot?.deviceLimit ?? (basePlanDoc as any)?.deviceLimit ?? 1,
+    };
+
     const addonSecondsUsed = liveUsageDoc
       ? liveUsageDoc.addonSecondsUsed !== undefined
         ? liveUsageDoc.addonSecondsUsed
@@ -1338,7 +1415,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      subscription,
+      subscription: subObj,
       hasEverPurchasedPlan,
       hasQueuedPlan,
       queuedPlan: subscription.queuedPlan,
