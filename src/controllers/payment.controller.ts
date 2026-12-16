@@ -25,6 +25,7 @@ import { getRedisClient } from '../services/cache.service';
 import { applyEntitlement, buildPlanSnapshot } from '../services/entitlement.service';
 import {
   EntitlementAutoRefundedError,
+  PaymentMismatchError,
   withRazorpayLock,
   resolveAndGrantRazorpayOrderGroup,
   markRazorpayOrderGroupFailedOrCancelled,
@@ -32,7 +33,33 @@ import {
   revokeRazorpayOrderEntitlement,
 } from '../services/razorpayEntitlement.service';
 import { ConfigService } from '../services/ConfigService';
+import { StorageAccountingService } from '../services/StorageAccountingService';
 import { resolveBillingRegion } from '../utils/geoRegion';
+
+function isTestCatalogItem(item: any, idField: 'planId' | 'addonId'): boolean {
+  if (!item) return false;
+  const idVal = String(item[idField] || '').toLowerCase();
+  const typeVal = String(item.type || '').toLowerCase();
+  return Boolean(item.isTestPlan || item.isTestAddon || typeVal === 'test' || idVal.includes('test'));
+}
+
+async function isUserAllowedForTestProduct(
+  parentUserId: string,
+  req: Request,
+  preloadedOptions?: any
+): Promise<boolean> {
+  const user = await User.findById(parentUserId).lean();
+  const userEmail = (user?.email || (req as any).user?.email || '').trim().toLowerCase();
+  const userNormEmail = ((user as any)?.normalizedEmail || '').trim().toLowerCase();
+  const options = preloadedOptions || (await ConfigService.getMergedOptions());
+  const testPlanEmails = Array.isArray((options as any)?.testPlanEmails)
+    ? (options as any).testPlanEmails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  return Boolean(
+    (userEmail && testPlanEmails.includes(userEmail)) ||
+    (userNormEmail && testPlanEmails.includes(userNormEmail))
+  );
+}
 
 /**
  * POST /payment/razorpay/create
@@ -52,11 +79,10 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       });
     }
 
-    const { planId, addonId, storageAddonId, liveAddonId, region: rawRegionInput, allowStorageTrim = false } = req.body;
-    const region =
-      typeof rawRegionInput === 'string' && rawRegionInput.trim()
-        ? rawRegionInput.trim()
-        : resolveBillingRegion(req).resolvedRegion;
+    const { planId, addonId, storageAddonId, liveAddonId, allowStorageTrim = false } = req.body;
+    const regionOptions = await ConfigService.getMergedOptions();
+    // Always resolve Razorpay checkout currency/region server-side from verified client IP (prevent client region spoofing)
+    const region = resolveBillingRegion(req, (regionOptions as any)?.regionTierMap).resolvedRegion;
 
     if (!planId && !addonId) {
       return res.status(400).json({ success: false, message: 'Either planId or addonId is required' });
@@ -137,6 +163,17 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       const addon = await AddonPlan.findOne({ addonId, isActive: true });
       if (!addon) return res.status(404).json({ success: false, message: 'Addon plan not found' });
 
+      if (isTestCatalogItem(addon, 'addonId')) {
+        const isAllowedTester = await isUserAllowedForTestProduct(parentUserId, req, regionOptions);
+        if (!isAllowedTester) {
+          return res.status(403).json({
+            success: false,
+            code: 'FORBIDDEN_TEST_PLAN',
+            message: 'This test add-on is restricted to authorized testing accounts.',
+          });
+        }
+      }
+
       const currentSub = await Subscription.findOne({ parentUserId });
       const now = new Date();
       if (!currentSub || currentSub.status === 'expired' || currentSub.status === 'grace' || currentSub.isTrial || (currentSub.expireAt && currentSub.expireAt < now)) {
@@ -147,7 +184,7 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       }
 
       const receipt = `rcpt_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const normRegion = region === 'IN_INR' || region === 'IN' ? 'IN_INR' : 'OTHER_USD';
+      const normRegion = region === 'IN_INR' ? 'IN_INR' : 'OTHER_USD';
       const priceSource = (addon as any).webPriceByRegion || (addon as any).priceByRegion || {};
       const basePrice = normRegion === 'IN_INR' ? (priceSource.IN_INR ?? 99) : (priceSource.OTHER_USD ?? priceSource.HIGH_USD ?? 3.99);
       const price = basePrice;
@@ -203,22 +240,35 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     const plan = await Plan.findOne({ planId, isActive: true });
     if (!plan) return res.status(404).json({ success: false, message: 'Plan not found' });
 
-    // Security Gate: If plan is a test plan, verify user is in configs table whitelist (testPlanEmails)
+    // Check if user selected bundled add-ons alongside base plan
+    let storageAddon: any = null;
+    let storagePrice = 0;
+    const normRegion = region === 'IN_INR' ? 'IN_INR' : 'OTHER_USD';
+    if (storageAddonId) {
+      storageAddon = await AddonPlan.findOne({ addonId: storageAddonId, isActive: true });
+      if (storageAddon) {
+        const sSource = (storageAddon as any).webPriceByRegion || (storageAddon as any).priceByRegion || {};
+        storagePrice = normRegion === 'IN_INR' ? (sSource.IN_INR ?? 99) : (sSource.OTHER_USD ?? sSource.HIGH_USD ?? 3.99);
+      }
+    }
+
+    let liveAddon: any = null;
+    let livePrice = 0;
+    if (liveAddonId) {
+      liveAddon = await AddonPlan.findOne({ addonId: liveAddonId, isActive: true });
+      if (liveAddon) {
+        const lSource = (liveAddon as any).webPriceByRegion || (liveAddon as any).priceByRegion || {};
+        livePrice = normRegion === 'IN_INR' ? (lSource.IN_INR ?? 99) : (lSource.OTHER_USD ?? lSource.HIGH_USD ?? 3.99);
+      }
+    }
+
+    // Security Gate: If plan or any bundled add-on is a test SKU, verify user is in configs table whitelist (testPlanEmails)
     if (
-      (plan as any).isTestPlan ||
-      String((plan as any).type || '').toLowerCase() === 'test' ||
-      String((plan as any).planId || '').toLowerCase().includes('test')
+      isTestCatalogItem(plan, 'planId') ||
+      isTestCatalogItem(storageAddon, 'addonId') ||
+      isTestCatalogItem(liveAddon, 'addonId')
     ) {
-      const user = await User.findById(parentUserId).lean();
-      const userEmail = (user?.email || (req as any).user?.email || '').trim().toLowerCase();
-      const userNormEmail = ((user as any)?.normalizedEmail || '').trim().toLowerCase();
-      const options = await ConfigService.getMergedOptions();
-      const testPlanEmails = Array.isArray((options as any).testPlanEmails)
-        ? (options as any).testPlanEmails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
-        : [];
-      const isAllowedTester =
-        (userEmail && testPlanEmails.includes(userEmail)) ||
-        (userNormEmail && testPlanEmails.includes(userNormEmail));
+      const isAllowedTester = await isUserAllowedForTestProduct(parentUserId, req, regionOptions);
       if (!isAllowedTester) {
         return res.status(403).json({
           success: false,
@@ -240,32 +290,23 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
       });
     }
 
+    // Pre-Payment Storage Downgrade Gate (prevents charging & auto-refunding when trim confirmation is required)
+    const extraStorageBytes = storageAddon ? Number((storageAddon as any).storageBytes || 0) : 0;
+    const newAllowedStorage = (plan.storageBytes || 10737418240) + extraStorageBytes;
+    const currentUsageDoc = await StorageAccountingService.getStorageUsage(parentUserId);
+    const currentUsedBytes = currentUsageDoc?.totalBytes || 0;
+    if (newAllowedStorage < currentUsedBytes && allowStorageTrim !== true) {
+      return res.status(409).json({
+        success: false,
+        code: 'STORAGE_DOWNGRADE_NEEDS_CONFIRM',
+        message: 'Plan storage limit is smaller than current data usage.',
+      });
+    }
+
     const { durationMs, price, currency } = await buildPlanSnapshot(plan, region);
-    const normRegion = region === 'IN_INR' || region === 'IN' ? 'IN_INR' : 'OTHER_USD';
 
     // Exact webPriceByRegion (matches UI resolvedPrice; planPriceDiscountPercen is display-only)
     const effectivePlanPrice = price;
-
-    // Check if user selected bundled add-ons alongside base plan
-    let storageAddon: any = null;
-    let storagePrice = 0;
-    if (storageAddonId) {
-      storageAddon = await AddonPlan.findOne({ addonId: storageAddonId, isActive: true });
-      if (storageAddon) {
-        const sSource = (storageAddon as any).webPriceByRegion || (storageAddon as any).priceByRegion || {};
-        storagePrice = normRegion === 'IN_INR' ? (sSource.IN_INR ?? 99) : (sSource.OTHER_USD ?? sSource.HIGH_USD ?? 3.99);
-      }
-    }
-
-    let liveAddon: any = null;
-    let livePrice = 0;
-    if (liveAddonId) {
-      liveAddon = await AddonPlan.findOne({ addonId: liveAddonId, isActive: true });
-      if (liveAddon) {
-        const lSource = (liveAddon as any).webPriceByRegion || (liveAddon as any).priceByRegion || {};
-        livePrice = normRegion === 'IN_INR' ? (lSource.IN_INR ?? 99) : (lSource.OTHER_USD ?? lSource.HIGH_USD ?? 3.99);
-      }
-    }
 
     const totalCombinedPrice = effectivePlanPrice + storagePrice + livePrice;
     const receipt = `rcpt_plan_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -412,8 +453,38 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
       internalOrderId,
     } = req.body;
 
-    if (!razorpay_payment_id || !razorpay_signature) {
+    if (!razorpay_payment_id || !razorpay_signature || (!razorpay_order_id && !razorpay_subscription_id)) {
       return res.status(400).json({ success: false, message: 'Missing payment signature verification parameters' });
+    }
+
+    // Strict client-to-order binding check (prevents paying low-value order and passing high-value internalOrderId)
+    if (internalOrderId) {
+      const clientOrder = await Order.findOne({ _id: internalOrderId, parentUserId }).lean();
+      if (!clientOrder) {
+        return res.status(404).json({
+          success: false,
+          code: 'ORDER_NOT_FOUND',
+          message: 'Order not found for this account.',
+        });
+      }
+      if (razorpay_order_id && clientOrder.providerOrderId && clientOrder.providerOrderId !== razorpay_order_id) {
+        return res.status(400).json({
+          success: false,
+          code: 'ORDER_MISMATCH',
+          message: 'Razorpay order ID does not match the requested order.',
+        });
+      }
+      if (
+        razorpay_subscription_id &&
+        clientOrder.providerSubscriptionId &&
+        clientOrder.providerSubscriptionId !== razorpay_subscription_id
+      ) {
+        return res.status(400).json({
+          success: false,
+          code: 'ORDER_MISMATCH',
+          message: 'Razorpay subscription ID does not match the requested order.',
+        });
+      }
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -494,6 +565,7 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         parentUserIdHint: parentUserId,
         internalOrderIdHint: internalOrderId,
         platform: 'web',
+        verifyPaymentViaGateway: true,
       });
 
       if (!grantResult) {
@@ -512,6 +584,13 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         activatesOn: (grantResult.order as any)?.activatesOn,
       });
     } catch (grantErr: any) {
+      if (grantErr instanceof PaymentMismatchError) {
+        return res.status(400).json({
+          success: false,
+          code: grantErr.code,
+          message: grantErr.message,
+        });
+      }
       if (grantErr instanceof EntitlementAutoRefundedError) {
         return res.status(500).json({
           success: false,
@@ -729,10 +808,14 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
             providerOrderId: orderId,
             paymentId,
             paymentMethod,
+            paymentAmountSmallestUnit: typeof paymentEntity?.amount === 'number' ? paymentEntity.amount : undefined,
+            paymentCurrency: typeof paymentEntity?.currency === 'string' ? paymentEntity.currency : undefined,
             platform: 'web',
           });
         } catch (whErr: any) {
-          if (!(whErr instanceof EntitlementAutoRefundedError)) {
+          if (whErr instanceof PaymentMismatchError) {
+            console.error('[Razorpay Webhook] Payment mismatch rejected:', orderId, whErr.message);
+          } else if (!(whErr instanceof EntitlementAutoRefundedError)) {
             console.error('[Razorpay Webhook] Error resolving order:', orderId, whErr?.message);
           }
         }
@@ -960,44 +1043,91 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
     const resolvedType = comboAddonIds.length > 0 ? 'plan' : (mapped?.type || type || 'plan');
     const internalId = mapped?.internalId || productId;
 
-    // 2. Deduplication check: check if this purchaseToken has already been applied and completed
-    const existingOrder = await Order.findOne({
-      parentUserId,
-      providerPurchaseToken: purchaseToken,
-      status: { $in: ['completed', 'queued'] },
-    });
+    // Serialize concurrent verification calls on the exact same purchaseToken across all accounts
+    return await withRazorpayLock(`gplay:${purchaseToken}`, 30000, async () => {
+      // 2. GLOBAL Cross-Account Deduplication Check (WITHOUT parentUserId filter!)
+      // Prevents one Google Play purchaseToken from being redeemed across multiple accounts.
+      const anyAppliedOrder = await Order.findOne({
+        providerPurchaseToken: purchaseToken,
+        status: { $in: ['completed', 'queued', 'refunded'] },
+      }).sort({ createdAt: 1 });
 
-    if (existingOrder) {
-      const currentSub = await Subscription.findOne({ parentUserId });
-      return res.json({
-        success: true,
-        message: 'Google Play purchase already verified and applied.',
-        subscription: currentSub,
-        order: existingOrder,
-        isQueued: existingOrder.status === 'queued',
-        comboApplied: comboAddonIds.length > 0,
-      });
-    }
-
-    // Reuse a processing order that was recorded while this purchase was pending (if any)
-    const pendingOrder = await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken });
-
-    // 3. Verify product purchase with Google Play Developer API (purchases.products.get)
-    // In manual renewal / one-time consumable model, ALL items (plans, addons, combos) are consumable products
-    const verification = await verifyProductPurchase(productId, purchaseToken);
-    if (!verification.valid) {
-      if (pendingOrder) {
-        await Order.updateOne(
-          { _id: pendingOrder._id },
-          { $set: { status: 'failed', paymentStatus: 'failed', planStatus: 'in_active', failureReason: 'Google Play product verification failed' } }
-        );
+      if (anyAppliedOrder) {
+        if (String(anyAppliedOrder.parentUserId) !== String(parentUserId)) {
+          return res.status(403).json({
+            success: false,
+            code: 'PURCHASE_TOKEN_ALREADY_USED',
+            message: 'This Google Play purchase belongs to another account and cannot be reused.',
+          });
+        }
+        if (anyAppliedOrder.status === 'refunded') {
+          return res.status(403).json({
+            success: false,
+            code: 'PURCHASE_REFUNDED',
+            message: 'This Google Play purchase has been refunded or voided.',
+          });
+        }
+        const currentSub = await Subscription.findOne({ parentUserId });
+        return res.json({
+          success: true,
+          message: 'Google Play purchase already verified and applied.',
+          subscription: currentSub,
+          order: anyAppliedOrder,
+          isQueued: anyAppliedOrder.status === 'queued',
+          comboApplied: comboAddonIds.length > 0,
+        });
       }
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_PURCHASE_TOKEN',
-        message: 'Google Play product verification failed. Purchase is not valid or canceled.',
-      });
-    }
+
+      // Also check if another account has an active pending/processing record for this token
+      const otherPendingOrder = await Order.findOne({
+        providerPurchaseToken: purchaseToken,
+        parentUserId: { $ne: parentUserId },
+        paymentStatus: 'processing',
+        createdAt: { $gt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      }).lean();
+      if (otherPendingOrder) {
+        return res.status(403).json({
+          success: false,
+          code: 'PURCHASE_TOKEN_ALREADY_USED',
+          message: 'This Google Play purchase is already bound to another account.',
+        });
+      }
+
+      // Reuse a processing order that was recorded for this user while this purchase was pending (if any)
+      const pendingOrder = await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken });
+
+      // 3. Verify product purchase with Google Play Developer API (purchases.products.get)
+      // In manual renewal / one-time consumable model, ALL items (plans, addons, combos) are consumable products
+      const verification = await verifyProductPurchase(productId, purchaseToken);
+      if (!verification.valid) {
+        if (pendingOrder) {
+          await Order.updateOne(
+            { _id: pendingOrder._id },
+            { $set: { status: 'failed', paymentStatus: 'failed', planStatus: 'in_active', failureReason: 'Google Play product verification failed' } }
+          );
+        }
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_PURCHASE_TOKEN',
+          message: 'Google Play product verification failed. Purchase is not valid or canceled.',
+        });
+      }
+
+      // Reject already-consumed tokens that have no completed/queued order for this account
+      // (blocks replay even if another account was deleted after consuming the purchase)
+      if (verification.consumptionState === 1) {
+        if (pendingOrder) {
+          await Order.updateOne(
+            { _id: pendingOrder._id },
+            { $set: { status: 'failed', paymentStatus: 'failed', planStatus: 'in_active', failureReason: 'Purchase token already consumed' } }
+          );
+        }
+        return res.status(400).json({
+          success: false,
+          code: 'PURCHASE_ALREADY_CONSUMED',
+          message: 'This Google Play purchase has already been redeemed and consumed.',
+        });
+      }
 
     const normRegion = await resolveGoogleBillingRegion(req, region, currencyCode);
 
@@ -1167,7 +1297,15 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
         comboApplied: bundledAddons.length > 0,
       });
     }
+    });
   } catch (err: any) {
+    if (err?.code === 11000) {
+      return res.status(403).json({
+        success: false,
+        code: 'PURCHASE_TOKEN_ALREADY_USED',
+        message: 'This Google Play purchase has already been applied to an account.',
+      });
+    }
     console.error('[GooglePlay Verify] Error:', err);
     return res.status(500).json({
       success: false,
@@ -1192,9 +1330,16 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       return res.status(400).json({ success: false, message: 'productId and purchaseToken are required' });
     }
 
-    // Idempotent: if an order already exists for this token, return it
-    const existing = await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken });
+    // Global check: reject if this purchaseToken is already recorded on a different account
+    const existing = await Order.findOne({ providerPurchaseToken: purchaseToken });
     if (existing) {
+      if (String(existing.parentUserId) !== String(parentUserId)) {
+        return res.status(403).json({
+          success: false,
+          code: 'PURCHASE_TOKEN_ALREADY_USED',
+          message: 'This Google Play purchase belongs to another account.',
+        });
+      }
       return res.json({ success: true, order: existing, alreadyRecorded: true });
     }
 
@@ -1375,64 +1520,66 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       console.log(`[GooglePlay Webhook] One-time product notificationType=${notificationType}`);
 
       if (notificationType === 1) { // ONE_TIME_PRODUCT_PURCHASED
-        const existingOrder = await Order.findOne({
-          providerPurchaseToken: purchaseToken,
-          status: 'completed',
-        });
+        await withRazorpayLock(`gplay:${purchaseToken}`, 30000, async () => {
+          const existingOrder = await Order.findOne({
+            providerPurchaseToken: purchaseToken,
+            status: { $in: ['completed', 'queued', 'refunded'] },
+          });
 
-        if (!existingOrder) {
-          const verification = await verifyProductPurchase(sku, purchaseToken);
-          if (verification.valid) {
-            await consumeProductPurchase(sku, purchaseToken);
+          if (!existingOrder) {
+            const verification = await verifyProductPurchase(sku, purchaseToken);
+            if (verification.valid && verification.consumptionState !== 1) {
+              const pendingOrder = await Order.findOne({
+                $or: [
+                  { providerPurchaseToken: purchaseToken },
+                  { providerOrderId: verification.orderId },
+                ],
+              });
 
-            const pendingOrder = await Order.findOne({
-              $or: [
-                { providerPurchaseToken: purchaseToken },
-                { providerOrderId: verification.orderId },
-              ],
-            });
-
-            const parentUserId = pendingOrder?.parentUserId;
-            if (parentUserId) {
-              const mapped = mapGoogleProductIdToInternal(sku);
-              if (mapped?.type === 'addon') {
-                const addon = await AddonPlan.findOne({ addonId: mapped.internalId, isActive: true });
-                if (addon) {
-                  await applyEntitlement({
-                    parentUserId,
-                    type: addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
-                    addonId: addon.addonId,
-                    region: (pendingOrder?.metadata as any)?.region || 'OTHER_USD',
-                    platform: 'app',
-                    paymentProvider: 'google_play',
-                    providerOrderId: verification.orderId,
-                    providerPurchaseToken: purchaseToken,
-                    autoRenew: false,
-                    existingOrderId: String(pendingOrder._id),
-                  });
-                }
-              } else {
-                const planId = mapped?.internalId || sku;
-                const plan = await Plan.findOne({ planId, isActive: true });
-                if (plan) {
-                  await applyEntitlement({
-                    parentUserId,
-                    type: 'plan',
-                    planId: plan.planId,
-                    region: (pendingOrder?.metadata as any)?.region || 'OTHER_USD',
-                    platform: 'app',
-                    paymentProvider: 'google_play',
-                    providerOrderId: verification.orderId,
-                    providerPurchaseToken: purchaseToken,
-                    providerSubscriptionId: purchaseToken,
-                    autoRenew: false,
-                    existingOrderId: String(pendingOrder._id),
-                  });
+              const parentUserId = pendingOrder?.parentUserId;
+              if (parentUserId) {
+                const mapped = mapGoogleProductIdToInternal(sku);
+                if (mapped?.type === 'addon') {
+                  const addon = await AddonPlan.findOne({ addonId: mapped.internalId, isActive: true });
+                  if (addon) {
+                    await applyEntitlement({
+                      parentUserId,
+                      type: addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
+                      addonId: addon.addonId,
+                      region: (pendingOrder?.metadata as any)?.region || 'OTHER_USD',
+                      platform: 'app',
+                      paymentProvider: 'google_play',
+                      providerOrderId: verification.orderId,
+                      providerPurchaseToken: purchaseToken,
+                      autoRenew: false,
+                      existingOrderId: String(pendingOrder._id),
+                    });
+                    await consumeProductPurchase(sku, purchaseToken).catch(() => {});
+                  }
+                } else {
+                  const planId = mapped?.internalId || sku;
+                  const plan = await Plan.findOne({ planId, isActive: true });
+                  if (plan) {
+                    await applyEntitlement({
+                      parentUserId,
+                      type: 'plan',
+                      planId: plan.planId,
+                      region: (pendingOrder?.metadata as any)?.region || 'OTHER_USD',
+                      platform: 'app',
+                      paymentProvider: 'google_play',
+                      providerOrderId: verification.orderId,
+                      providerPurchaseToken: purchaseToken,
+                      providerSubscriptionId: purchaseToken,
+                      autoRenew: false,
+                      existingOrderId: String(pendingOrder._id),
+                    });
+                    await consumeProductPurchase(sku, purchaseToken).catch(() => {});
+                  }
                 }
               }
             }
           }
-        }
+        });
       } else if (notificationType === 2) { // ONE_TIME_PRODUCT_CANCELED
         await Order.updateMany(
           { providerPurchaseToken: purchaseToken },

@@ -3,13 +3,21 @@ import { Order, IOrder } from '../models/Order';
 import { Subscription } from '../models/Subscription';
 import { getRedisClient } from './cache.service';
 import { applyEntitlement } from './entitlement.service';
-import { fetchRazorpayOrderPayments, refundRazorpayPayment } from './razorpay.service';
+import { fetchRazorpayOrderPayments, fetchRazorpayPayment, refundRazorpayPayment } from './razorpay.service';
 
 export class EntitlementAutoRefundedError extends Error {
   public readonly code = 'ENTITLEMENT_FAILED_REFUNDED';
   constructor(message: string) {
     super(message);
     this.name = 'EntitlementAutoRefundedError';
+  }
+}
+
+export class PaymentMismatchError extends Error {
+  public readonly code = 'PAYMENT_MISMATCH';
+  constructor(message: string) {
+    super(message);
+    this.name = 'PaymentMismatchError';
   }
 }
 
@@ -80,6 +88,9 @@ export interface ResolveGrantParams {
   parentUserIdHint?: string;
   internalOrderIdHint?: string;
   platform?: 'web' | 'app';
+  paymentAmountSmallestUnit?: number;
+  paymentCurrency?: string;
+  verifyPaymentViaGateway?: boolean;
 }
 
 export interface ResolveGrantResult {
@@ -107,6 +118,9 @@ export async function resolveAndGrantRazorpayOrderGroup(
     parentUserIdHint,
     internalOrderIdHint,
     platform = 'web',
+    paymentAmountSmallestUnit,
+    paymentCurrency,
+    verifyPaymentViaGateway = false,
   } = params;
 
   return withRazorpayLock(`order:${providerOrderId}`, 30000, async () => {
@@ -158,11 +172,44 @@ export async function resolveAndGrantRazorpayOrderGroup(
     const now = new Date();
     const region = (primaryOrder.metadata as any)?.region || 'OTHER_USD';
 
+    // Strict Amount, Currency & Order-Ownership verification before granting entitlement
+    let verifiedPayAmt = paymentAmountSmallestUnit;
+    let verifiedPayCurr = paymentCurrency;
+    let resolvedPayMethod = paymentMethod;
+
+    if (paymentId && verifyPaymentViaGateway) {
+      const rzpPay = await fetchRazorpayPayment(paymentId);
+      if (rzpPay) {
+        if (rzpPay.order_id && providerOrderId && rzpPay.order_id !== providerOrderId) {
+          throw new PaymentMismatchError('Gateway payment order ID does not match requested order.');
+        }
+        if (rzpPay.status === 'failed' || rzpPay.status === 'refunded') {
+          throw new PaymentMismatchError(`Gateway payment is in invalid state: ${rzpPay.status}`);
+        }
+        if (typeof rzpPay.amount === 'number') verifiedPayAmt = rzpPay.amount;
+        if (typeof rzpPay.currency === 'string') verifiedPayCurr = rzpPay.currency;
+        if (!resolvedPayMethod && typeof rzpPay.method === 'string') resolvedPayMethod = rzpPay.method;
+      }
+    }
+
+    const expectedRzpAmount = Number((primaryOrder.metadata as any)?.rzpAmount || 0);
+    const expectedRzpCurrency = primaryOrder.currency === '₹' ? 'INR' : 'USD';
+    if (expectedRzpAmount > 0 && typeof verifiedPayAmt === 'number' && verifiedPayAmt !== expectedRzpAmount) {
+      throw new PaymentMismatchError(
+        `Paid amount (${verifiedPayAmt}) does not match expected order amount (${expectedRzpAmount}).`
+      );
+    }
+    if (verifiedPayCurr && String(verifiedPayCurr).toUpperCase() !== expectedRzpCurrency) {
+      throw new PaymentMismatchError(
+        `Paid currency (${verifiedPayCurr}) does not match expected order currency (${expectedRzpCurrency}).`
+      );
+    }
+
     // Mark un-finalized orders as processing with payment reference before applying entitlement
     for (const o of allOrders) {
       if (o.status !== 'completed' && o.status !== 'queued' && o.status !== 'refunded') {
         if (paymentId && !o.providerPaymentId) o.providerPaymentId = paymentId;
-        if (paymentMethod && !o.paymentMethod) o.paymentMethod = paymentMethod;
+        if (resolvedPayMethod && !o.paymentMethod) o.paymentMethod = resolvedPayMethod;
         if (o._id.toString() === primaryOrder._id.toString()) {
           o.status = 'processing';
         }
@@ -227,7 +274,7 @@ export async function resolveAndGrantRazorpayOrderGroup(
             planStatus: planStatusVal,
             activatedAt: now,
             ...(paymentId ? { providerPaymentId: paymentId } : {}),
-            ...(paymentMethod ? { paymentMethod } : {}),
+            ...(resolvedPayMethod ? { paymentMethod: resolvedPayMethod } : {}),
             ...(activatesOnVal ? { activatesOn: activatesOnVal } : {}),
           },
         }).catch(() => {});
@@ -236,7 +283,7 @@ export async function resolveAndGrantRazorpayOrderGroup(
       (result.order as any).planStatus = planStatusVal;
       (result.order as any).activatedAt = now;
       if (paymentId) (result.order as any).providerPaymentId = paymentId;
-      if (paymentMethod) (result.order as any).paymentMethod = paymentMethod;
+      if (resolvedPayMethod) (result.order as any).paymentMethod = resolvedPayMethod;
       if (activatesOnVal) (result.order as any).activatesOn = activatesOnVal;
 
       let latestSubscription: any = result.subscription;
@@ -250,7 +297,7 @@ export async function resolveAndGrantRazorpayOrderGroup(
             addonOrd.paymentStatus = 'paid';
             addonOrd.planStatus = 'pending_to_active';
             if (paymentId) addonOrd.providerPaymentId = paymentId;
-            if (paymentMethod) addonOrd.paymentMethod = paymentMethod;
+            if (resolvedPayMethod) addonOrd.paymentMethod = resolvedPayMethod;
             addonOrd.activatedAt = now;
             if (activatesOnVal) (addonOrd as any).activatesOn = activatesOnVal;
             if ((result.order as any)?.validityStart) {
@@ -283,7 +330,7 @@ export async function resolveAndGrantRazorpayOrderGroup(
               addonOrd.planStatus = 'active';
               addonOrd.activatedAt = now;
               if (paymentId) addonOrd.providerPaymentId = paymentId;
-              if (paymentMethod) addonOrd.paymentMethod = paymentMethod;
+              if (resolvedPayMethod) addonOrd.paymentMethod = resolvedPayMethod;
               await addonOrd.save().catch(() => {});
             } catch (aErr: any) {
               console.error('[RazorpayEntitlement] Linked addon apply failed:', aErr?.message);
@@ -423,6 +470,8 @@ export async function syncRazorpayOrderPaymentStatus(params: {
       providerOrderId,
       paymentId: captured.id,
       paymentMethod: captured.method,
+      paymentAmountSmallestUnit: typeof captured.amount === 'number' ? captured.amount : undefined,
+      paymentCurrency: typeof captured.currency === 'string' ? captured.currency : undefined,
       parentUserIdHint: primaryOrder.parentUserId,
       platform: 'web',
     });

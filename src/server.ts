@@ -11,6 +11,7 @@ import { migrateYoutubeAppBlockToAppRule } from './migrations/youtubeAppBlockToA
 import { runPlanI18nMigration } from './services/PlanMigrationService';
 import { backfillTrialLedgerNormalizedEmail } from './migrations/backfillTrialLedger';
 import { TrialLedger } from './models/TrialLedger';
+import { Order } from './models/Order';
 import apiRoutes from './routes/api.routes';
 import { setupWebRtcSignaling } from './signaling/webrtc.signaling';
 
@@ -124,6 +125,11 @@ const startServer = async () => {
     await TrialLedger.syncIndexes();
   } catch (indexErr: any) {
     console.warn('[TrialLedger-Index-Sync] Warning syncing indexes:', indexErr?.message);
+  }
+  try {
+    await Order.syncIndexes();
+  } catch (orderIndexErr: any) {
+    console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
   }
   initIngestQueue();
   await initSubscriptionQueue();

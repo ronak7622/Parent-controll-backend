@@ -105,6 +105,17 @@ OrderSchema.index({ parentUserId: 1, status: 1, createdAt: -1 });
 OrderSchema.index({ paymentStatus: 1, reconcileBy: 1 });
 OrderSchema.index({ providerOrderId: 1 }, { sparse: true });
 OrderSchema.index({ providerPaymentId: 1 }, { sparse: true });
+OrderSchema.index({ providerPurchaseToken: 1 }, { sparse: true });
+OrderSchema.index(
+  { providerPurchaseToken: 1, type: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      providerPurchaseToken: { $type: 'string' },
+      status: { $in: ['completed', 'queued', 'refunded'] },
+    },
+  }
+);
 OrderSchema.index({ parentUserId: 1, paymentProvider: 1, paymentStatus: 1, createdAt: -1 });
 
 export const Order = mongoose.model<IOrder>('Order', OrderSchema);

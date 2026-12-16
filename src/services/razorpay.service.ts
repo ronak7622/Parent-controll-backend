@@ -266,3 +266,16 @@ export async function fetchRazorpayOrderPayments(orderId: string): Promise<any[]
   }
 }
 
+/**
+ * Fetches a single Razorpay payment entity by paymentId (used for strict amount/currency/order verification).
+ */
+export async function fetchRazorpayPayment(paymentId: string): Promise<any | null> {
+  const rzp = getRazorpayClient();
+  if (!rzp || !paymentId) return null;
+  try {
+    return await rzp.payments.fetch(paymentId);
+  } catch (e) {
+    return null;
+  }
+}
+
