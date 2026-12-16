@@ -577,7 +577,9 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
       if (po.status !== 'completed' && po.status !== 'queued') continue;
 
       const refs = new Set(
-        [po.txnId, po.providerOrderId, po.providerPaymentId].filter(Boolean) as string[]
+        [po.txnId, po.providerOrderId, po.providerPaymentId, po.providerPurchaseToken].filter(
+          Boolean
+        ) as string[]
       );
 
       // 1. Queued advance plan matches this refunded order

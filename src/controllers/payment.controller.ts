@@ -1480,37 +1480,54 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       }
 
       if (Object.keys(filter).length > 0) {
-        // Mark matching orders as refunded
-        await Order.updateMany(filter, { $set: { status: 'refunded', paymentStatus: 'refunded', planStatus: 'in_active', refundInfo: { at: new Date(), reason: 'Google Play refund/void' } } });
-
-        // Revoke active or queued subscription if linked
-        const sub = await Subscription.findOne({
-          $or: [
-            ...(purchaseToken ? [{ providerRef: purchaseToken }, { providerPurchaseToken: purchaseToken }] : []),
-            ...(orderId ? [{ providerOrderId: orderId }] : []),
-          ],
-        });
-
-        if (sub) {
-          // If queued plan matches, remove queued plan
-          if (sub.queuedPlan && ((sub.queuedPlan as any).txnId?.includes(orderId || purchaseToken) || (sub.queuedPlan as any).providerPurchaseToken === purchaseToken)) {
-            await Subscription.updateOne(
-              { _id: sub._id },
-              { $unset: { queuedPlan: 1 }, $set: { lastPaymentSyncAt: new Date() } }
-            );
-          } else if (sub.status === 'active' || sub.status === 'grace') {
-            await Subscription.updateOne(
-              { _id: sub._id },
-              {
-                $set: {
-                  status: 'expired',
-                  autoRenew: false,
-                  lastPaymentSyncAt: new Date(),
-                },
+        const lockKey = purchaseToken ? `gplay:${purchaseToken}` : `gplay:order:${orderId}`;
+        await withRazorpayLock(lockKey, 30000, async () => {
+          const matchingOrders = await Order.find(filter);
+          if (matchingOrders.length > 0) {
+            await revokeRazorpayOrderEntitlement(matchingOrders);
+          } else {
+            // Fallback for legacy records without Order rows
+            const sub = await Subscription.findOne({
+              $or: [
+                ...(purchaseToken ? [{ providerRef: purchaseToken }, { providerPurchaseToken: purchaseToken }] : []),
+                ...(orderId ? [{ providerOrderId: orderId }] : []),
+              ],
+            });
+            if (sub) {
+              if (sub.queuedPlan && ((sub.queuedPlan as any).txnId?.includes(orderId || purchaseToken) || (sub.queuedPlan as any).providerPurchaseToken === purchaseToken)) {
+                await Subscription.updateOne(
+                  { _id: sub._id },
+                  { $unset: { queuedPlan: 1 }, $set: { lastPaymentSyncAt: new Date() } }
+                );
+              } else if (sub.status === 'active' || sub.status === 'grace') {
+                await Subscription.updateOne(
+                  { _id: sub._id },
+                  {
+                    $set: {
+                      status: 'expired',
+                      autoRenew: false,
+                      lastPaymentSyncAt: new Date(),
+                    },
+                  }
+                );
               }
-            );
+            }
           }
-        }
+
+          await Order.updateMany(filter, {
+            $set: {
+              status: 'refunded',
+              paymentStatus: 'refunded',
+              planStatus: 'in_active',
+              refundInfo: {
+                at: new Date(),
+                completedAt: new Date(),
+                status: 'processed',
+                reason: 'Google Play refund/void',
+              },
+            },
+          });
+        });
       }
     }
 
@@ -1580,10 +1597,21 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
             }
           }
         });
-      } else if (notificationType === 2) { // ONE_TIME_PRODUCT_CANCELED
+      } else if (notificationType === 2) { // ONE_TIME_PRODUCT_CANCELED (pending purchase cancelled before completion)
         await Order.updateMany(
-          { providerPurchaseToken: purchaseToken },
-          { $set: { status: 'refunded', paymentStatus: 'refunded', planStatus: 'in_active', refundInfo: { at: new Date(), reason: 'Google Play refund/void' } } }
+          {
+            providerPurchaseToken: purchaseToken,
+            status: { $nin: ['completed', 'queued', 'refunded'] },
+          },
+          {
+            $set: {
+              status: 'cancelled',
+              paymentStatus: 'cancelled',
+              planStatus: 'in_active',
+              failedAt: new Date(),
+              failureReason: 'Google Play pending purchase was cancelled before completion.',
+            },
+          }
         );
       }
     }
