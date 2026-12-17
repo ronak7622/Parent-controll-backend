@@ -1040,10 +1040,14 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
 
     const subscription = await Subscription.findOne({ parentUserId });
     const now = new Date();
-    if (!subscription || subscription.status !== 'active' || !subscription.isTrial || subscription.expireAt <= now) {
+    const isCurrentlyTrial = Boolean(
+      subscription?.isTrial ||
+      String(subscription?.planSnapshot?.type || '').toLowerCase() === 'trial'
+    );
+    if (!subscription || subscription.status !== 'active' || !isCurrentlyTrial || subscription.expireAt <= now) {
       return res.status(400).json({
         success: false,
-        message: 'Immediate activation is only available while on an active Free Trial.',
+        message: 'Immediate activation is only available while on an active Trial plan.',
       });
     }
 
