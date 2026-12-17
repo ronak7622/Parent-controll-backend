@@ -5,7 +5,8 @@ import rateLimit from 'express-rate-limit';
 import { User } from '../models/User';
 import { config } from '../config/env';
 import { connectDatabase } from '../config/database';
-import { verifyFirebaseToken, normalizeProvider } from '../services/firebaseAuth.service';
+import { verifyFirebaseToken, normalizeProvider, ensureFirebaseAdminInitialized } from '../services/firebaseAuth.service';
+import admin from 'firebase-admin';
 import { isDisposableEmail, validateEmailDomainStrict } from '../utils/disposableEmail';
 import { normalizeEmail } from '../utils/normalizeEmail';
 import { cacheService } from '../services/cache.service';
@@ -415,7 +416,7 @@ export const logout = async (req: any, res: Response) => {
  */
 export const validateEmailAddress = async (req: Request, res: Response) => {
   try {
-    const { email } = req.body || {};
+    const { email, forReset } = req.body || {};
     if (!email || typeof email !== 'string') {
       return res.status(400).json({ valid: false, message: 'Please enter a valid email address.' });
     }
@@ -426,6 +427,44 @@ export const validateEmailAddress = async (req: Request, res: Response) => {
         message: result.reason || 'Disposable or temporary email addresses are not allowed. Please use a valid personal email.',
       });
     }
+
+    if (forReset === true) {
+      const cleanEmail = email.trim().toLowerCase();
+      const normEmail = normalizeEmail(cleanEmail);
+      let isRegistered = false;
+
+      const existingUser = await User.findOne({
+        $or: [
+          { email: cleanEmail },
+          ...(normEmail ? [{ normalizedEmail: normEmail }] : []),
+        ],
+      })
+        .select('_id')
+        .lean();
+
+      if (existingUser) {
+        isRegistered = true;
+      } else if (ensureFirebaseAdminInitialized() && admin.apps.length > 0) {
+        try {
+          await admin.auth().getUserByEmail(cleanEmail);
+          isRegistered = true;
+        } catch (fbErr: any) {
+          if (fbErr?.code !== 'auth/user-not-found') {
+            console.warn('[ValidateEmail] Firebase lookup error:', fbErr?.message);
+          }
+        }
+      }
+
+      if (!isRegistered) {
+        return res.status(404).json({
+          valid: false,
+          registered: false,
+          message: 'No account found with this email address. Please sign up first.',
+        });
+      }
+      return res.json({ valid: true, registered: true });
+    }
+
     return res.json({ valid: true });
   } catch (err: any) {
     return res.json({ valid: true });
