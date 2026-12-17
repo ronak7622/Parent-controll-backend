@@ -1642,6 +1642,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       const latestRefunded = await Order.findOne({
         parentUserId,
         status: 'refunded',
+        'metadata.parentTxnId': { $exists: false },
         updatedAt: { $gte: thirtyDaysAgo },
       })
         .sort({ updatedAt: -1 })
@@ -1698,6 +1699,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         parentUserId,
         status: { $in: ['failed', 'cancelled'] },
         type: { $in: ['plan', 'trial'] },
+        'metadata.parentTxnId': { $exists: false },
         $or: [
           { reconcileBy: { $exists: true, $ne: null } },
           { txnId: /^txn_gplay_pending_/ },
