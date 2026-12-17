@@ -1079,28 +1079,7 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       });
     }
 
-    subscription.status = 'active';
-    subscription.isTrial = false;
-    subscription.planSnapshot = q.planSnapshot;
-    subscription.startAt = now;
-    subscription.expireAt = newExpireAt;
-    subscription.graceEndsAt = newGraceEndsAt;
-    subscription.txnId = newTxnId;
-    subscription.addonStorageBytes = Number(q.storageAddon?.storageBytes || 0);
-    if (q.storageAddon?.addonId) {
-      subscription.lastPurchasedStorageAddonId = q.storageAddon.addonId;
-    }
-    const addedLiveMins = Number(q.liveAddon?.liveMinutes || 0);
-    subscription.addonLiveMinutesPool = addedLiveMins;
-    subscription.addonLiveSecondsPool = addedLiveMins * 60;
-    if (q.liveAddon?.addonId) {
-      subscription.lastPurchasedLiveAddonId = q.liveAddon.addonId;
-    }
-    subscription.queuedPlan = undefined;
-    subscription.lastPaymentSyncAt = now;
-    await subscription.save();
-
-    // Update queued orders -> completed & active with new validity dates
+    // Find queued orders first so we also know the exact paymentProvider & providerRef
     const escapedTxn = newTxnId ? String(newTxnId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
     const queuedOrders = await Order.find({
       parentUserId,
@@ -1110,11 +1089,60 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
         ...(escapedTxn ? [{ txnId: new RegExp(`^${escapedTxn}_`) }] : []),
       ],
     });
+    const mainQueuedOrder = queuedOrders.find((o) => o.txnId === newTxnId) || queuedOrders[0];
+    const resolvedProvider: 'razorpay' | 'google_play' | 'trial' | 'none' =
+      (mainQueuedOrder as any)?.paymentProvider ||
+      (String(newTxnId || '').startsWith('txn_rzp_') ? 'razorpay' : 'google_play');
+    const resolvedProviderRef =
+      mainQueuedOrder?.providerOrderId ||
+      mainQueuedOrder?.providerPaymentId ||
+      mainQueuedOrder?.providerPurchaseToken ||
+      subscription.providerRef;
+
+    subscription.status = 'active';
+    subscription.isTrial = false;
+    subscription.planSnapshot = q.planSnapshot;
+    subscription.startAt = now;
+    subscription.expireAt = newExpireAt;
+    subscription.graceEndsAt = newGraceEndsAt;
+    subscription.txnId = newTxnId;
+    subscription.region = q.region || subscription.region;
+    subscription.paymentProvider = resolvedProvider;
+    if (resolvedProviderRef) {
+      subscription.providerRef = resolvedProviderRef;
+    }
+    subscription.planLiveMinutesUsed = 0;
+    subscription.planLiveSecondsUsed = 0;
+    subscription.addonStorageBytes = Number(q.storageAddon?.storageBytes || 0);
+    if (q.storageAddon?.addonId) {
+      subscription.lastPurchasedStorageAddonId = q.storageAddon.addonId;
+    } else {
+      subscription.lastPurchasedStorageAddonId = undefined;
+    }
+    const addedLiveMins = Number(q.liveAddon?.liveMinutes || 0);
+    subscription.addonLiveMinutesPool = addedLiveMins;
+    subscription.addonLiveSecondsPool = addedLiveMins * 60;
+    if (q.liveAddon?.addonId) {
+      subscription.lastPurchasedLiveAddonId = q.liveAddon.addonId;
+    } else {
+      subscription.lastPurchasedLiveAddonId = undefined;
+    }
+    subscription.autoRenew = false;
+    subscription.liveTotalLimitNotified = false;
+    subscription.addonLiveExhaustedNotified = false;
+    subscription.lastExpireWarnNotificationAt = undefined;
+    subscription.lastStorageWarnNotificationAt = undefined;
+    subscription.set('queuedPlan', undefined);
+    subscription.lastPaymentSyncAt = now;
+    await subscription.save();
+    await Subscription.updateOne({ _id: subscription._id }, { $unset: { queuedPlan: 1 } }).catch(() => {});
+
     for (const qo of queuedOrders) {
       qo.status = 'completed';
       (qo as any).paymentStatus = 'paid';
       (qo as any).planStatus = 'active';
       (qo as any).activatedAt = now;
+      (qo as any).activatesOn = undefined;
       qo.validityStart = now;
       qo.validityEnd = newExpireAt;
       if (qo.planLabel) {
@@ -1126,11 +1154,14 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       await qo.save().catch(() => {});
     }
 
-    // End the old trial order's validity at `now`
+    // End the old trial order's validity at `now` and mark it expired
     if (oldTrialTxnId) {
-      await Order.updateOne(
-        { parentUserId, txnId: oldTrialTxnId },
-        { $set: { validityEnd: now } }
+      await Order.updateMany(
+        {
+          parentUserId,
+          $or: [{ txnId: oldTrialTxnId }, { 'metadata.parentTxnId': oldTrialTxnId }],
+        },
+        { $set: { validityEnd: now, planStatus: 'expired' } }
       ).catch(() => {});
     }
 
