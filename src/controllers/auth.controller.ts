@@ -186,7 +186,7 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
       const incomingFcm = typeof req.body.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
       const parentIdStr = String(user._id);
       const prevRawFcm = previousEncFcm
-        ? (previousEncFcm.startsWith('enc_text:') ? decryptText(previousEncFcm, parentIdStr) || '' : previousEncFcm).trim()
+        ? (decryptText(previousEncFcm, parentIdStr) || '').trim()
         : '';
       if (incomingFcm) {
         user.fcmToken = encryptText(incomingFcm, parentIdStr);
@@ -373,10 +373,7 @@ export const updateParentFcmToken = async (req: any, res: Response) => {
       });
     }
     if (existing.fcmToken) {
-      const prevRaw = (existing.fcmToken.startsWith('enc_text:')
-        ? decryptText(existing.fcmToken, String(parentUserId)) || ''
-        : existing.fcmToken
-      ).trim();
+      const prevRaw = (decryptText(existing.fcmToken, String(parentUserId)) || '').trim();
       if (prevRaw && prevRaw !== cleanToken) {
         unsubscribeTokenFromTopic(prevRaw, `parent_${String(parentUserId)}`).catch(() => {});
       }

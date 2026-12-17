@@ -87,10 +87,7 @@ export const sendFcmDataCommand = async (
   payload: Record<string, string> = {},
   deviceId?: string
 ): Promise<boolean> => {
-  let effectiveToken = fcmToken;
-  if (effectiveToken && effectiveToken.startsWith('enc_text:')) {
-    effectiveToken = decryptText(effectiveToken, deviceId) || effectiveToken;
-  }
+  let effectiveToken = fcmToken ? decryptText(fcmToken, deviceId) || fcmToken : fcmToken;
   if (!isFirebaseInitialized || !effectiveToken) {
     console.log(`[FCM-MOCK] Command '${commandType}' triggered for token: ${effectiveToken?.substring(0, 10)}...`);
     return false;
@@ -172,9 +169,7 @@ const clearParentUnregisteredFcmToken = async (parentUserId: string, expectedRaw
   try {
     const u = await User.findById(parentUserId).select('fcmToken').lean();
     if (!u?.fcmToken) return;
-    const currentRaw = u.fcmToken.startsWith('enc_text:')
-      ? decryptText(u.fcmToken, parentUserId) || ''
-      : u.fcmToken;
+    const currentRaw = (decryptText(u.fcmToken, parentUserId) || '').trim();
     if (currentRaw === expectedRawToken) {
       await User.updateOne({ _id: parentUserId }, { $unset: { fcmToken: 1 } });
       console.log(`[FCM-PARENT-CLEAR] Cleared unregistered fcmToken for parent ${parentUserId}`);
@@ -191,10 +186,7 @@ export const unsubscribeTokenFromTopic = async (
 ): Promise<void> => {
   if (!isFirebaseInitialized || !fcmToken || !topic) return;
   try {
-    const cleanToken = (fcmToken.startsWith('enc_text:')
-      ? decryptText(fcmToken, decryptSalt) || ''
-      : fcmToken
-    ).trim();
+    const cleanToken = (decryptText(fcmToken, decryptSalt) || '').trim();
     if (cleanToken.length < 20) return;
     await admin.messaging().unsubscribeFromTopic([cleanToken], topic);
     console.log(`[FCM-UNSUB] Unsubscribed stale token ${cleanToken.substring(0, 10)}... from topic '${topic}'`);
@@ -218,10 +210,7 @@ const resolveActiveParentFcmTarget = async (
     if (!u.fcmToken) {
       return null;
     }
-    const rawToken = (u.fcmToken.startsWith('enc_text:')
-      ? decryptText(u.fcmToken, parentUserId) || ''
-      : u.fcmToken
-    ).trim();
+    const rawToken = (decryptText(u.fcmToken, parentUserId) || '').trim();
     if (rawToken.length < 20) {
       return null;
     }
