@@ -8,7 +8,7 @@ import { LiveUsage } from '../models/LiveUsage';
 import { LiveUsageService } from './LiveUsageService';
 import { StorageAccountingService } from './StorageAccountingService';
 import { StorageDeleteService } from './StorageDeleteService';
-import { sendFcmDataCommand } from './fcm.service';
+import { sendFcmDataCommand, sendFcmTopicNotification } from './fcm.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
 
 export interface ApplyEntitlementParams {
@@ -178,6 +178,71 @@ export async function buildPlanSnapshot(
   };
 
   return { planSnapshot, durationMs, durationDays, graceMs, graceDays, price, currency };
+}
+
+function formatNotifDate(dt: Date): string {
+  try {
+    return dt.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'Asia/Kolkata',
+    });
+  } catch (_) {
+    return dt.toISOString();
+  }
+}
+
+export async function sendPlanPurchaseNotification(params: {
+  parentUserId: string;
+  kind: 'trial' | 'active' | 'queued';
+  planName: string;
+  priceFormatted: string;
+  activeDate: Date;
+  expiryDate: Date;
+}): Promise<void> {
+  try {
+    const { parentUserId, kind, planName, priceFormatted, activeDate, expiryDate } = params;
+    const activeStr = formatNotifDate(activeDate);
+    const expiryStr = formatNotifDate(expiryDate);
+
+    let title: string;
+    let body: string;
+
+    if (kind === 'trial') {
+      title = '✨ Free Trial Activated! Welcome to ChildProtect';
+      body =
+        `Plan: ${planName} (Free)\n` +
+        `Active From: ${activeStr}\n` +
+        `Valid Till: ${expiryStr}\n` +
+        `All safety & monitoring features are ready to use!`;
+    } else if (kind === 'queued') {
+      title = `⏳ Advance Plan Reserved: ${planName}`;
+      body =
+        `Plan: ${planName} · Paid: ${priceFormatted}\n` +
+        `Activates On: ${activeStr}\n` +
+        `Valid Till: ${expiryStr}\n` +
+        `Your plan will start automatically once your current plan ends.`;
+    } else {
+      title = `🎉 Protection Active! Enjoy ${planName}`;
+      body =
+        `Plan: ${planName} · Paid: ${priceFormatted}\n` +
+        `Active From: ${activeStr}\n` +
+        `Valid Till: ${expiryStr}\n` +
+        `Thank you! All monitoring & safety features are unlocked.`;
+    }
+
+    await sendFcmTopicNotification(`parent_${parentUserId}`, title, body, {
+      type: 'plan_purchased',
+      kind,
+      planName,
+    });
+  } catch (err: any) {
+    console.warn('[PlanNotification] Warning sending purchase notification:', err?.message);
+  }
 }
 
 /**
@@ -506,6 +571,20 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
         metadata: { region, queued: true } });
     }
 
+    const queuedValidityEnd = new Date(currentSub.expireAt.getTime() + durationMs);
+    const comboTotalPrice =
+      price +
+      Number(params.queuedStorageAddon?.price || 0) +
+      Number(params.queuedLiveAddon?.price || 0);
+    sendPlanPurchaseNotification({
+      parentUserId,
+      kind: 'queued',
+      planName: plan.name,
+      priceFormatted: `${currency}${comboTotalPrice}`,
+      activeDate: currentSub.expireAt,
+      expiryDate: queuedValidityEnd,
+    }).catch(() => {});
+
     return { subscription: updatedSub, order, isQueued: true };
   }
 
@@ -601,6 +680,15 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
 
   // Dual-path RESUME signal to child devices
   await sendResumeSignal(parentUserId, expireAt, graceEndsAt);
+
+  sendPlanPurchaseNotification({
+    parentUserId,
+    kind: 'active',
+    planName: plan.name,
+    priceFormatted: `${currency}${price}`,
+    activeDate: startAt,
+    expiryDate: expireAt,
+  }).catch(() => {});
 
   return { subscription: updatedSub, order, isQueued: false };
 }

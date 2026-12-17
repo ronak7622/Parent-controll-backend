@@ -37,6 +37,7 @@ import {
   purchaseAddon,
   activateTrial,
   getSubscriptionStatus,
+  activateQueuedPlanNow,
   getAutoDeleteConfig,
   updateAutoDeleteConfig,
   getPurchaseHistory,
@@ -255,6 +256,7 @@ router.post('/subscribe', authenticateJwt, subscribe);
 router.post('/trial/activate', authenticateJwt, activateTrial);
 router.post('/purchase-addon', authenticateJwt, purchaseAddon);
 router.get('/subscription/status', authenticateJwt, getSubscriptionStatus);
+router.post('/subscription/activate-queued-now', authenticateJwt, activateQueuedPlanNow);
 router.get('/subscription/history', authenticateJwt, getPurchaseHistory);
 router.get('/storage/auto-delete', authenticateJwt, getAutoDeleteConfig);
 router.post('/storage/auto-delete', authenticateJwt, updateAutoDeleteConfig);

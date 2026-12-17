@@ -29,7 +29,7 @@ import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { cacheService } from '../services/cache.service';
 import { toMs, DurationUnit } from '../utils/duration';
 import { resolveBillingRegion } from '../utils/geoRegion';
-import { resolvePlanLocalizedFields } from '../services/entitlement.service';
+import { resolvePlanLocalizedFields, sendPlanPurchaseNotification, sendResumeSignal } from '../services/entitlement.service';
 // plansI18n imported ONLY for seeding/migration – NOT used in request response path
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
 import { SUPPORTED_LANG_CODES, normalizeLangCode } from '../utils/lang';
@@ -999,6 +999,15 @@ export const activateTrial = async (req: Request, res: Response) => {
       metadata: { isTrial: true },
     });
 
+    sendPlanPurchaseNotification({
+      parentUserId,
+      kind: 'trial',
+      planName: dbTrialPlan?.name || 'Free Trial',
+      priceFormatted: 'Free',
+      activeDate: startAt,
+      expiryDate: expireAt,
+    }).catch(() => {});
+
     return res.json({ success: true, subscription });
   } catch (err: any) {
     if (err?.code === 11000 || err?.message?.includes('E11000') || err?.name === 'MongoServerError') {
@@ -1017,6 +1026,131 @@ export const purchaseAddon = async (_req: Request, res: Response) => {
     code: 'ENDPOINT_DEPRECATED',
     message: 'Direct unverified add-on purchase is no longer permitted. Please use /payment/razorpay/* (web) or /payment/google/* (app).',
   });
+};
+
+/**
+ * Allows a user currently on an active Free Trial who has an Advance Queued Paid Plan
+ * to activate that queued paid plan immediately (ending the trial early).
+ * Strictly blocked if the user's current plan is already a paid plan.
+ */
+export const activateQueuedPlanNow = async (req: Request, res: Response) => {
+  try {
+    const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
+    if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+    const subscription = await Subscription.findOne({ parentUserId });
+    const now = new Date();
+    if (!subscription || subscription.status !== 'active' || !subscription.isTrial || subscription.expireAt <= now) {
+      return res.status(400).json({
+        success: false,
+        message: 'Immediate activation is only available while on an active Free Trial.',
+      });
+    }
+
+    const q = (subscription as any).queuedPlan;
+    if (!q || !q.planSnapshot) {
+      return res.status(400).json({
+        success: false,
+        message: 'No queued paid plan found to activate.',
+      });
+    }
+
+    const options = await ConfigService.getMergedOptions();
+    const backupHours = options.storageBackupAfterExpirPlan || (options.graceDays ? options.graceDays * 24 : 72);
+    const durationMs = Number(q.durationMs || (Number(q.durationDays || 30) * 24 * 60 * 60 * 1000));
+    const graceMs = Number(q.planSnapshot.graceDays || Math.ceil(backupHours / 24)) * 24 * 60 * 60 * 1000;
+    const newExpireAt = new Date(now.getTime() + durationMs);
+    const newGraceEndsAt = new Date(newExpireAt.getTime() + graceMs);
+
+    const oldTrialTxnId = subscription.txnId;
+    const newTxnId = q.txnId;
+
+    // Storage downgrade check against new plan + queued storage addon
+    const newAllowedBytes = Number(q.planSnapshot.storageBytes || 10737418240) + Number(q.storageAddon?.storageBytes || 0);
+    const currentUsage = await StorageAccountingService.getStorageUsage(parentUserId);
+    const currentUsedBytes = currentUsage?.totalBytes || 0;
+    if (newAllowedBytes < currentUsedBytes && q.allowStorageTrim !== true) {
+      await StorageDeleteService.trimOldestExcessStorage(parentUserId, newAllowedBytes).catch((err: any) => {
+        console.error('[ActivateQueuedNow] Trim error:', err);
+      });
+    }
+
+    subscription.status = 'active';
+    subscription.isTrial = false;
+    subscription.planSnapshot = q.planSnapshot;
+    subscription.startAt = now;
+    subscription.expireAt = newExpireAt;
+    subscription.graceEndsAt = newGraceEndsAt;
+    subscription.txnId = newTxnId;
+    subscription.addonStorageBytes = Number(q.storageAddon?.storageBytes || 0);
+    if (q.storageAddon?.addonId) {
+      subscription.lastPurchasedStorageAddonId = q.storageAddon.addonId;
+    }
+    const addedLiveMins = Number(q.liveAddon?.liveMinutes || 0);
+    subscription.addonLiveMinutesPool = addedLiveMins;
+    subscription.addonLiveSecondsPool = addedLiveMins * 60;
+    if (q.liveAddon?.addonId) {
+      subscription.lastPurchasedLiveAddonId = q.liveAddon.addonId;
+    }
+    subscription.queuedPlan = undefined;
+    subscription.lastPaymentSyncAt = now;
+    await subscription.save();
+
+    // Update queued orders -> completed & active with new validity dates
+    const escapedTxn = newTxnId ? String(newTxnId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+    const queuedOrders = await Order.find({
+      parentUserId,
+      $or: [
+        { txnId: newTxnId },
+        { 'metadata.parentTxnId': newTxnId },
+        ...(escapedTxn ? [{ txnId: new RegExp(`^${escapedTxn}_`) }] : []),
+      ],
+    });
+    for (const qo of queuedOrders) {
+      qo.status = 'completed';
+      (qo as any).paymentStatus = 'paid';
+      (qo as any).planStatus = 'active';
+      (qo as any).activatedAt = now;
+      qo.validityStart = now;
+      qo.validityEnd = newExpireAt;
+      if (qo.planLabel) {
+        qo.planLabel = qo.planLabel.replace(/\s*\(Advance Queued\)\s*/gi, '').trim();
+      }
+      if (qo.metadata && typeof qo.metadata === 'object') {
+        qo.metadata = { ...qo.metadata, queued: false, activatedEarlyFromTrial: true };
+      }
+      await qo.save().catch(() => {});
+    }
+
+    // End the old trial order's validity at `now`
+    if (oldTrialTxnId) {
+      await Order.updateOne(
+        { parentUserId, txnId: oldTrialTxnId },
+        { $set: { validityEnd: now } }
+      ).catch(() => {});
+    }
+
+    await sendResumeSignal(parentUserId, newExpireAt, newGraceEndsAt);
+
+    const planCurr = q.planSnapshot.currency || '₹';
+    const totalPrice =
+      Number(q.planSnapshot.price || 0) +
+      Number(q.storageAddon?.price || 0) +
+      Number(q.liveAddon?.price || 0);
+    sendPlanPurchaseNotification({
+      parentUserId,
+      kind: 'active',
+      planName: q.planSnapshot.name || 'Protection Plan',
+      priceFormatted: `${planCurr}${totalPrice}`,
+      activeDate: now,
+      expiryDate: newExpireAt,
+    }).catch(() => {});
+
+    return res.json({ success: true, subscription });
+  } catch (err: any) {
+    console.error('[ActivateQueuedNow] Error:', err);
+    return res.status(500).json({ success: false, message: err?.message || 'Failed to activate queued plan.' });
+  }
 };
 
 export const getSubscriptionStatus = async (req: Request, res: Response) => {
@@ -1279,6 +1413,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
                 { txnId: new RegExp(`^${escapedTxnPrefix}_`) },
               ]
             : []),
+          ...(subscription.expireAt ? [{ validityEnd: subscription.expireAt }] : []),
           { createdAt: { $gte: periodStartWindow } },
         ],
       })
@@ -1291,7 +1426,10 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       new Set(activePeriodAddonOrders.map((o: any) => o.addonId).filter(Boolean))
     );
     const addonDocs = resolvedAddonIds.length > 0
-      ? await AddonPlan.find({ addonId: { $in: resolvedAddonIds } }, { addonId: 1, name: 1, nameI18n: 1 }).lean().catch(() => [] as any[])
+      ? await AddonPlan.find(
+          { addonId: { $in: resolvedAddonIds } },
+          { addonId: 1, name: 1, nameI18n: 1, storageBytes: 1, liveMinutes: 1 }
+        ).lean().catch(() => [] as any[])
       : [];
     const addonMap = new Map<string, any>(addonDocs.map((a: any) => [String(a.addonId), a]));
 
@@ -1327,22 +1465,30 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
 
     const storageAddonsSummary = activePeriodAddonOrders
       .filter((o: any) => o.type === 'storage_addon')
-      .map((o: any) => ({
-        addonId: o.addonId || '',
-        name: resolveAddonName(o, 'Storage Booster'),
-        price: Number(o.amount || 0),
-        currency: o.currency || billingCurrency,
-        purchasedAt: o.createdAt,
-      }));
+      .map((o: any) => {
+        const aDoc = o.addonId ? addonMap.get(String(o.addonId)) : null;
+        return {
+          addonId: o.addonId || '',
+          name: resolveAddonName(o, 'Storage Booster'),
+          storageBytes: Number(aDoc?.storageBytes || o.metadata?.storageBytes || 0),
+          price: Number(o.amount || 0),
+          currency: o.currency || billingCurrency,
+          purchasedAt: o.createdAt,
+        };
+      });
     const liveAddonsSummary = activePeriodAddonOrders
       .filter((o: any) => o.type === 'live_addon')
-      .map((o: any) => ({
-        addonId: o.addonId || '',
-        name: resolveAddonName(o, 'Live Minutes Booster'),
-        price: Number(o.amount || 0),
-        currency: o.currency || billingCurrency,
-        purchasedAt: o.createdAt,
-      }));
+      .map((o: any) => {
+        const aDoc = o.addonId ? addonMap.get(String(o.addonId)) : null;
+        return {
+          addonId: o.addonId || '',
+          name: resolveAddonName(o, 'Live Minutes Booster'),
+          liveMinutes: Number(aDoc?.liveMinutes || o.metadata?.liveMinutes || 0),
+          price: Number(o.amount || 0),
+          currency: o.currency || billingCurrency,
+          purchasedAt: o.createdAt,
+        };
+      });
     const storageAddonTotal = Number(storageAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0).toFixed(2));
     const liveAddonTotal = Number(liveAddonsSummary.reduce((sum: number, a: any) => sum + a.price, 0).toFixed(2));
     const billingBreakdown = {
