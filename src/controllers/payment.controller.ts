@@ -1377,6 +1377,7 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
     }
 
     const now = new Date();
+    const mainPendingTxnId = `txn_gplay_pending_${purchaseToken.substring(0, 20)}_${Date.now()}`;
     const order = await Order.create({
       parentUserId,
       type: orderType,
@@ -1387,16 +1388,49 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       currency,
       validityStart: now,
       validityEnd: now,
-      txnId: `txn_gplay_pending_${purchaseToken.substring(0, 20)}_${Date.now()}`,
+      txnId: mainPendingTxnId,
       status: 'pending',
       paymentStatus: 'processing',
       planStatus: 'processing',
       reconcileBy: new Date(now.getTime() + 15 * 60 * 1000),
       paymentProvider: 'google_play',
       providerPurchaseToken: purchaseToken,
-      autoRenew: false,
-      metadata: { region: normRegion, source: 'google_pending' },
+      metadata: {
+        region: normRegion,
+        productId,
+        ...(comboAddonIds.length > 0 ? { comboAddonIds } : {}),
+      },
     });
+
+    if (orderType === 'plan' && comboAddonIds.length > 0) {
+      const bundledDocs = await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean();
+      for (const a of bundledDocs as any[]) {
+        const aType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
+        const pSrc = a.appPriceByRegion || a.priceByRegion || {};
+        const aAmt = normRegion === 'IN_INR' ? Number(pSrc.IN_INR ?? 0) : Number(pSrc.OTHER_USD ?? pSrc.HIGH_USD ?? 0);
+        await Order.create({
+          parentUserId,
+          type: aType,
+          addonId: a.addonId,
+          planLabel: a.name,
+          amount: aAmt,
+          currency,
+          validityStart: now,
+          validityEnd: now,
+          txnId: `${mainPendingTxnId}_${a.type === 'live_minutes' ? 'live' : 'storage'}`,
+          status: 'pending',
+          paymentStatus: 'processing',
+          planStatus: 'processing',
+          reconcileBy: new Date(now.getTime() + 15 * 60 * 1000),
+          paymentProvider: 'google_play',
+          metadata: {
+            region: normRegion,
+            parentTxnId: mainPendingTxnId,
+            bundledWithPlan: true,
+          },
+        }).catch(() => {});
+      }
+    }
 
     return res.json({ success: true, order });
   } catch (err: any) {
