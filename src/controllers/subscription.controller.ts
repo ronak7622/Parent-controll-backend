@@ -1079,25 +1079,40 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       });
     }
 
-    // Find queued orders first so we also know the exact paymentProvider & providerRef
+    // Find ALL queued orders for this advance plan (handles both Google Play and Razorpay where Order.txnId may be txn_rzp_order_... while q.txnId is pay_...)
     const escapedTxn = newTxnId ? String(newTxnId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
     const queuedOrders = await Order.find({
       parentUserId,
       $or: [
-        { txnId: newTxnId },
-        { 'metadata.parentTxnId': newTxnId },
+        ...(newTxnId
+          ? [
+              { txnId: newTxnId },
+              { providerPaymentId: newTxnId },
+              { providerOrderId: newTxnId },
+              { 'metadata.parentTxnId': newTxnId },
+            ]
+          : []),
         ...(escapedTxn ? [{ txnId: new RegExp(`^${escapedTxn}_`) }] : []),
+        { status: 'queued' },
       ],
     });
-    const mainQueuedOrder = queuedOrders.find((o) => o.txnId === newTxnId) || queuedOrders[0];
+    const mainQueuedOrder =
+      queuedOrders.find((o) => o.type === 'plan') ||
+      queuedOrders.find((o) => o.txnId === newTxnId) ||
+      queuedOrders[0];
     const resolvedProvider: 'razorpay' | 'google_play' | 'trial' | 'none' =
       (mainQueuedOrder as any)?.paymentProvider ||
-      (String(newTxnId || '').startsWith('txn_rzp_') ? 'razorpay' : 'google_play');
+      (String(mainQueuedOrder?.txnId || newTxnId || '').startsWith('txn_rzp_') ||
+      String(newTxnId || '').startsWith('pay_') ||
+      String(newTxnId || '').startsWith('order_')
+        ? 'razorpay'
+        : 'google_play');
     const resolvedProviderRef =
-      mainQueuedOrder?.providerOrderId ||
       mainQueuedOrder?.providerPaymentId ||
+      mainQueuedOrder?.providerOrderId ||
       mainQueuedOrder?.providerPurchaseToken ||
       subscription.providerRef;
+    const effectiveActiveTxnId = mainQueuedOrder?.txnId || newTxnId;
 
     subscription.status = 'active';
     subscription.isTrial = false;
@@ -1105,7 +1120,7 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     subscription.startAt = now;
     subscription.expireAt = newExpireAt;
     subscription.graceEndsAt = newGraceEndsAt;
-    subscription.txnId = newTxnId;
+    subscription.txnId = effectiveActiveTxnId;
     subscription.region = q.region || subscription.region;
     subscription.paymentProvider = resolvedProvider;
     if (resolvedProviderRef) {
@@ -1426,36 +1441,62 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
     const periodStartWindow = subscription.startAt
       ? new Date(subscription.startAt.getTime() - 10000)
       : new Date(0);
-    const escapedTxnPrefix = subscription.txnId
-      ? String(subscription.txnId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      : '';
+    const subTxn = subscription.txnId ? String(subscription.txnId) : '';
+    const subRef = subscription.providerRef ? String(subscription.providerRef) : '';
 
-    const [basePlanDoc, baseOrder, activePeriodAddonOrders] = await Promise.all([
+    const [basePlanDoc, baseOrder] = await Promise.all([
       subscription.planSnapshot?.planId
         ? Plan.findOne({ planId: subscription.planSnapshot.planId }).lean().catch(() => null)
         : Promise.resolve(null),
-      subscription.txnId
-        ? Order.findOne({ parentUserId, txnId: subscription.txnId }).lean().catch(() => null)
+      subTxn || subRef
+        ? Order.findOne({
+            parentUserId,
+            type: 'plan',
+            $or: [
+              ...(subTxn
+                ? [{ txnId: subTxn }, { providerPaymentId: subTxn }, { providerOrderId: subTxn }]
+                : []),
+              ...(subRef
+                ? [
+                    { providerPaymentId: subRef },
+                    { providerOrderId: subRef },
+                    { providerPurchaseToken: subRef },
+                  ]
+                : []),
+            ],
+          })
+            .sort({ createdAt: -1 })
+            .lean()
+            .catch(() => null)
         : Promise.resolve(null),
-      Order.find({
-        parentUserId,
-        type: { $in: ['storage_addon', 'live_addon'] },
-        status: 'completed',
-        $or: [
-          ...(subscription.txnId
-            ? [
-                { 'metadata.parentTxnId': subscription.txnId },
-                { txnId: new RegExp(`^${escapedTxnPrefix}_`) },
-              ]
-            : []),
-          ...(subscription.expireAt ? [{ validityEnd: subscription.expireAt }] : []),
-          { createdAt: { $gte: periodStartWindow } },
-        ],
-      })
-        .sort({ createdAt: 1 })
-        .lean()
-        .catch(() => [] as any[]),
     ]);
+
+    const parentTxnCandidates = Array.from(
+      new Set([subTxn, (baseOrder as any)?.txnId].filter(Boolean).map(String))
+    );
+    const parentPaymentId = (baseOrder as any)?.providerPaymentId || (subRef.startsWith('pay_') ? subRef : '');
+
+    const activePeriodAddonOrders = await Order.find({
+      parentUserId,
+      type: { $in: ['storage_addon', 'live_addon'] },
+      status: 'completed',
+      $or: [
+        ...(parentTxnCandidates.length > 0
+          ? [
+              { 'metadata.parentTxnId': { $in: parentTxnCandidates } },
+              ...parentTxnCandidates.map((t) => ({
+                txnId: new RegExp(`^${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}_`),
+              })),
+            ]
+          : []),
+        ...(parentPaymentId ? [{ providerPaymentId: parentPaymentId }] : []),
+        ...(subscription.expireAt ? [{ validityEnd: subscription.expireAt }] : []),
+        { createdAt: { $gte: periodStartWindow } },
+      ],
+    })
+      .sort({ createdAt: 1 })
+      .lean()
+      .catch(() => [] as any[]);
 
     const resolvedAddonIds = Array.from(
       new Set(activePeriodAddonOrders.map((o: any) => o.addonId).filter(Boolean))

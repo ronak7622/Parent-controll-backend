@@ -88,7 +88,16 @@ export class SubscriptionJob {
           await sub.save();
           if (q.txnId) {
             await Order.updateMany(
-              { $or: [{ txnId: q.txnId }, { 'metadata.parentTxnId': q.txnId }] },
+              {
+                parentUserId: sub.parentUserId,
+                $or: [
+                  { txnId: q.txnId },
+                  { providerPaymentId: q.txnId },
+                  { providerOrderId: q.txnId },
+                  { 'metadata.parentTxnId': q.txnId },
+                  { status: 'queued' },
+                ],
+              },
               {
                 $set: {
                   status: 'completed',
@@ -98,6 +107,7 @@ export class SubscriptionJob {
                   validityStart: newStartAt,
                   validityEnd: newExpireAt,
                 },
+                $unset: { activatesOn: 1 },
               }
             ).catch(() => {});
           }
@@ -258,7 +268,16 @@ export class SubscriptionJob {
           await sub.save();
           if (q.txnId) {
             await Order.updateMany(
-              { $or: [{ txnId: q.txnId }, { 'metadata.parentTxnId': q.txnId }] },
+              {
+                parentUserId: sub.parentUserId,
+                $or: [
+                  { txnId: q.txnId },
+                  { providerPaymentId: q.txnId },
+                  { providerOrderId: q.txnId },
+                  { 'metadata.parentTxnId': q.txnId },
+                  { status: 'queued' },
+                ],
+              },
               {
                 $set: {
                   status: 'completed',
@@ -268,6 +287,7 @@ export class SubscriptionJob {
                   validityStart: newStartAt,
                   validityEnd: newExpireAt,
                 },
+                $unset: { activatesOn: 1 },
               }
             ).catch(() => {});
           }
