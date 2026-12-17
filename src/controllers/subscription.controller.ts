@@ -1635,12 +1635,132 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
     const totalLiveAddonSecondsUsed = Math.max(0, totalLiveAddonSecondsPurchased - liveRemaining.addonPoolRemainingSeconds);
     const totalLiveAddonMinutesUsed = Number((totalLiveAddonSecondsUsed / 60).toFixed(2));
 
+    // Check for any recent refunded/revoked order so app can surface an in-app notice even if push was missed
+    let recentRevokedNotice: any = null;
+    try {
+      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const latestRefunded = await Order.findOne({
+        parentUserId,
+        status: 'refunded',
+        updatedAt: { $gte: thirtyDaysAgo },
+      })
+        .sort({ updatedAt: -1 })
+        .lean() as any;
+
+      if (latestRefunded) {
+        const revokedAt = latestRefunded.refundInfo?.at || latestRefunded.updatedAt;
+        const newerPaidOrder = await Order.findOne({
+          parentUserId,
+          status: { $in: ['completed', 'queued'] },
+          createdAt: { $gt: revokedAt },
+        })
+          .select('_id')
+          .lean();
+
+        if (!newerPaidOrder) {
+          const bundledRefunded = latestRefunded.txnId
+            ? await Order.find({
+                parentUserId,
+                'metadata.parentTxnId': latestRefunded.txnId,
+              })
+                .select('type planLabel amount')
+                .lean()
+            : [];
+          const totalRefundAmt =
+            Number(latestRefunded.amount || 0) +
+            bundledRefunded.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
+          const storageAddon = bundledRefunded.find((a: any) => a.type === 'storage_addon');
+          const liveAddon = bundledRefunded.find((a: any) => a.type === 'live_addon');
+
+          recentRevokedNotice = {
+            txnId: latestRefunded.txnId,
+            orderId: latestRefunded.providerOrderId || latestRefunded.txnId,
+            planLabel: latestRefunded.planLabel || 'Protection Plan',
+            storageAddonTitle: storageAddon?.planLabel || null,
+            liveAddonTitle: liveAddon?.planLabel || null,
+            amount: totalRefundAmt,
+            currency: latestRefunded.currency || billingCurrency,
+            paymentProvider: latestRefunded.paymentProvider || 'google_play',
+            reason:
+              latestRefunded.refundInfo?.reason ||
+              'Payment was reversed or charged back by Google Play or your bank.',
+            revokedAt: new Date(revokedAt).toISOString(),
+          };
+        }
+      }
+    } catch (_) {}
+
+    // Check for any processing order that later failed/cancelled so user is notified on app open
+    let recentFailedProcessingNotice: any = null;
+    try {
+      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      const latestFailedProc = await Order.findOne({
+        parentUserId,
+        status: { $in: ['failed', 'cancelled'] },
+        type: { $in: ['plan', 'trial'] },
+        $or: [
+          { reconcileBy: { $exists: true, $ne: null } },
+          { txnId: /^txn_gplay_pending_/ },
+        ],
+        updatedAt: { $gte: sevenDaysAgo },
+      })
+        .sort({ updatedAt: -1 })
+        .lean() as any;
+
+      if (latestFailedProc) {
+        const failedTime = latestFailedProc.failedAt || latestFailedProc.updatedAt;
+        const newerPaidOrder = await Order.findOne({
+          parentUserId,
+          status: { $in: ['completed', 'queued'] },
+          createdAt: { $gt: failedTime },
+        })
+          .select('_id')
+          .lean();
+
+        if (!newerPaidOrder) {
+          const bundledFailed = latestFailedProc.txnId
+            ? await Order.find({
+                parentUserId,
+                'metadata.parentTxnId': latestFailedProc.txnId,
+              })
+                .select('type planLabel amount')
+                .lean()
+            : [];
+          const totalFailedAmt =
+            Number(latestFailedProc.amount || 0) +
+            bundledFailed.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
+          const storageAddon = bundledFailed.find((a: any) => a.type === 'storage_addon');
+          const liveAddon = bundledFailed.find((a: any) => a.type === 'live_addon');
+
+          recentFailedProcessingNotice = {
+            txnId: latestFailedProc.txnId,
+            orderId: latestFailedProc.providerOrderId || latestFailedProc.txnId,
+            planLabel: latestFailedProc.planLabel || 'Protection Plan',
+            storageAddonTitle: storageAddon?.planLabel || null,
+            liveAddonTitle: liveAddon?.planLabel || null,
+            amount: totalFailedAmt,
+            currency: latestFailedProc.currency || billingCurrency,
+            paymentProvider: latestFailedProc.paymentProvider || 'google_play',
+            status: latestFailedProc.status,
+            reason:
+              latestFailedProc.failureReason ||
+              (latestFailedProc.status === 'cancelled'
+                ? 'Pending payment was cancelled before completion.'
+                : 'Payment confirmation was declined by your bank or Google Play.'),
+            failedAt: new Date(failedTime).toISOString(),
+          };
+        }
+      }
+    } catch (_) {}
+
     return res.json({
       success: true,
       subscription: subObj,
       hasEverPurchasedPlan,
       hasQueuedPlan,
       queuedPlan: subscription.queuedPlan,
+      recentRevokedNotice,
+      recentFailedProcessingNotice,
       billingBreakdown,
       lastPurchasedStorageAddonId: subscription.lastPurchasedStorageAddonId,
       lastPurchasedLiveAddonId: subscription.lastPurchasedLiveAddonId,

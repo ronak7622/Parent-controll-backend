@@ -35,6 +35,17 @@ import {
 import { ConfigService } from '../services/ConfigService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { resolveBillingRegion } from '../utils/geoRegion';
+import { sendFcmTopicNotification } from '../services/fcm.service';
+
+const notifyParentPaymentEvent = (
+  parentUserId: string | undefined | null,
+  title: string,
+  body: string,
+  data: Record<string, string> = {}
+): void => {
+  if (!parentUserId) return;
+  sendFcmTopicNotification(`parent_${String(parentUserId)}`, title, body, data).catch(() => {});
+};
 
 function isTestCatalogItem(item: any, idField: 'planId' | 'addonId'): boolean {
   if (!item) return false;
@@ -668,6 +679,13 @@ export const failRazorpayPayment = async (req: Request, res: Response) => {
       paymentId: typeof paymentId === 'string' ? paymentId : undefined,
     });
 
+    notifyParentPaymentEvent(
+      parentUserId,
+      '❌ Payment Failed',
+      'Your recent payment could not be completed. No amount was charged — tap to retry.',
+      { type: 'PAYMENT_FAILED', route: 'purchase_history' }
+    );
+
     return res.json({ success: true, message: 'Order marked as failed' });
   } catch (err: any) {
     console.error('[Payment] Error marking Razorpay failure:', err);
@@ -907,6 +925,17 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
             'refundInfo.reason': refundReason,
           },
         });
+        if (matchingOrders.length > 0) {
+          const pOrd = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
+          const totalRef = matchingOrders.reduce((s: number, o: any) => s + Number(o.amount || 0), 0);
+          const curr = (pOrd as any)?.currency || '₹';
+          notifyParentPaymentEvent(
+            String((pOrd as any).parentUserId),
+            '⚠️ Plan Cancelled & Refunded',
+            `Your payment of ${curr}${totalRef} for ${(pOrd as any).planLabel || 'your plan'} was refunded/reversed, so monitoring from this plan has been paused. Tap to view details.`,
+            { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String((pOrd as any).txnId || '') }
+          );
+        }
       }
     }
 
@@ -1402,12 +1431,14 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       },
     });
 
+    let totalPendingAmount = amount;
     if (orderType === 'plan' && comboAddonIds.length > 0) {
       const bundledDocs = await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean();
       for (const a of bundledDocs as any[]) {
         const aType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
         const pSrc = a.appPriceByRegion || a.priceByRegion || {};
         const aAmt = normRegion === 'IN_INR' ? Number(pSrc.IN_INR ?? 0) : Number(pSrc.OTHER_USD ?? pSrc.HIGH_USD ?? 0);
+        totalPendingAmount += aAmt;
         await Order.create({
           parentUserId,
           type: aType,
@@ -1432,10 +1463,154 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       }
     }
 
+    notifyParentPaymentEvent(
+      String(parentUserId),
+      `⏳ Payment Processing: ${planLabel}`,
+      `We're confirming your ${currency}${totalPendingAmount} payment with Google Play. Your plan will activate automatically once confirmed.`,
+      { type: 'PAYMENT_PENDING', route: 'purchase_history', txnId: mainPendingTxnId }
+    );
+
     return res.json({ success: true, order });
   } catch (err: any) {
     console.error('[GooglePlay Pending] Error:', err?.message);
     return res.status(500).json({ success: false, message: err?.message || 'Failed to record pending purchase' });
+  }
+};
+
+/**
+ * POST /payment/google/failed
+ * Records a 'failed' order when a Google Play purchase fails/declines (e.g. BillingResponse.billingUnavailable),
+ * so the user sees an accurate failed attempt in Purchase History.
+ * Deduplicates rapid retries within a 10s window for 10M+ scale safety.
+ */
+export const recordGoogleFailedPurchase = async (req: Request, res: Response) => {
+  try {
+    const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
+    if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+    const { productId, errorReason, type, region, currencyCode } = req.body;
+    if (!productId) {
+      return res.status(400).json({ success: false, message: 'productId is required' });
+    }
+
+    // 10-second deduplication guard per user + productId so double-events/retries don't spam DB
+    const recentDup = await Order.findOne({
+      parentUserId,
+      paymentProvider: 'google_play',
+      status: 'failed',
+      'metadata.productId': String(productId),
+      createdAt: { $gte: new Date(Date.now() - 10_000) },
+    }).lean();
+    if (recentDup) {
+      return res.json({ success: true, order: recentDup, deduplicated: true });
+    }
+
+    const mapped = mapGoogleProductIdToInternal(productId);
+    const comboAddonIds = mapped?.addonIds || [];
+    const resolvedType = comboAddonIds.length > 0 ? 'plan' : (mapped?.type || type || 'plan');
+    const internalId = mapped?.internalId || productId;
+    const normRegion = await resolveGoogleBillingRegion(req, region, currencyCode);
+
+    let orderType: 'plan' | 'storage_addon' | 'live_addon' = 'plan';
+    let planLabel = 'Purchase';
+    let amount = 0;
+    const currency = normRegion === 'IN_INR' ? '₹' : '$';
+    let planIdVal: string | undefined;
+    let addonIdVal: string | undefined;
+
+    if (resolvedType === 'addon') {
+      const addon = await AddonPlan.findOne({ addonId: internalId, isActive: true }).lean();
+      if (addon) {
+        orderType = (addon as any).type === 'live_minutes' ? 'live_addon' : 'storage_addon';
+        planLabel = (addon as any).name;
+        addonIdVal = (addon as any).addonId;
+        const priceSource = (addon as any).appPriceByRegion || (addon as any).priceByRegion || {};
+        amount = normRegion === 'IN_INR' ? (priceSource.IN_INR ?? 0) : (priceSource.OTHER_USD ?? priceSource.HIGH_USD ?? 0);
+      }
+    } else {
+      const plan = await Plan.findOne({ planId: internalId, isActive: true }).lean();
+      if (plan) {
+        orderType = 'plan';
+        planLabel = (plan as any).name;
+        planIdVal = (plan as any).planId;
+        const priceSource = (plan as any).appPriceByRegion || (plan as any).priceByRegion || {};
+        amount = normRegion === 'IN_INR' ? (priceSource.IN_INR ?? 0) : (priceSource.OTHER_USD ?? priceSource.HIGH_USD ?? 0);
+      }
+    }
+
+    const now = new Date();
+    const cleanReason = typeof errorReason === 'string' ? errorReason.trim().slice(0, 200) : 'Google Play payment declined';
+    const mainFailedTxnId = `txn_gplay_failed_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const order = await Order.create({
+      parentUserId,
+      type: orderType,
+      planId: planIdVal,
+      addonId: addonIdVal,
+      planLabel,
+      amount,
+      currency,
+      validityStart: now,
+      validityEnd: now,
+      txnId: mainFailedTxnId,
+      status: 'failed',
+      paymentStatus: 'failed',
+      planStatus: 'in_active',
+      failedAt: now,
+      failureReason: cleanReason,
+      paymentProvider: 'google_play',
+      metadata: {
+        region: normRegion,
+        productId: String(productId),
+        errorReason: cleanReason,
+        ...(comboAddonIds.length > 0 ? { comboAddonIds } : {}),
+      },
+    });
+
+    let totalFailedAmount = amount;
+    if (orderType === 'plan' && comboAddonIds.length > 0) {
+      const bundledDocs = await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean();
+      for (const a of bundledDocs as any[]) {
+        const aType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
+        const pSrc = a.appPriceByRegion || a.priceByRegion || {};
+        const aAmt = normRegion === 'IN_INR' ? Number(pSrc.IN_INR ?? 0) : Number(pSrc.OTHER_USD ?? pSrc.HIGH_USD ?? 0);
+        totalFailedAmount += aAmt;
+        await Order.create({
+          parentUserId,
+          type: aType,
+          addonId: a.addonId,
+          planLabel: a.name,
+          amount: aAmt,
+          currency,
+          validityStart: now,
+          validityEnd: now,
+          txnId: `${mainFailedTxnId}_${a.type === 'live_minutes' ? 'live' : 'storage'}`,
+          status: 'failed',
+          paymentStatus: 'failed',
+          planStatus: 'in_active',
+          failedAt: now,
+          failureReason: cleanReason,
+          paymentProvider: 'google_play',
+          metadata: {
+            region: normRegion,
+            parentTxnId: mainFailedTxnId,
+            bundledWithPlan: true,
+          },
+        }).catch(() => {});
+      }
+    }
+
+    notifyParentPaymentEvent(
+      String(parentUserId),
+      `❌ Payment Failed: ${planLabel}`,
+      `Your ${currency}${totalFailedAmount} payment for ${planLabel} was declined. No amount was charged — tap to retry.`,
+      { type: 'PAYMENT_FAILED', route: 'purchase_history', txnId: mainFailedTxnId }
+    );
+
+    return res.json({ success: true, order });
+  } catch (err: any) {
+    console.error('[GooglePlay Failed] Error:', err?.message);
+    return res.status(500).json({ success: false, message: err?.message || 'Failed to record failed purchase' });
   }
 };
 
@@ -1561,6 +1736,22 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
               },
             },
           });
+
+          if (matchingOrders.length > 0) {
+            const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
+            const relatedAddons = pOrd?.txnId
+              ? await Order.find({ parentUserId: pOrd.parentUserId, 'metadata.parentTxnId': pOrd.txnId }).lean()
+              : [];
+            const allAffected = [...matchingOrders, ...relatedAddons.filter((a: any) => !matchingOrders.some((m: any) => String(m._id) === String(a._id)))];
+            const totalAmt = allAffected.reduce((s: number, o: any) => s + Number(o.amount || 0), 0);
+            const curr = pOrd?.currency || '₹';
+            notifyParentPaymentEvent(
+              String(pOrd.parentUserId),
+              '⚠️ Plan Cancelled & Refunded',
+              `Your payment of ${curr}${totalAmt} for ${pOrd.planLabel || 'your plan'} was refunded/reversed by Google Play or your bank, so monitoring from this plan has been paused. Tap to view details.`,
+              { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
+            );
+          }
         });
       }
     }
@@ -1632,6 +1823,10 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           }
         });
       } else if (notificationType === 2) { // ONE_TIME_PRODUCT_CANCELED (pending purchase cancelled before completion)
+        const pendingMatches = await Order.find({
+          providerPurchaseToken: purchaseToken,
+          status: { $nin: ['completed', 'queued', 'refunded'] },
+        }).lean();
         await Order.updateMany(
           {
             providerPurchaseToken: purchaseToken,
@@ -1647,6 +1842,16 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
             },
           }
         );
+        if (pendingMatches.length > 0) {
+          const pOrd: any = pendingMatches.find((o: any) => o.type === 'plan' || o.type === 'trial') || pendingMatches[0];
+          const curr = pOrd?.currency || '₹';
+          notifyParentPaymentEvent(
+            String(pOrd.parentUserId),
+            `❌ Payment Cancelled: ${pOrd.planLabel || 'Plan'}`,
+            `Your pending ${curr}${Number(pOrd.amount || 0)} payment for ${pOrd.planLabel || 'your plan'} was cancelled before completion. No amount was charged.`,
+            { type: 'PAYMENT_CANCELLED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
+          );
+        }
       }
     }
 
@@ -1671,10 +1876,21 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
             },
           }
         );
+        const revokedOrders = await Order.find({ providerPurchaseToken: purchaseToken }).lean();
         await Order.updateMany(
           { providerPurchaseToken: purchaseToken },
           { $set: { status: 'refunded', paymentStatus: 'refunded', planStatus: 'in_active', refundInfo: { at: new Date(), reason: 'Google Play refund/void' } } }
         );
+        if (revokedOrders.length > 0) {
+          const pOrd: any = revokedOrders[0];
+          const curr = pOrd?.currency || '₹';
+          notifyParentPaymentEvent(
+            String(pOrd.parentUserId),
+            '⚠️ Plan Cancelled & Refunded',
+            `Your payment of ${curr}${Number(pOrd.amount || 0)} for ${pOrd.planLabel || 'your plan'} was refunded/reversed, so monitoring from this plan has been paused.`,
+            { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
+          );
+        }
       }
     }
 

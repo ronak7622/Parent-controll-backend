@@ -420,6 +420,33 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       );
     }
 
+    if (!order && parentTxnId) {
+      order = await Order.findOneAndUpdate(
+        {
+          parentUserId,
+          addonId: addon.addonId,
+          'metadata.parentTxnId': parentTxnId,
+          status: { $in: ['pending', 'processing', 'completed', 'queued'] },
+        },
+        {
+          $set: {
+            status: 'completed',
+            paymentStatus: 'paid',
+            planStatus: 'active',
+            paymentProvider,
+            providerOrderId,
+            providerPaymentId,
+            providerPurchaseToken,
+            autoRenew: false,
+            validityStart: updatedSub.startAt || now,
+            validityEnd: updatedSub.expireAt,
+            ...computeGstFields(price),
+          },
+        },
+        { new: true }
+      );
+    }
+
     if (!order && providerOrderId) {
       order = await Order.findOneAndUpdate(
         { providerOrderId, parentUserId },
