@@ -1832,49 +1832,70 @@ export const deleteAccount = async (req: Request, res: Response) => {
     const emailFilter = (user?.email || (req as any).user?.email || '').toLowerCase().trim();
     const normEmailFilter = emailFilter ? normalizeEmail(emailFilter) : (user?.normalizedEmail || '');
 
-    // Permanently remember email, normalizedEmail, phone number, and child deviceIds in TrialLedger
+    // Only preserve in TrialLedger if this parent actually consumed a Trial or Paid Plan
     try {
-      const ledgerPromises: any[] = [];
-      if (normEmailFilter) {
-        ledgerPromises.push(
-          TrialLedger.findOneAndUpdate(
-            { normalizedEmail: normEmailFilter },
-            { normalizedEmail: normEmailFilter, email: emailFilter, usedAt: new Date() },
-            { upsert: true }
-          )
-        );
-      }
-      if (emailFilter && emailFilter !== normEmailFilter) {
-        ledgerPromises.push(
-          TrialLedger.findOneAndUpdate(
-            { email: emailFilter },
-            { email: emailFilter, normalizedEmail: normEmailFilter, usedAt: new Date() },
-            { upsert: true }
-          )
-        );
-      }
-      if (phoneFilter) {
-        ledgerPromises.push(
-          TrialLedger.findOneAndUpdate(
-            { phoneNumber: phoneFilter },
-            { phoneNumber: phoneFilter, email: emailFilter, usedAt: new Date() },
-            { upsert: true }
-          )
-        );
-      }
-      for (const devId of deviceIds) {
-        if (devId) {
+      const [hadSub, hadOrder, hadLedger] = await Promise.all([
+        Subscription.exists({ parentUserId: { $in: uniqueParentUserIds } }),
+        Order.exists({
+          parentUserId: { $in: uniqueParentUserIds },
+          status: { $in: ['completed', 'paid', 'success', 'queued'] },
+        }),
+        TrialLedger.exists({
+          $or: [
+            ...(normEmailFilter ? [{ normalizedEmail: normEmailFilter }] : []),
+            ...(emailFilter ? [{ email: emailFilter }] : []),
+            ...(phoneFilter ? [{ phoneNumber: phoneFilter }] : []),
+            ...(deviceIds.length > 0 ? [{ deviceId: { $in: deviceIds } }] : []),
+            ...(uniqueParentUserIds.length > 0 ? [{ parentUserId: { $in: uniqueParentUserIds } }] : []),
+          ],
+        }),
+      ]);
+
+      if (hadSub || hadOrder || hadLedger) {
+        const ledgerPromises: any[] = [];
+        if (normEmailFilter) {
           ledgerPromises.push(
             TrialLedger.findOneAndUpdate(
-              { deviceId: devId },
-              { deviceId: devId, email: emailFilter, usedAt: new Date() },
+              { normalizedEmail: normEmailFilter },
+              { normalizedEmail: normEmailFilter, email: emailFilter, usedAt: new Date() },
               { upsert: true }
             )
           );
         }
+        if (emailFilter && emailFilter !== normEmailFilter) {
+          ledgerPromises.push(
+            TrialLedger.findOneAndUpdate(
+              { email: emailFilter },
+              { email: emailFilter, normalizedEmail: normEmailFilter, usedAt: new Date() },
+              { upsert: true }
+            )
+          );
+        }
+        if (phoneFilter) {
+          ledgerPromises.push(
+            TrialLedger.findOneAndUpdate(
+              { phoneNumber: phoneFilter },
+              { phoneNumber: phoneFilter, email: emailFilter, usedAt: new Date() },
+              { upsert: true }
+            )
+          );
+        }
+        for (const devId of deviceIds) {
+          if (devId) {
+            ledgerPromises.push(
+              TrialLedger.findOneAndUpdate(
+                { deviceId: devId },
+                { deviceId: devId, email: emailFilter, usedAt: new Date() },
+                { upsert: true }
+              )
+            );
+          }
+        }
+        await Promise.allSettled(ledgerPromises);
+        console.log(`[DELETE-ACCOUNT] Permanently preserved trial prevention in TrialLedger for parent hash=${hashId(parentUserId)}, devices=${deviceIds.length}`);
+      } else {
+        console.log(`[DELETE-ACCOUNT] No trial or plan used for parent hash=${hashId(parentUserId)} — skipping TrialLedger.`);
       }
-      await Promise.allSettled(ledgerPromises);
-      console.log(`[DELETE-ACCOUNT] Permanently preserved trial prevention in TrialLedger for parent hash=${hashId(parentUserId)}, devices=${deviceIds.length}`);
     } catch (e: any) {
       console.warn('[DELETE-ACCOUNT] TrialLedger preserve warning:', e?.message);
     }
