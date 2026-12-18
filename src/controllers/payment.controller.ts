@@ -22,7 +22,7 @@ import {
   mapGoogleProductIdToInternal,
 } from '../services/googlePlay.service';
 import { getRedisClient } from '../services/cache.service';
-import { applyEntitlement, buildPlanSnapshot } from '../services/entitlement.service';
+import { applyEntitlement, buildPlanSnapshot, sendPlanPurchaseNotification } from '../services/entitlement.service';
 import {
   EntitlementAutoRefundedError,
   PaymentMismatchError,
@@ -1214,6 +1214,7 @@ async function fulfillGooglePlayPlanPurchase(params: {
     allowStorageTrim,
     existingOrderId: existingMainOrderId,
     extraStorageBytes,
+    skipNotification: bundledAddons.length > 0,
     queuedStorageAddon: storageAddonDoc
       ? {
           addonId: storageAddonDoc.addonId,
@@ -1329,6 +1330,29 @@ async function fulfillGooglePlayPlanPurchase(params: {
   const totalCombinedPrice =
     Number((result.order as any)?.amount ?? 0) +
     bundledAddons.reduce((s: number, a: any) => s + getAddonAppPrice(a), 0);
+
+  if (bundledAddons.length > 0) {
+    const curr = (result.order as any)?.currency || (normRegion === 'IN_INR' ? '₹' : '$');
+    const baseAmt = Number((result.order as any)?.amount ?? 0);
+    const notifAddons = bundledAddons.map((a: any) => ({
+      label: String(a.name || 'Add-on'),
+      amount: getAddonAppPrice(a),
+      kind: a.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
+    }));
+    const vStart = (result.order as any)?.validityStart ? new Date((result.order as any).validityStart) : new Date();
+    const vEnd = (result.order as any)?.validityEnd ? new Date((result.order as any).validityEnd) : new Date();
+    sendPlanPurchaseNotification({
+      parentUserId,
+      kind: result.isQueued ? 'queued' : 'active',
+      planName: plan.name,
+      priceFormatted: `${curr}${totalCombinedPrice}`,
+      activeDate: vStart,
+      expiryDate: vEnd,
+      currency: curr,
+      baseAmount: baseAmt,
+      addons: notifAddons,
+    }).catch(() => {});
+  }
 
   return {
     subscription: latestSubscription,

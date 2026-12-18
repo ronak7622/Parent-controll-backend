@@ -32,6 +32,7 @@ export interface ApplyEntitlementParams {
   extraStorageBytes?: number;
   queuedStorageAddon?: { addonId: string; name: string; storageBytes: number; price: number };
   queuedLiveAddon?: { addonId: string; name: string; liveMinutes: number; price: number };
+  skipNotification?: boolean;
 }
 
 export interface ApplyEntitlementResult {
@@ -319,7 +320,8 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     existingOrderId,
     customTxnId,
     parentTxnId,
-    idempotencyKey } = params;
+    idempotencyKey,
+    skipNotification = false } = params;
 
   const now = new Date();
   // ══════════════════════════════════════════════════════════════════════
@@ -644,17 +646,19 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       price +
       Number(params.queuedStorageAddon?.price || 0) +
       Number(params.queuedLiveAddon?.price || 0);
-    sendPlanPurchaseNotification({
-      parentUserId,
-      kind: 'queued',
-      planName: plan.name,
-      priceFormatted: `${currency}${comboTotalPrice}`,
-      activeDate: currentSub.expireAt,
-      expiryDate: queuedValidityEnd,
-      currency,
-      baseAmount: price,
-      addons: queuedAddonsList,
-    }).catch(() => {});
+    if (!skipNotification) {
+      sendPlanPurchaseNotification({
+        parentUserId,
+        kind: 'queued',
+        planName: plan.name,
+        priceFormatted: `${currency}${comboTotalPrice}`,
+        activeDate: currentSub.expireAt,
+        expiryDate: queuedValidityEnd,
+        currency,
+        baseAmount: price,
+        addons: queuedAddonsList,
+      }).catch(() => {});
+    }
 
     return { subscription: updatedSub, order, isQueued: true };
   }
@@ -772,17 +776,19 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     Number(params.queuedStorageAddon?.price || 0) +
     Number(params.queuedLiveAddon?.price || 0);
 
-  sendPlanPurchaseNotification({
-    parentUserId,
-    kind: 'active',
-    planName: plan.name,
-    priceFormatted: `${currency}${immediateTotalPrice}`,
-    activeDate: startAt,
-    expiryDate: expireAt,
-    currency,
-    baseAmount: price,
-    addons: immediateAddonsList,
-  }).catch(() => {});
+  if (!skipNotification) {
+    sendPlanPurchaseNotification({
+      parentUserId,
+      kind: 'active',
+      planName: plan.name,
+      priceFormatted: `${currency}${immediateTotalPrice}`,
+      activeDate: startAt,
+      expiryDate: expireAt,
+      currency,
+      baseAmount: price,
+      addons: immediateAddonsList,
+    }).catch(() => {});
+  }
 
   return { subscription: updatedSub, order, isQueued: false };
 }
