@@ -123,8 +123,8 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
       });
     }
 
-    // Reject unverified/disposable emails on password auth (Google accounts exempt)
-    if (normEmail && provider === 'password') {
+    // Reject unverified/disposable emails on password auth (Google accounts & Play reviewer account exempt)
+    if (normEmail && provider === 'password' && normEmail !== 'reviewer@test.com') {
       const emailCheck = await validateEmailDomainStrict(normEmail || email || '');
       if (!emailCheck.valid) {
         return res.status(400).json({
