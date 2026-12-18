@@ -1864,13 +1864,19 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
                   { $unset: { queuedPlan: 1 }, $set: { lastPaymentSyncAt: new Date() } }
                 );
               } else if (sub.status === 'active' || sub.status === 'grace') {
+                const revokedNow = new Date();
                 await Subscription.updateOne(
                   { _id: sub._id },
                   {
                     $set: {
                       status: 'expired',
+                      expireAt: revokedNow,
+                      graceEndsAt: revokedNow,
                       autoRenew: false,
-                      lastPaymentSyncAt: new Date(),
+                      addonStorageBytes: 0,
+                      addonLiveMinutesPool: 0,
+                      addonLiveSecondsPool: 0,
+                      lastPaymentSyncAt: revokedNow,
                     },
                   }
                 );
@@ -2055,6 +2061,7 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       console.log(`[GooglePlay Webhook] Subscription notificationType=${notificationType} (Manual renewal mode - auto-renew suppressed)`);
 
       if (notificationType === 12) { // SUBSCRIPTION_REVOKED
+        const revokedNow = new Date();
         await Subscription.updateMany(
           {
             $or: [
@@ -2065,8 +2072,13 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           {
             $set: {
               status: 'expired',
+              expireAt: revokedNow,
+              graceEndsAt: revokedNow,
               autoRenew: false,
-              lastPaymentSyncAt: new Date(),
+              addonStorageBytes: 0,
+              addonLiveMinutesPool: 0,
+              addonLiveSecondsPool: 0,
+              lastPaymentSyncAt: revokedNow,
             },
           }
         );

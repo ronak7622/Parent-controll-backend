@@ -646,16 +646,19 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
         (sub.txnId && refs.has(sub.txnId)) ||
         (sub.providerRef && refs.has(sub.providerRef));
       if (matchesActive && (sub.status === 'active' || sub.status === 'grace')) {
+        const revokedNow = new Date();
         await Subscription.updateOne(
           { _id: sub._id },
           {
             $set: {
               status: 'expired',
+              expireAt: revokedNow,
+              graceEndsAt: revokedNow,
               autoRenew: false,
               addonStorageBytes: 0,
               addonLiveMinutesPool: 0,
               addonLiveSecondsPool: 0,
-              lastPaymentSyncAt: new Date(),
+              lastPaymentSyncAt: revokedNow,
             },
           }
         );
