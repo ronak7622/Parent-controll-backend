@@ -3,6 +3,7 @@ import { Order, IOrder } from '../models/Order';
 import { Subscription } from '../models/Subscription';
 import { getRedisClient } from './cache.service';
 import { applyEntitlement } from './entitlement.service';
+import { sendFcmTopicNotification } from './fcm.service';
 import { fetchRazorpayOrderPayments, fetchRazorpayPayment, refundRazorpayPayment } from './razorpay.service';
 
 export class EntitlementAutoRefundedError extends Error {
@@ -424,6 +425,12 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
     return 0;
   }
 
+  const transitionFilter = {
+    ...filter,
+    status: { $nin: ['completed', 'queued', 'refunded', 'failed', 'cancelled'] },
+  };
+  const affectedOrders = await Order.find(transitionFilter).lean();
+
   const updateRes = await Order.updateMany(filter, {
     $set: {
       status: targetState,
@@ -435,6 +442,48 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
       ...(paymentMethod ? { paymentMethod } : {}),
     },
   });
+
+  if (affectedOrders.length > 0 && (updateRes.modifiedCount || 0) > 0) {
+    try {
+      const pOrd: any = affectedOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || affectedOrders[0];
+      const addonOrds = affectedOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
+      const curr = pOrd?.currency || '₹';
+      const isCanc = targetState === 'cancelled';
+      const clean = (s: string) => String(s || '').replace(/^\+\s*/, '').trim();
+      const addons = addonOrds
+        .map((a: any) => ({
+          label: clean(String(a.planLabel || '')),
+          amount: Number(a.amount || 0),
+          kind: String(a.type || ''),
+        }))
+        .filter((a) => a.label.length > 0);
+      const baseAmt = Number(pOrd.amount || 0);
+      const total = baseAmt + addons.reduce((s, a) => s + a.amount, 0);
+      const itemLine = addons.length > 0
+        ? `Plan: ${clean(pOrd.planLabel || 'Protection Plan')} + ${addons.map((a) => a.label).join(' + ')}`
+        : `Plan: ${clean(pOrd.planLabel || 'Protection Plan')}`;
+      const addonTag = (a: { label: string; kind: string }) => {
+        const k = a.kind.toLowerCase();
+        const l = a.label.toLowerCase();
+        if (k.includes('live') || l.includes('live')) return 'Live Min Add-on';
+        if (k.includes('storage') || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
+        return a.label;
+      };
+      const priceLine = addons.length > 0
+        ? `Price: Base ${curr}${baseAmt} + ${addons.map((a) => `${addonTag(a)} ${curr}${a.amount}`).join(' + ')} = Total ${curr}${total}`
+        : `Total: ${curr}${total}`;
+      const msg = isCanc
+        ? 'Pending payment was cancelled before completion. If any amount was debited, it will be auto-refunded within 5-7 business days.'
+        : 'Payment was declined by your card/bank. No amount was charged (if debited, auto-refund in 5-7 business days). Tap to retry.';
+      sendFcmTopicNotification(
+        `parent_${pOrd.parentUserId}`,
+        `${isCanc ? '❌ Payment Cancelled' : '❌ Payment Failed'}: ${clean(pOrd.planLabel || 'Plan')}`,
+        `${itemLine}\n${priceLine}\n${msg}`,
+        { type: isCanc ? 'PAYMENT_CANCELLED' : 'PAYMENT_FAILED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
+      ).catch(() => {});
+    } catch (_) {}
+  }
+
   return updateRes.modifiedCount || 0;
 }
 

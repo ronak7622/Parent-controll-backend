@@ -1380,25 +1380,55 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
             const addonType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
             const aPrice = getAddonAppPrice(a);
             const aCurr = normRegion === 'IN_INR' ? '₹' : '$';
-            await Order.create({
-              parentUserId,
-              type: addonType,
-              addonId: a.addonId,
-              planLabel: `${a.name} (Advance Queued)`,
-              amount: aPrice,
-              currency: aCurr,
-              validityStart: (result.order as any)?.validityStart || new Date(),
-              validityEnd: (result.order as any)?.validityEnd || new Date(),
-              txnId: `${parentTxnId}_${a.addonId}`,
-              status: 'queued',
-              paymentStatus: 'paid',
-              planStatus: 'pending_to_active',
-              paymentProvider: 'google_play',
-              providerOrderId: verification.orderId,
-              providerPurchaseToken: purchaseToken,
-              autoRenew: false,
-              metadata: { region: normRegion, parentTxnId, queued: true },
-            }).catch((e) => console.warn('[GooglePlay Combo] Queued addon order warning:', e?.message));
+            const updatedPendingAddon = await Order.findOneAndUpdate(
+              {
+                parentUserId,
+                addonId: a.addonId,
+                'metadata.parentTxnId': parentTxnId,
+                status: { $in: ['pending', 'processing'] },
+              },
+              {
+                $set: {
+                  type: addonType,
+                  planLabel: `${a.name} (Advance Queued)`,
+                  amount: aPrice,
+                  currency: aCurr,
+                  validityStart: (result.order as any)?.validityStart || new Date(),
+                  validityEnd: (result.order as any)?.validityEnd || new Date(),
+                  status: 'queued',
+                  paymentStatus: 'paid',
+                  planStatus: 'pending_to_active',
+                  paymentProvider: 'google_play',
+                  providerOrderId: verification.orderId,
+                  providerPurchaseToken: purchaseToken,
+                  autoRenew: false,
+                  'metadata.queued': true,
+                },
+              },
+              { new: true }
+            ).catch(() => null);
+
+            if (!updatedPendingAddon) {
+              await Order.create({
+                parentUserId,
+                type: addonType,
+                addonId: a.addonId,
+                planLabel: `${a.name} (Advance Queued)`,
+                amount: aPrice,
+                currency: aCurr,
+                validityStart: (result.order as any)?.validityStart || new Date(),
+                validityEnd: (result.order as any)?.validityEnd || new Date(),
+                txnId: `${parentTxnId}_${a.addonId}`,
+                status: 'queued',
+                paymentStatus: 'paid',
+                planStatus: 'pending_to_active',
+                paymentProvider: 'google_play',
+                providerOrderId: verification.orderId,
+                providerPurchaseToken: purchaseToken,
+                autoRenew: false,
+                metadata: { region: normRegion, parentTxnId, queued: true },
+              }).catch((e) => console.warn('[GooglePlay Combo] Queued addon order warning:', e?.message));
+            }
           }
         } else {
           for (const a of bundledAddons as any[]) {
