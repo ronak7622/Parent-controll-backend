@@ -983,9 +983,12 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
           const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
           const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
           const curr = pOrd?.currency || '₹';
+          const isAddonRefund = pOrd?.type === 'storage_addon' || pOrd?.type === 'live_addon';
           notifyParentPaymentEvent(
             String(pOrd.parentUserId),
-            `💸 Refund Initiated: ${pOrd.planLabel || 'Plan'}`,
+            isAddonRefund
+              ? `💸 Booster Refund Initiated: ${pOrd.planLabel || 'Booster'}`
+              : `💸 Refund Initiated: ${pOrd.planLabel || 'Plan'}`,
             buildRichPaymentNotifBody({
               planLabel: pOrd.planLabel || 'Protection Plan',
               addons: addonOrds.map((a: any) => ({
@@ -996,7 +999,9 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
               currency: curr,
               baseAmount: Number(pOrd.amount || 0),
               orderedAt: pOrd.createdAt,
-              statusMessage: `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Monitoring from this plan is paused.`,
+              statusMessage: isAddonRefund
+                ? `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Extra quota from this booster has been removed.`
+                : `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Monitoring from this plan is paused.`,
             }),
             { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
           );
@@ -1992,9 +1997,12 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
               ...relatedAddons.filter((a: any) => !matchingOrders.some((m: any) => String(m._id) === String(a._id))),
             ];
             const curr = pOrd?.currency || '₹';
+            const isAddonVoid = pOrd?.type === 'storage_addon' || pOrd?.type === 'live_addon';
             notifyParentPaymentEvent(
               String(pOrd.parentUserId),
-              `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
+              isAddonVoid
+                ? `⚠️ Booster Cancelled & Refunded: ${pOrd.planLabel || 'Booster'}`
+                : `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
               buildRichPaymentNotifBody({
                 planLabel: pOrd.planLabel || 'Protection Plan',
                 addons: addonOrds.map((a: any) => ({
@@ -2005,7 +2013,9 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
                 currency: curr,
                 baseAmount: Number(pOrd.amount || 0),
                 orderedAt: pOrd.createdAt,
-                statusMessage: 'Payment was voided/refunded by Google Play (bank credit may take 3-7 business days). Monitoring from this plan has been paused.',
+                statusMessage: isAddonVoid
+                  ? 'Payment was voided/refunded by Google Play (bank credit may take 3-7 business days). Extra quota from this booster has been removed.'
+                  : 'Payment was voided/refunded by Google Play (bank credit may take 3-7 business days). Monitoring from this plan has been paused.',
               }),
               { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
             );

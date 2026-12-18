@@ -549,12 +549,13 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     }
 
     if (!skipNotification && !parentTxnId) {
+      const sBytes = Number(addon.storageBytes || 0);
       const addedQuotaLabel =
         addon.type === 'live_minutes'
           ? `+${addon.liveMinutes || 0} mins`
-          : `+${((addon.storageBytes || 0) >= 1024 * 1024 * 1024
-              ? `${Math.round((addon.storageBytes || 0) / (1024 * 1024 * 1024))} GB`
-              : `${Math.round((addon.storageBytes || 0) / (1024 * 1024))} MB`)}`;
+          : `+${sBytes >= 1000 * 1000 * 1000
+              ? `${Number((sBytes / (1000 * 1000 * 1000)).toFixed(2))} GB`
+              : `${Math.round(sBytes / (1000 * 1000))} MB`}`;
       sendAddonPurchaseNotification({
         parentUserId,
         addonName: addon.name,
