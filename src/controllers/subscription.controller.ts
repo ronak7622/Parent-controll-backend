@@ -1849,7 +1849,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
           totalStorageBytes: latestApprovedProc.status === 'queued'
             ? baseStorageBytes + addonStorageBytes
             : Number(subObj?.allowedStorageBytes || baseStorageBytes + addonStorageBytes),
-          dailyLiveLimitMinutes: Number(planDoc?.dailyLiveLimitMinutes || subObj?.planSnapshot?.dailyLiveLimitMinutes || 60),
+          dailyLiveLimitMinutes: Number(planDoc?.liveLimitPerDayInMinutes ?? planDoc?.liveLimitPerDay ?? subObj?.planSnapshot?.liveLimitPerDayInMinutes ?? 60),
           liveAddonMinutes: addonLiveMins,
           deviceLimit: Number(planDoc?.deviceLimit ?? subObj?.planSnapshot?.deviceLimit ?? -1),
         };
