@@ -203,11 +203,34 @@ export async function sendPlanPurchaseNotification(params: {
   priceFormatted: string;
   activeDate: Date;
   expiryDate: Date;
+  currency?: string;
+  baseAmount?: number;
+  addons?: Array<{ label: string; amount: number; kind?: string }>;
 }): Promise<void> {
   try {
     const { parentUserId, kind, planName, priceFormatted, activeDate, expiryDate } = params;
     const activeStr = formatNotifDate(activeDate);
     const expiryStr = formatNotifDate(expiryDate);
+    const clean = (s: string) => String(s || '').replace(/^\+\s*/, '').trim();
+    const addonList = (params.addons || [])
+      .map((a) => ({ ...a, label: clean(a.label), amount: Number(a.amount || 0) }))
+      .filter((a) => a.label.length > 0);
+    const curr = params.currency || '₹';
+    const baseAmt = Number(params.baseAmount || 0);
+    const addonsTotal = addonList.reduce((s, a) => s + a.amount, 0);
+    const fullPlanLabel = addonList.length > 0
+      ? `${clean(planName)} + ${addonList.map((a) => a.label).join(' + ')}`
+      : clean(planName);
+    const addonTag = (a: { label: string; kind?: string }) => {
+      const k = String(a.kind || '').toLowerCase();
+      const l = a.label.toLowerCase();
+      if (k === 'live_minutes' || k === 'live_addon' || l.includes('live')) return 'Live Min Add-on';
+      if (k === 'storage' || k === 'storage_addon' || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
+      return a.label;
+    };
+    const priceBreakdownLine = addonList.length > 0 && baseAmt > 0
+      ? `Price: Base ${curr}${baseAmt} + ${addonList.map((a) => `${addonTag(a)} ${curr}${a.amount}`).join(' + ')} = Total ${curr}${baseAmt + addonsTotal}`
+      : `Paid: ${priceFormatted}`;
 
     let title: string;
     let body: string;
@@ -215,21 +238,23 @@ export async function sendPlanPurchaseNotification(params: {
     if (kind === 'trial') {
       title = '✨ Free Trial Activated! Welcome to ChildProtect';
       body =
-        `Plan: ${planName} (Free)\n` +
+        `Plan: ${clean(planName)} (Free)\n` +
         `Active From: ${activeStr}\n` +
         `Valid Till: ${expiryStr}\n` +
         `All safety & monitoring features are ready to use!`;
     } else if (kind === 'queued') {
-      title = `⏳ Advance Plan Reserved: ${planName}`;
+      title = `⏳ Advance Plan Reserved: ${clean(planName)}`;
       body =
-        `Plan: ${planName} · Paid: ${priceFormatted}\n` +
+        `Plan: ${fullPlanLabel}\n` +
+        `${priceBreakdownLine}\n` +
         `Activates On: ${activeStr}\n` +
         `Valid Till: ${expiryStr}\n` +
         `Your plan will start automatically once your current plan ends.`;
     } else {
-      title = `🎉 Protection Active! Enjoy ${planName}`;
+      title = `🎉 Protection Active! Enjoy ${clean(planName)}`;
       body =
-        `Plan: ${planName} · Paid: ${priceFormatted}\n` +
+        `Plan: ${fullPlanLabel}\n` +
+        `${priceBreakdownLine}\n` +
         `Active From: ${activeStr}\n` +
         `Valid Till: ${expiryStr}\n` +
         `Thank you! All monitoring & safety features are unlocked.`;
@@ -599,6 +624,21 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     }
 
     const queuedValidityEnd = new Date(currentSub.expireAt.getTime() + durationMs);
+    const queuedAddonsList: Array<{ label: string; amount: number; kind?: string }> = [];
+    if (params.queuedStorageAddon) {
+      queuedAddonsList.push({
+        label: String(params.queuedStorageAddon.name || 'Storage Add-on'),
+        amount: Number(params.queuedStorageAddon.price || 0),
+        kind: 'storage_addon',
+      });
+    }
+    if (params.queuedLiveAddon) {
+      queuedAddonsList.push({
+        label: String(params.queuedLiveAddon.name || 'Live Min Add-on'),
+        amount: Number(params.queuedLiveAddon.price || 0),
+        kind: 'live_addon',
+      });
+    }
     const comboTotalPrice =
       price +
       Number(params.queuedStorageAddon?.price || 0) +
@@ -610,6 +650,9 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       priceFormatted: `${currency}${comboTotalPrice}`,
       activeDate: currentSub.expireAt,
       expiryDate: queuedValidityEnd,
+      currency,
+      baseAmount: price,
+      addons: queuedAddonsList,
     }).catch(() => {});
 
     return { subscription: updatedSub, order, isQueued: true };

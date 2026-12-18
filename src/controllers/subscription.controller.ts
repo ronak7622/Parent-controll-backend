@@ -1183,8 +1183,24 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     await sendResumeSignal(parentUserId, newExpireAt, newGraceEndsAt);
 
     const planCurr = q.planSnapshot.currency || '₹';
+    const baseAmt = Number(q.planSnapshot.price || 0);
+    const activatedAddonsList: Array<{ label: string; amount: number; kind?: string }> = [];
+    if (q.storageAddon) {
+      activatedAddonsList.push({
+        label: String(q.storageAddon.name || 'Storage Add-on'),
+        amount: Number(q.storageAddon.price || 0),
+        kind: 'storage_addon',
+      });
+    }
+    if (q.liveAddon) {
+      activatedAddonsList.push({
+        label: String(q.liveAddon.name || 'Live Min Add-on'),
+        amount: Number(q.liveAddon.price || 0),
+        kind: 'live_addon',
+      });
+    }
     const totalPrice =
-      Number(q.planSnapshot.price || 0) +
+      baseAmt +
       Number(q.storageAddon?.price || 0) +
       Number(q.liveAddon?.price || 0);
     sendPlanPurchaseNotification({
@@ -1194,6 +1210,9 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       priceFormatted: `${planCurr}${totalPrice}`,
       activeDate: now,
       expiryDate: newExpireAt,
+      currency: planCurr,
+      baseAmount: baseAmt,
+      addons: activatedAddonsList,
     }).catch(() => {});
 
     return res.json({ success: true, subscription });

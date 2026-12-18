@@ -52,23 +52,36 @@ const formatNotifDate = (d?: Date | string | null): string => {
   });
 };
 
-const buildRichPaymentNotifBody = (opts: {
+const stripLeadingPlus = (s: string): string => String(s || '').replace(/^\+\s*/, '').trim();
+
+const formatAddonPriceLabel = (a: { label: string; amount: number; kind?: string }): string => {
+  const k = String(a.kind || '').toLowerCase();
+  const l = stripLeadingPlus(a.label).toLowerCase();
+  if (k === 'live_addon' || k === 'live_minutes' || l.includes('live')) return 'Live Min Add-on';
+  if (k === 'storage_addon' || k === 'storage' || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
+  return stripLeadingPlus(a.label) || 'Add-on';
+};
+
+export const buildRichPaymentNotifBody = (opts: {
   planLabel: string;
-  addonNames?: string[];
+  addons?: Array<{ label: string; amount: number; kind?: string }>;
   currency: string;
   baseAmount: number;
-  addonsAmount?: number;
   orderedAt?: Date | string | null;
   statusMessage: string;
 }): string => {
-  const addons = (opts.addonNames || []).filter(Boolean);
-  const addonsAmt = Number(opts.addonsAmount || 0);
+  const addons = (opts.addons || [])
+    .map((a) => ({ ...a, label: stripLeadingPlus(a.label), amount: Number(a.amount || 0) }))
+    .filter((a) => a.label.length > 0);
+  const addonsAmt = addons.reduce((s, a) => s + a.amount, 0);
   const total = Number(opts.baseAmount || 0) + addonsAmt;
   const itemLine = addons.length > 0
-    ? `Plan: ${opts.planLabel} + ${addons.join(' + ')}`
-    : `Plan: ${opts.planLabel}`;
-  const priceLine = addonsAmt > 0
-    ? `Price: Base ${opts.currency}${opts.baseAmount} + Add-ons ${opts.currency}${addonsAmt} = Total ${opts.currency}${total}`
+    ? `Plan: ${stripLeadingPlus(opts.planLabel)} + ${addons.map((a) => a.label).join(' + ')}`
+    : `Plan: ${stripLeadingPlus(opts.planLabel)}`;
+  const priceLine = addons.length > 0
+    ? `Price: Base ${opts.currency}${opts.baseAmount} + ${addons
+        .map((a) => `${formatAddonPriceLabel(a)} ${opts.currency}${a.amount}`)
+        .join(' + ')} = Total ${opts.currency}${total}`
     : `Total: ${opts.currency}${total}`;
   const dateStr = formatNotifDate(opts.orderedAt);
   const orderedLine = dateStr ? `Ordered: ${dateStr}` : '';
@@ -966,17 +979,19 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
         if (matchingOrders.length > 0) {
           const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
           const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-          const addonsAmt = addonOrds.reduce((s: number, o: any) => s + Number(o.amount || 0), 0);
           const curr = pOrd?.currency || '₹';
           notifyParentPaymentEvent(
             String(pOrd.parentUserId),
             `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
             buildRichPaymentNotifBody({
               planLabel: pOrd.planLabel || 'Protection Plan',
-              addonNames: addonOrds.map((a: any) => String(a.planLabel || '')),
+              addons: addonOrds.map((a: any) => ({
+                label: String(a.planLabel || ''),
+                amount: Number(a.amount || 0),
+                kind: String(a.type || ''),
+              })),
               currency: curr,
               baseAmount: Number(pOrd.amount || 0),
-              addonsAmount: addonsAmt,
               orderedAt: pOrd.createdAt,
               statusMessage: 'Refunded/reversed by your bank or gateway. Monitoring from this plan is paused.',
             }),
@@ -1478,16 +1493,14 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       },
     });
 
-    let addonsPendingAmt = 0;
-    const pendingAddonNames: string[] = [];
+    const pendingAddons: Array<{ label: string; amount: number; kind?: string }> = [];
     if (orderType === 'plan' && comboAddonIds.length > 0) {
       const bundledDocs = await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean();
       for (const a of bundledDocs as any[]) {
         const aType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
         const pSrc = a.appPriceByRegion || a.priceByRegion || {};
         const aAmt = normRegion === 'IN_INR' ? Number(pSrc.IN_INR ?? 0) : Number(pSrc.OTHER_USD ?? pSrc.HIGH_USD ?? 0);
-        addonsPendingAmt += aAmt;
-        if (a.name) pendingAddonNames.push(String(a.name));
+        if (a.name) pendingAddons.push({ label: String(a.name), amount: aAmt, kind: aType });
         await Order.create({
           parentUserId,
           type: aType,
@@ -1517,10 +1530,9 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       `⏳ Payment Processing: ${planLabel}`,
       buildRichPaymentNotifBody({
         planLabel,
-        addonNames: pendingAddonNames,
+        addons: pendingAddons,
         currency,
         baseAmount: amount,
-        addonsAmount: addonsPendingAmt,
         orderedAt: now,
         statusMessage: 'Confirming with Google Play. Your plan will activate automatically once confirmed.',
       }),
@@ -1624,16 +1636,14 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
       },
     });
 
-    let addonsFailedAmt = 0;
-    const failedAddonNames: string[] = [];
+    const failedAddons: Array<{ label: string; amount: number; kind?: string }> = [];
     if (orderType === 'plan' && comboAddonIds.length > 0) {
       const bundledDocs = await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean();
       for (const a of bundledDocs as any[]) {
         const aType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
         const pSrc = a.appPriceByRegion || a.priceByRegion || {};
         const aAmt = normRegion === 'IN_INR' ? Number(pSrc.IN_INR ?? 0) : Number(pSrc.OTHER_USD ?? pSrc.HIGH_USD ?? 0);
-        addonsFailedAmt += aAmt;
-        if (a.name) failedAddonNames.push(String(a.name));
+        if (a.name) failedAddons.push({ label: String(a.name), amount: aAmt, kind: aType });
         await Order.create({
           parentUserId,
           type: aType,
@@ -1664,10 +1674,9 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
       `❌ Payment Failed: ${planLabel}`,
       buildRichPaymentNotifBody({
         planLabel,
-        addonNames: failedAddonNames,
+        addons: failedAddons,
         currency,
         baseAmount: amount,
-        addonsAmount: addonsFailedAmt,
         orderedAt: now,
         statusMessage: 'Payment was declined by your card/bank. No amount was charged — tap to retry.',
       }),
@@ -1813,17 +1822,19 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
               ...matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id)),
               ...relatedAddons.filter((a: any) => !matchingOrders.some((m: any) => String(m._id) === String(a._id))),
             ];
-            const addonsAmt = addonOrds.reduce((s: number, o: any) => s + Number(o.amount || 0), 0);
             const curr = pOrd?.currency || '₹';
             notifyParentPaymentEvent(
               String(pOrd.parentUserId),
               `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
               buildRichPaymentNotifBody({
                 planLabel: pOrd.planLabel || 'Protection Plan',
-                addonNames: addonOrds.map((a: any) => String(a.planLabel || '')),
+                addons: addonOrds.map((a: any) => ({
+                  label: String(a.planLabel || ''),
+                  amount: Number(a.amount || 0),
+                  kind: String(a.type || ''),
+                })),
                 currency: curr,
                 baseAmount: Number(pOrd.amount || 0),
-                addonsAmount: addonsAmt,
                 orderedAt: pOrd.createdAt,
                 statusMessage: 'Refunded/reversed by Google Play or your bank. Monitoring from this plan has been paused.',
               }),
@@ -1935,17 +1946,19 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
             ...pendingMatches.filter((o: any) => String(o._id) !== String(pOrd._id)),
             ...bundledCancelled.filter((a: any) => !pendingMatches.some((m: any) => String(m._id) === String(a._id))),
           ];
-          const addonsAmt = addonOrds.reduce((s: number, o: any) => s + Number(o.amount || 0), 0);
           const curr = pOrd?.currency || '₹';
           notifyParentPaymentEvent(
             String(pOrd.parentUserId),
             `❌ Payment Cancelled: ${pOrd.planLabel || 'Plan'}`,
             buildRichPaymentNotifBody({
               planLabel: pOrd.planLabel || 'Protection Plan',
-              addonNames: addonOrds.map((a: any) => String(a.planLabel || '')),
+              addons: addonOrds.map((a: any) => ({
+                label: String(a.planLabel || ''),
+                amount: Number(a.amount || 0),
+                kind: String(a.type || ''),
+              })),
               currency: curr,
               baseAmount: Number(pOrd.amount || 0),
-              addonsAmount: addonsAmt,
               orderedAt: pOrd.createdAt,
               statusMessage: 'Pending payment was cancelled before completion. No amount was charged.',
             }),
@@ -1984,17 +1997,19 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
         if (revokedOrders.length > 0) {
           const pOrd: any = revokedOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || revokedOrders[0];
           const addonOrds = revokedOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-          const addonsAmt = addonOrds.reduce((s: number, o: any) => s + Number(o.amount || 0), 0);
           const curr = pOrd?.currency || '₹';
           notifyParentPaymentEvent(
             String(pOrd.parentUserId),
             `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
             buildRichPaymentNotifBody({
               planLabel: pOrd.planLabel || 'Protection Plan',
-              addonNames: addonOrds.map((a: any) => String(a.planLabel || '')),
+              addons: addonOrds.map((a: any) => ({
+                label: String(a.planLabel || ''),
+                amount: Number(a.amount || 0),
+                kind: String(a.type || ''),
+              })),
               currency: curr,
               baseAmount: Number(pOrd.amount || 0),
-              addonsAmount: addonsAmt,
               orderedAt: pOrd.createdAt,
               statusMessage: 'Refunded/reversed by Google Play or your bank. Monitoring from this plan has been paused.',
             }),
