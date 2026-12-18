@@ -962,6 +962,8 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
       if (refundFilter) {
         const matchingOrders = await Order.find(refundFilter);
         await revokeRazorpayOrderEntitlement(matchingOrders);
+        const nowRev = new Date();
+        const expectedRefundBy = new Date(nowRev.getTime() + 7 * 24 * 60 * 60 * 1000);
         await Order.updateMany(refundFilter, {
           $set: {
             status: 'refunded',
@@ -970,8 +972,9 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
             ...(paymentId ? { providerPaymentId: paymentId } : {}),
             'refundInfo.refundId': refundId,
             ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-            'refundInfo.startedAt': new Date(),
-            'refundInfo.at': new Date(),
+            'refundInfo.startedAt': nowRev,
+            'refundInfo.at': nowRev,
+            'refundInfo.expectedBy': expectedRefundBy,
             'refundInfo.status': 'created',
             'refundInfo.reason': refundReason,
           },
@@ -982,7 +985,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
           const curr = pOrd?.currency || '₹';
           notifyParentPaymentEvent(
             String(pOrd.parentUserId),
-            `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
+            `💸 Refund Initiated: ${pOrd.planLabel || 'Plan'}`,
             buildRichPaymentNotifBody({
               planLabel: pOrd.planLabel || 'Protection Plan',
               addons: addonOrds.map((a: any) => ({
@@ -993,7 +996,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
               currency: curr,
               baseAmount: Number(pOrd.amount || 0),
               orderedAt: pOrd.createdAt,
-              statusMessage: 'Refunded/reversed by your bank or gateway. Monitoring from this plan is paused.',
+              statusMessage: `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Monitoring from this plan is paused.`,
             }),
             { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
           );
@@ -1024,6 +1027,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
         const matchingOrders = await Order.find(refundFilter);
         // Ensure surgical revocation runs even if refund.processed arrives before refund.created
         await revokeRazorpayOrderEntitlement(matchingOrders);
+        const completedAt = new Date();
         await Order.updateMany(refundFilter, {
           $set: {
             status: 'refunded',
@@ -1032,10 +1036,32 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
             ...(paymentId ? { providerPaymentId: paymentId } : {}),
             'refundInfo.refundId': refundId,
             ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-            'refundInfo.completedAt': new Date(),
+            'refundInfo.completedAt': completedAt,
             'refundInfo.status': 'processed',
           },
         });
+        if (matchingOrders.length > 0) {
+          const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
+          const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
+          const curr = pOrd?.currency || '₹';
+          notifyParentPaymentEvent(
+            String(pOrd.parentUserId),
+            `✅ Refund Processed: ${pOrd.planLabel || 'Plan'}`,
+            buildRichPaymentNotifBody({
+              planLabel: pOrd.planLabel || 'Protection Plan',
+              addons: addonOrds.map((a: any) => ({
+                label: String(a.planLabel || ''),
+                amount: Number(a.amount || 0),
+                kind: String(a.type || ''),
+              })),
+              currency: curr,
+              baseAmount: Number(pOrd.amount || 0),
+              orderedAt: pOrd.createdAt,
+              statusMessage: `Refund${refundId ? ` (#${refundId})` : ''} was processed on ${formatNotifDate(completedAt)}. It will reflect in your bank/UPI shortly.`,
+            }),
+            { type: 'REFUND_PROCESSED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
+          );
+        }
       }
     }
 
@@ -1060,6 +1086,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
           : null;
 
       if (refundFilter) {
+        const failedMatches = await Order.find(refundFilter).lean();
         await Order.updateMany(refundFilter, {
           $set: {
             'refundInfo.refundId': refundId,
@@ -1070,6 +1097,28 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
             'refundInfo.expectedBy': new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
           },
         });
+        if (failedMatches.length > 0) {
+          const pOrd: any = failedMatches.find((o: any) => o.type === 'plan' || o.type === 'trial') || failedMatches[0];
+          const addonOrds = failedMatches.filter((o: any) => String(o._id) !== String(pOrd._id));
+          const curr = pOrd?.currency || '₹';
+          notifyParentPaymentEvent(
+            String(pOrd.parentUserId),
+            `⚠️ Refund Action Needed: ${pOrd.planLabel || 'Plan'}`,
+            buildRichPaymentNotifBody({
+              planLabel: pOrd.planLabel || 'Protection Plan',
+              addons: addonOrds.map((a: any) => ({
+                label: String(a.planLabel || ''),
+                amount: Number(a.amount || 0),
+                kind: String(a.type || ''),
+              })),
+              currency: curr,
+              baseAmount: Number(pOrd.amount || 0),
+              orderedAt: pOrd.createdAt,
+              statusMessage: `Refund${refundId ? ` (#${refundId})` : ''} could not be completed automatically. Please contact support with your Order ID.`,
+            }),
+            { type: 'REFUND_FAILED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
+          );
+        }
       }
     }
 
@@ -1678,7 +1727,7 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
         currency,
         baseAmount: amount,
         orderedAt: now,
-        statusMessage: 'Payment was declined by your card/bank. No amount was charged — tap to retry.',
+        statusMessage: 'Payment was declined by your card/bank. No amount was charged (if debited, auto-refund in 5-7 business days). Tap to retry.',
       }),
       { type: 'PAYMENT_FAILED', route: 'purchase_history', txnId: mainFailedTxnId }
     );
@@ -1799,15 +1848,17 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
             }
           }
 
+          const nowVoid = new Date();
           await Order.updateMany(filter, {
             $set: {
               status: 'refunded',
               paymentStatus: 'refunded',
               planStatus: 'in_active',
               refundInfo: {
-                at: new Date(),
-                completedAt: new Date(),
-                status: 'processed',
+                at: nowVoid,
+                startedAt: nowVoid,
+                expectedBy: new Date(nowVoid.getTime() + 7 * 24 * 60 * 60 * 1000),
+                status: 'created',
                 reason: 'Google Play refund/void',
               },
             },
@@ -1960,7 +2011,7 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
               currency: curr,
               baseAmount: Number(pOrd.amount || 0),
               orderedAt: pOrd.createdAt,
-              statusMessage: 'Pending payment was cancelled before completion. No amount was charged.',
+              statusMessage: 'Pending payment was cancelled before completion. If any amount was debited, it will be auto-refunded within 5-7 business days.',
             }),
             { type: 'PAYMENT_CANCELLED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
           );
@@ -1990,9 +2041,23 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           }
         );
         const revokedOrders = await Order.find({ providerPurchaseToken: purchaseToken }).lean();
+        const nowSubRev = new Date();
         await Order.updateMany(
           { providerPurchaseToken: purchaseToken },
-          { $set: { status: 'refunded', paymentStatus: 'refunded', planStatus: 'in_active', refundInfo: { at: new Date(), reason: 'Google Play refund/void' } } }
+          {
+            $set: {
+              status: 'refunded',
+              paymentStatus: 'refunded',
+              planStatus: 'in_active',
+              refundInfo: {
+                at: nowSubRev,
+                startedAt: nowSubRev,
+                expectedBy: new Date(nowSubRev.getTime() + 7 * 24 * 60 * 60 * 1000),
+                status: 'created',
+                reason: 'Google Play refund/void',
+              },
+            },
+          }
         );
         if (revokedOrders.length > 0) {
           const pOrd: any = revokedOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || revokedOrders[0];

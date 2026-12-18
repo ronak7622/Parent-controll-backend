@@ -1701,6 +1701,17 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
             amount: totalRefundAmt,
             currency: latestRefunded.currency || billingCurrency,
             paymentProvider: latestRefunded.paymentProvider || 'google_play',
+            refundId: latestRefunded.refundInfo?.refundId || null,
+            refundStatus: latestRefunded.refundInfo?.status || 'created',
+            refundStartedAt: latestRefunded.refundInfo?.startedAt
+              ? new Date(latestRefunded.refundInfo.startedAt).toISOString()
+              : new Date(revokedAt).toISOString(),
+            refundCompletedAt: latestRefunded.refundInfo?.completedAt
+              ? new Date(latestRefunded.refundInfo.completedAt).toISOString()
+              : null,
+            refundExpectedBy: latestRefunded.refundInfo?.expectedBy
+              ? new Date(latestRefunded.refundInfo.expectedBy).toISOString()
+              : new Date(new Date(revokedAt).getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
             reason:
               latestRefunded.refundInfo?.reason ||
               'Payment was reversed or charged back by Google Play or your bank.',
