@@ -1785,6 +1785,77 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       }
     } catch (_) {}
 
+    // Check for any processing order that was recently approved so user gets Payment Successful dialog + auto-refresh
+    let recentApprovedProcessingNotice: any = null;
+    try {
+      const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const latestApprovedProc = await Order.findOne({
+        parentUserId,
+        status: { $in: ['completed', 'queued'] },
+        type: { $in: ['plan', 'trial'] },
+        'metadata.parentTxnId': { $exists: false },
+        $or: [
+          { reconcileBy: { $exists: true, $ne: null } },
+          { txnId: /^txn_gplay_pending_/ },
+        ],
+        updatedAt: { $gte: oneDayAgo },
+      })
+        .sort({ updatedAt: -1 })
+        .lean() as any;
+
+      if (latestApprovedProc) {
+        const bundledApproved = latestApprovedProc.txnId
+          ? await Order.find({
+              parentUserId,
+              'metadata.parentTxnId': latestApprovedProc.txnId,
+              status: { $in: ['completed', 'queued'] },
+            })
+              .select('type planLabel amount addonId')
+              .lean()
+          : [];
+        const totalApprovedAmt =
+          Number(latestApprovedProc.amount || 0) +
+          bundledApproved.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
+        const storageAddon: any = bundledApproved.find((a: any) => a.type === 'storage_addon');
+        const liveAddon: any = bundledApproved.find((a: any) => a.type === 'live_addon');
+        const planDoc: any = latestApprovedProc.planId
+          ? await Plan.findOne({ planId: latestApprovedProc.planId }).lean()
+          : null;
+        const addonIds = bundledApproved.map((a: any) => a.addonId).filter(Boolean);
+        const addonDocs = addonIds.length > 0
+          ? await AddonPlan.find({ addonId: { $in: addonIds } }).lean()
+          : [];
+        const addonStorageBytes = addonDocs
+          .filter((a: any) => a.type !== 'live_minutes')
+          .reduce((s: number, a: any) => s + Number(a.storageBytes || 0), 0);
+        const addonLiveMins = addonDocs
+          .filter((a: any) => a.type === 'live_minutes')
+          .reduce((s: number, a: any) => s + Number(a.liveMinutes || 0), 0);
+
+        const baseStorageBytes = Number(planDoc?.storageQuotaBytes || subObj?.allowedStorageBytes || 0);
+        recentApprovedProcessingNotice = {
+          txnId: latestApprovedProc.txnId,
+          orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
+          planLabel: latestApprovedProc.planLabel || planDoc?.name || 'Protection Plan',
+          storageAddonTitle: storageAddon?.planLabel ? String(storageAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
+          liveAddonTitle: liveAddon?.planLabel ? String(liveAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
+          amount: totalApprovedAmt,
+          currency: latestApprovedProc.currency || billingCurrency,
+          paymentProvider: latestApprovedProc.paymentProvider || 'google_play',
+          status: latestApprovedProc.status,
+          isQueued: latestApprovedProc.status === 'queued',
+          validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
+          validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
+          totalStorageBytes: latestApprovedProc.status === 'queued'
+            ? baseStorageBytes + addonStorageBytes
+            : Number(subObj?.allowedStorageBytes || baseStorageBytes + addonStorageBytes),
+          dailyLiveLimitMinutes: Number(planDoc?.dailyLiveLimitMinutes || subObj?.planSnapshot?.dailyLiveLimitMinutes || 60),
+          liveAddonMinutes: addonLiveMins,
+          deviceLimit: Number(planDoc?.deviceLimit ?? subObj?.planSnapshot?.deviceLimit ?? -1),
+        };
+      }
+    } catch (_) {}
+
     return res.json({
       success: true,
       subscription: subObj,
@@ -1793,6 +1864,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       queuedPlan: subscription.queuedPlan,
       recentRevokedNotice,
       recentFailedProcessingNotice,
+      recentApprovedProcessingNotice,
       billingBreakdown,
       lastPurchasedStorageAddonId: subscription.lastPurchasedStorageAddonId,
       lastPurchasedLiveAddonId: subscription.lastPurchasedLiveAddonId,

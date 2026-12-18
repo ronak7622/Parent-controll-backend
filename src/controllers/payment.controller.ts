@@ -1155,6 +1155,190 @@ const resolveGoogleBillingRegion = async (
 
 const processedPubsubMessages = new Set<string>();
 
+/**
+ * Activates or advance-queues a Google Play plan purchase along with any bundled combo add-ons,
+ * updating existing 'processing' main/child orders when a pending purchase is approved.
+ */
+async function fulfillGooglePlayPlanPurchase(params: {
+  parentUserId: string;
+  planId: string;
+  comboAddonIds: string[];
+  normRegion: string;
+  productId: string;
+  purchaseToken: string;
+  verificationOrderId?: string;
+  allowStorageTrim?: boolean;
+  existingMainOrderId?: string;
+}) {
+  const {
+    parentUserId,
+    planId,
+    comboAddonIds,
+    normRegion,
+    productId,
+    purchaseToken,
+    verificationOrderId,
+    allowStorageTrim,
+    existingMainOrderId,
+  } = params;
+
+  const plan = await Plan.findOne({ planId, isActive: true });
+  if (!plan) return null;
+
+  const bundledAddons = comboAddonIds.length > 0
+    ? await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean()
+    : [];
+
+  const extraStorageBytes = bundledAddons
+    .filter((a: any) => a.type !== 'live_minutes' && (a.storageBytes || 0) > 0)
+    .reduce((sum: number, a: any) => sum + Number(a.storageBytes || 0), 0);
+
+  const getAddonAppPrice = (a: any) => {
+    const src = a?.appPriceByRegion || a?.priceByRegion || {};
+    return normRegion === 'IN_INR' ? Number(src.IN_INR ?? 0) : Number(src.OTHER_USD ?? src.HIGH_USD ?? 0);
+  };
+  const storageAddonDoc: any = bundledAddons.find((a: any) => a.type !== 'live_minutes');
+  const liveAddonDoc: any = bundledAddons.find((a: any) => a.type === 'live_minutes');
+
+  const result = await applyEntitlement({
+    parentUserId,
+    type: 'plan',
+    planId: plan.planId,
+    region: normRegion as any,
+    platform: 'app',
+    paymentProvider: 'google_play',
+    providerOrderId: verificationOrderId,
+    providerPurchaseToken: purchaseToken,
+    providerSubscriptionId: purchaseToken,
+    autoRenew: false,
+    allowStorageTrim,
+    existingOrderId: existingMainOrderId,
+    extraStorageBytes,
+    queuedStorageAddon: storageAddonDoc
+      ? {
+          addonId: storageAddonDoc.addonId,
+          name: storageAddonDoc.name,
+          storageBytes: Number(storageAddonDoc.storageBytes || 0),
+          price: getAddonAppPrice(storageAddonDoc),
+        }
+      : undefined,
+    queuedLiveAddon: liveAddonDoc
+      ? {
+          addonId: liveAddonDoc.addonId,
+          name: liveAddonDoc.name,
+          liveMinutes: Number(liveAddonDoc.liveMinutes || 0),
+          price: getAddonAppPrice(liveAddonDoc),
+        }
+      : undefined,
+  });
+
+  // Consume ONLY after main entitlement succeeds (preserves Play token if storage confirmation was needed)
+  await consumeProductPurchase(productId, purchaseToken).catch((e) =>
+    console.warn('[GooglePlay] consumeProductPurchase warning (plan):', e?.message)
+  );
+
+  const parentTxnId = (result.order as any)?.txnId || verificationOrderId || purchaseToken;
+  let latestSubscription = result.subscription;
+  if (bundledAddons.length > 0) {
+    if (result.isQueued) {
+      for (const a of bundledAddons as any[]) {
+        const addonType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
+        const aPrice = getAddonAppPrice(a);
+        const aCurr = normRegion === 'IN_INR' ? '₹' : '$';
+        const updatedPendingAddon = await Order.findOneAndUpdate(
+          {
+            parentUserId,
+            addonId: a.addonId,
+            'metadata.parentTxnId': parentTxnId,
+            status: { $in: ['pending', 'processing'] },
+          },
+          {
+            $set: {
+              type: addonType,
+              planLabel: `${a.name} (Advance Queued)`,
+              amount: aPrice,
+              currency: aCurr,
+              validityStart: (result.order as any)?.validityStart || new Date(),
+              validityEnd: (result.order as any)?.validityEnd || new Date(),
+              status: 'queued',
+              paymentStatus: 'paid',
+              planStatus: 'pending_to_active',
+              paymentProvider: 'google_play',
+              providerOrderId: verificationOrderId,
+              providerPurchaseToken: purchaseToken,
+              autoRenew: false,
+              'metadata.queued': true,
+            },
+          },
+          { new: true }
+        ).catch(() => null);
+
+        if (!updatedPendingAddon) {
+          await Order.create({
+            parentUserId,
+            type: addonType,
+            addonId: a.addonId,
+            planLabel: `${a.name} (Advance Queued)`,
+            amount: aPrice,
+            currency: aCurr,
+            validityStart: (result.order as any)?.validityStart || new Date(),
+            validityEnd: (result.order as any)?.validityEnd || new Date(),
+            txnId: `${parentTxnId}_${a.addonId}`,
+            status: 'queued',
+            paymentStatus: 'paid',
+            planStatus: 'pending_to_active',
+            paymentProvider: 'google_play',
+            providerOrderId: verificationOrderId,
+            providerPurchaseToken: purchaseToken,
+            autoRenew: false,
+            metadata: { region: normRegion, parentTxnId, queued: true },
+          }).catch((e) => console.warn('[GooglePlay Combo] Queued addon order warning:', e?.message));
+        }
+      }
+    } else {
+      for (const a of bundledAddons as any[]) {
+        try {
+          const pendingChildAddon = await Order.findOne({
+            parentUserId,
+            addonId: a.addonId,
+            'metadata.parentTxnId': parentTxnId,
+            status: { $in: ['pending', 'processing'] },
+          }).select('_id').lean();
+          const addonRes = await applyEntitlement({
+            parentUserId,
+            type: a.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
+            addonId: a.addonId,
+            region: normRegion as any,
+            platform: 'app',
+            paymentProvider: 'google_play',
+            providerOrderId: verificationOrderId,
+            providerPurchaseToken: purchaseToken,
+            autoRenew: false,
+            customTxnId: `${parentTxnId}_${a.addonId}`,
+            parentTxnId,
+            existingOrderId: pendingChildAddon?._id ? String(pendingChildAddon._id) : undefined,
+          });
+          latestSubscription = addonRes.subscription;
+        } catch (aErr: any) {
+          console.error('[GooglePlay Combo] Bundled addon applyEntitlement failed:', aErr?.message);
+        }
+      }
+    }
+  }
+
+  const totalCombinedPrice =
+    Number((result.order as any)?.amount ?? 0) +
+    bundledAddons.reduce((s: number, a: any) => s + getAddonAppPrice(a), 0);
+
+  return {
+    subscription: latestSubscription,
+    order: result.order,
+    totalCombinedPrice,
+    isQueued: result.isQueued,
+    comboApplied: bundledAddons.length > 0,
+  };
+}
+
 export const verifyGooglePayment = async (req: Request, res: Response) => {
   try {
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
@@ -1234,7 +1418,9 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
       }
 
       // Reuse a processing order that was recorded for this user while this purchase was pending (if any)
-      const pendingOrder = await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken });
+      const pendingOrder =
+        (await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken, 'metadata.parentTxnId': { $exists: false } })) ||
+        (await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken }));
 
       // 3. Verify product purchase with Google Play Developer API (purchases.products.get)
       // In manual renewal / one-time consumable model, ALL items (plans, addons, combos) are consumable products
@@ -1302,58 +1488,18 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
       });
     } else {
       // One-time plan purchase (single plan OR combo <planId>__<addonId1>[__<addonId2>])
-      const plan = await Plan.findOne({ planId: internalId, isActive: true });
-      if (!plan) {
-        return res.status(404).json({ success: false, message: `Plan not found for productId: ${productId}` });
-      }
-
-      const bundledAddons = comboAddonIds.length > 0
-        ? await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean()
-        : [];
-
-      const extraStorageBytes = bundledAddons
-        .filter((a: any) => a.type !== 'live_minutes' && (a.storageBytes || 0) > 0)
-        .reduce((sum: number, a: any) => sum + Number(a.storageBytes || 0), 0);
-
-      const getAddonAppPrice = (a: any) => {
-        const src = a?.appPriceByRegion || a?.priceByRegion || {};
-        return normRegion === 'IN_INR' ? Number(src.IN_INR ?? 0) : Number(src.OTHER_USD ?? src.HIGH_USD ?? 0);
-      };
-      const storageAddonDoc: any = bundledAddons.find((a: any) => a.type !== 'live_minutes');
-      const liveAddonDoc: any = bundledAddons.find((a: any) => a.type === 'live_minutes');
-
-      let result;
+      let fulfilled: Awaited<ReturnType<typeof fulfillGooglePlayPlanPurchase>>;
       try {
-        result = await applyEntitlement({
+        fulfilled = await fulfillGooglePlayPlanPurchase({
           parentUserId,
-          type: 'plan',
-          planId: plan.planId,
-          region: normRegion,
-          platform: 'app',
-          paymentProvider: 'google_play',
-          providerOrderId: verification.orderId,
-          providerPurchaseToken: purchaseToken,
-          providerSubscriptionId: purchaseToken,
-          autoRenew: false,
+          planId: internalId,
+          comboAddonIds,
+          normRegion,
+          productId,
+          purchaseToken,
+          verificationOrderId: verification.orderId,
           allowStorageTrim,
-          existingOrderId: pendingOrder?._id?.toString(),
-          extraStorageBytes,
-          queuedStorageAddon: storageAddonDoc
-            ? {
-                addonId: storageAddonDoc.addonId,
-                name: storageAddonDoc.name,
-                storageBytes: Number(storageAddonDoc.storageBytes || 0),
-                price: getAddonAppPrice(storageAddonDoc),
-              }
-            : undefined,
-          queuedLiveAddon: liveAddonDoc
-            ? {
-                addonId: liveAddonDoc.addonId,
-                name: liveAddonDoc.name,
-                liveMinutes: Number(liveAddonDoc.liveMinutes || 0),
-                price: getAddonAppPrice(liveAddonDoc),
-              }
-            : undefined,
+          existingMainOrderId: pendingOrder?._id?.toString(),
         });
       } catch (entErr: any) {
         if (String(entErr?.message || '').includes('STORAGE_DOWNGRADE_NEEDS_CONFIRM')) {
@@ -1366,105 +1512,17 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
         throw entErr;
       }
 
-      // Consume ONLY after main entitlement succeeds (preserves Play token if storage confirmation was needed)
-      await consumeProductPurchase(productId, purchaseToken).catch((e) =>
-        console.warn('[GooglePlay] consumeProductPurchase warning (plan):', e?.message)
-      );
-
-      // Apply bundled combo addons right away (or record queued addon orders if advance-queued)
-      const parentTxnId = (result.order as any)?.txnId || verification.orderId || purchaseToken;
-      let latestSubscription = result.subscription;
-      if (bundledAddons.length > 0) {
-        if (result.isQueued) {
-          for (const a of bundledAddons as any[]) {
-            const addonType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
-            const aPrice = getAddonAppPrice(a);
-            const aCurr = normRegion === 'IN_INR' ? '₹' : '$';
-            const updatedPendingAddon = await Order.findOneAndUpdate(
-              {
-                parentUserId,
-                addonId: a.addonId,
-                'metadata.parentTxnId': parentTxnId,
-                status: { $in: ['pending', 'processing'] },
-              },
-              {
-                $set: {
-                  type: addonType,
-                  planLabel: `${a.name} (Advance Queued)`,
-                  amount: aPrice,
-                  currency: aCurr,
-                  validityStart: (result.order as any)?.validityStart || new Date(),
-                  validityEnd: (result.order as any)?.validityEnd || new Date(),
-                  status: 'queued',
-                  paymentStatus: 'paid',
-                  planStatus: 'pending_to_active',
-                  paymentProvider: 'google_play',
-                  providerOrderId: verification.orderId,
-                  providerPurchaseToken: purchaseToken,
-                  autoRenew: false,
-                  'metadata.queued': true,
-                },
-              },
-              { new: true }
-            ).catch(() => null);
-
-            if (!updatedPendingAddon) {
-              await Order.create({
-                parentUserId,
-                type: addonType,
-                addonId: a.addonId,
-                planLabel: `${a.name} (Advance Queued)`,
-                amount: aPrice,
-                currency: aCurr,
-                validityStart: (result.order as any)?.validityStart || new Date(),
-                validityEnd: (result.order as any)?.validityEnd || new Date(),
-                txnId: `${parentTxnId}_${a.addonId}`,
-                status: 'queued',
-                paymentStatus: 'paid',
-                planStatus: 'pending_to_active',
-                paymentProvider: 'google_play',
-                providerOrderId: verification.orderId,
-                providerPurchaseToken: purchaseToken,
-                autoRenew: false,
-                metadata: { region: normRegion, parentTxnId, queued: true },
-              }).catch((e) => console.warn('[GooglePlay Combo] Queued addon order warning:', e?.message));
-            }
-          }
-        } else {
-          for (const a of bundledAddons as any[]) {
-            try {
-              const addonRes = await applyEntitlement({
-                parentUserId,
-                type: a.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
-                addonId: a.addonId,
-                region: normRegion,
-                platform: 'app',
-                paymentProvider: 'google_play',
-                providerOrderId: verification.orderId,
-                providerPurchaseToken: purchaseToken,
-                autoRenew: false,
-                customTxnId: `${parentTxnId}_${a.addonId}`,
-                parentTxnId,
-              });
-              latestSubscription = addonRes.subscription;
-            } catch (aErr: any) {
-              console.error('[GooglePlay Combo] Bundled addon applyEntitlement failed:', aErr?.message);
-            }
-          }
-        }
+      if (!fulfilled) {
+        return res.status(404).json({ success: false, message: `Plan not found for productId: ${productId}` });
       }
-
-      const totalCombinedPrice =
-        Number((result.order as any)?.amount ?? 0) +
-        bundledAddons.reduce((s: number, a: any) => s + getAddonAppPrice(a), 0);
 
       return res.json({
         success: true,
-        subscription: latestSubscription,
-        order: result.order,
-        totalCombinedPrice,
-        isQueued: result.isQueued,
-        comboApplied: bundledAddons.length > 0,
+        subscription: fulfilled.subscription,
+        order: fulfilled.order,
+        totalCombinedPrice: fulfilled.totalCombinedPrice,
+        isQueued: fulfilled.isQueued,
+        comboApplied: fulfilled.comboApplied,
       });
     }
     });
@@ -1947,24 +2005,34 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           if (!existingOrder) {
             const verification = await verifyProductPurchase(sku, purchaseToken);
             if (verification.valid && verification.consumptionState !== 1) {
-              const pendingOrder = await Order.findOne({
-                $or: [
-                  { providerPurchaseToken: purchaseToken },
-                  { providerOrderId: verification.orderId },
-                ],
-              });
+              const pendingOrder =
+                (await Order.findOne({
+                  $or: [
+                    { providerPurchaseToken: purchaseToken },
+                    { providerOrderId: verification.orderId },
+                  ],
+                  'metadata.parentTxnId': { $exists: false },
+                })) ||
+                (await Order.findOne({
+                  $or: [
+                    { providerPurchaseToken: purchaseToken },
+                    { providerOrderId: verification.orderId },
+                  ],
+                }));
 
               const parentUserId = pendingOrder?.parentUserId;
               if (parentUserId) {
                 const mapped = mapGoogleProductIdToInternal(sku);
-                if (mapped?.type === 'addon') {
+                const comboAddonIds = mapped?.addonIds || [];
+                const normRegion = (pendingOrder?.metadata as any)?.region || 'OTHER_USD';
+                if (mapped?.type === 'addon' && comboAddonIds.length === 0) {
                   const addon = await AddonPlan.findOne({ addonId: mapped.internalId, isActive: true });
                   if (addon) {
                     await applyEntitlement({
                       parentUserId,
                       type: addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
                       addonId: addon.addonId,
-                      region: (pendingOrder?.metadata as any)?.region || 'OTHER_USD',
+                      region: normRegion,
                       platform: 'app',
                       paymentProvider: 'google_play',
                       providerOrderId: verification.orderId,
@@ -1976,23 +2044,18 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
                   }
                 } else {
                   const planId = mapped?.internalId || sku;
-                  const plan = await Plan.findOne({ planId, isActive: true });
-                  if (plan) {
-                    await applyEntitlement({
-                      parentUserId,
-                      type: 'plan',
-                      planId: plan.planId,
-                      region: (pendingOrder?.metadata as any)?.region || 'OTHER_USD',
-                      platform: 'app',
-                      paymentProvider: 'google_play',
-                      providerOrderId: verification.orderId,
-                      providerPurchaseToken: purchaseToken,
-                      providerSubscriptionId: purchaseToken,
-                      autoRenew: false,
-                      existingOrderId: String(pendingOrder._id),
-                    });
-                    await consumeProductPurchase(sku, purchaseToken).catch(() => {});
-                  }
+                  await fulfillGooglePlayPlanPurchase({
+                    parentUserId: String(parentUserId),
+                    planId,
+                    comboAddonIds,
+                    normRegion,
+                    productId: sku,
+                    purchaseToken,
+                    verificationOrderId: verification.orderId,
+                    existingMainOrderId: String(pendingOrder._id),
+                  }).catch((e) =>
+                    console.error('[GooglePlay Webhook] fulfillGooglePlayPlanPurchase error:', e?.message)
+                  );
                 }
               }
             }
