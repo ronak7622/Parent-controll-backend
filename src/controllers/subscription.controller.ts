@@ -1832,7 +1832,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
           .filter((a: any) => a.type === 'live_minutes')
           .reduce((s: number, a: any) => s + Number(a.liveMinutes || 0), 0);
 
-        const baseStorageBytes = Number(planDoc?.storageQuotaBytes || subObj?.allowedStorageBytes || 0);
+        const baseStorageBytes = Number(planDoc?.storageBytes ?? planDoc?.storageQuotaBytes ?? subObj?.allowedStorageBytes ?? 0);
         recentApprovedProcessingNotice = {
           txnId: latestApprovedProc.txnId,
           orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
