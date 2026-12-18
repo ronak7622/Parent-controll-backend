@@ -1836,7 +1836,7 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
                 currency: curr,
                 baseAmount: Number(pOrd.amount || 0),
                 orderedAt: pOrd.createdAt,
-                statusMessage: 'Refunded/reversed by Google Play or your bank. Monitoring from this plan has been paused.',
+                statusMessage: 'Payment was voided/refunded by Google Play (bank credit may take 3-7 business days). Monitoring from this plan has been paused.',
               }),
               { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
             );

@@ -473,8 +473,9 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     }
 
     if (!order && providerOrderId) {
+      const expectedAddonType = addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
       order = await Order.findOneAndUpdate(
-        { providerOrderId, parentUserId },
+        { providerOrderId, parentUserId, addonId: addon.addonId, type: expectedAddonType },
         {
           $set: {
             status: 'completed',
@@ -751,13 +752,36 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
   // Dual-path RESUME signal to child devices
   await sendResumeSignal(parentUserId, expireAt, graceEndsAt);
 
+  const immediateAddonsList: Array<{ label: string; amount: number; kind?: string }> = [];
+  if (params.queuedStorageAddon) {
+    immediateAddonsList.push({
+      label: String(params.queuedStorageAddon.name || 'Storage Add-on'),
+      amount: Number(params.queuedStorageAddon.price || 0),
+      kind: 'storage_addon',
+    });
+  }
+  if (params.queuedLiveAddon) {
+    immediateAddonsList.push({
+      label: String(params.queuedLiveAddon.name || 'Live Min Add-on'),
+      amount: Number(params.queuedLiveAddon.price || 0),
+      kind: 'live_addon',
+    });
+  }
+  const immediateTotalPrice =
+    price +
+    Number(params.queuedStorageAddon?.price || 0) +
+    Number(params.queuedLiveAddon?.price || 0);
+
   sendPlanPurchaseNotification({
     parentUserId,
     kind: 'active',
     planName: plan.name,
-    priceFormatted: `${currency}${price}`,
+    priceFormatted: `${currency}${immediateTotalPrice}`,
     activeDate: startAt,
     expiryDate: expireAt,
+    currency,
+    baseAmount: price,
+    addons: immediateAddonsList,
   }).catch(() => {});
 
   return { subscription: updatedSub, order, isQueued: false };
