@@ -1696,6 +1696,8 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
             txnId: latestRefunded.txnId,
             orderId: latestRefunded.providerOrderId || latestRefunded.txnId,
             planLabel: latestRefunded.planLabel || 'Protection Plan',
+            isAddonOnly: latestRefunded.type === 'storage_addon' || latestRefunded.type === 'live_addon',
+            addonType: (latestRefunded.type === 'storage_addon' || latestRefunded.type === 'live_addon') ? latestRefunded.type : null,
             storageAddonTitle: storageAddon?.planLabel || null,
             liveAddonTitle: liveAddon?.planLabel || null,
             amount: totalRefundAmt,
@@ -1728,7 +1730,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       const latestFailedProc = await Order.findOne({
         parentUserId,
         status: { $in: ['failed', 'cancelled'] },
-        type: { $in: ['plan', 'trial'] },
+        type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
         'metadata.parentTxnId': { $exists: false },
         $or: [
           { reconcileBy: { $exists: true, $ne: null } },
@@ -1768,6 +1770,8 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
             txnId: latestFailedProc.txnId,
             orderId: latestFailedProc.providerOrderId || latestFailedProc.txnId,
             planLabel: latestFailedProc.planLabel || 'Protection Plan',
+            isAddonOnly: latestFailedProc.type === 'storage_addon' || latestFailedProc.type === 'live_addon',
+            addonType: (latestFailedProc.type === 'storage_addon' || latestFailedProc.type === 'live_addon') ? latestFailedProc.type : null,
             storageAddonTitle: storageAddon?.planLabel || null,
             liveAddonTitle: liveAddon?.planLabel || null,
             amount: totalFailedAmt,
@@ -1792,7 +1796,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       const latestApprovedProc = await Order.findOne({
         parentUserId,
         status: { $in: ['completed', 'queued'] },
-        type: { $in: ['plan', 'trial'] },
+        type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
         'metadata.parentTxnId': { $exists: false },
         $or: [
           { reconcileBy: { $exists: true, $ne: null } },
@@ -1804,6 +1808,36 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         .lean() as any;
 
       if (latestApprovedProc) {
+        const isStandaloneAddon =
+          latestApprovedProc.type === 'storage_addon' || latestApprovedProc.type === 'live_addon';
+        if (isStandaloneAddon) {
+          const standaloneAddonDoc: any = latestApprovedProc.addonId
+            ? await AddonPlan.findOne({ addonId: latestApprovedProc.addonId }).lean()
+            : null;
+          const addonBytes = Number(standaloneAddonDoc?.storageBytes || 0);
+          const addonMins = Number(standaloneAddonDoc?.liveMinutes || 0);
+          recentApprovedProcessingNotice = {
+            txnId: latestApprovedProc.txnId,
+            orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
+            planLabel: latestApprovedProc.planLabel || standaloneAddonDoc?.name || 'Booster Pack',
+            isAddonOnly: true,
+            addonType: latestApprovedProc.type,
+            storageAddonTitle: latestApprovedProc.type === 'storage_addon' ? (latestApprovedProc.planLabel || standaloneAddonDoc?.name || null) : null,
+            liveAddonTitle: latestApprovedProc.type === 'live_addon' ? (latestApprovedProc.planLabel || standaloneAddonDoc?.name || null) : null,
+            amount: Number(latestApprovedProc.amount || 0),
+            currency: latestApprovedProc.currency || billingCurrency,
+            paymentProvider: latestApprovedProc.paymentProvider || 'google_play',
+            status: latestApprovedProc.status,
+            isQueued: false,
+            validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
+            validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
+            totalStorageBytes: addonBytes,
+            addonStorageBytes: addonBytes,
+            dailyLiveLimitMinutes: Number(subObj?.planSnapshot?.liveLimitPerDayInMinutes ?? 60),
+            liveAddonMinutes: addonMins,
+            deviceLimit: Number(subObj?.planSnapshot?.deviceLimit ?? -1),
+          };
+        } else {
         const bundledApproved = latestApprovedProc.txnId
           ? await Order.find({
               parentUserId,
@@ -1837,6 +1871,8 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
           txnId: latestApprovedProc.txnId,
           orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
           planLabel: latestApprovedProc.planLabel || planDoc?.name || 'Protection Plan',
+          isAddonOnly: false,
+          addonType: null,
           storageAddonTitle: storageAddon?.planLabel ? String(storageAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
           liveAddonTitle: liveAddon?.planLabel ? String(liveAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
           amount: totalApprovedAmt,
@@ -1853,6 +1889,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
           liveAddonMinutes: addonLiveMins,
           deviceLimit: Number(planDoc?.deviceLimit ?? subObj?.planSnapshot?.deviceLimit ?? -1),
         };
+        }
       }
     } catch (_) {}
 

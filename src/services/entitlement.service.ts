@@ -271,6 +271,36 @@ export async function sendPlanPurchaseNotification(params: {
   }
 }
 
+export async function sendAddonPurchaseNotification(params: {
+  parentUserId: string;
+  addonName: string;
+  addonType: 'storage' | 'live_minutes';
+  priceFormatted: string;
+  quotaLabel: string;
+  expiryDate?: Date | null;
+}): Promise<void> {
+  try {
+    const { parentUserId, addonName, addonType, priceFormatted, quotaLabel, expiryDate } = params;
+    const cleanName = String(addonName || '').replace(/^\+\s*/, '').trim() || 'Booster Pack';
+    const expiryStr = expiryDate ? formatNotifDate(expiryDate) : 'Current plan validity';
+    const icon = addonType === 'live_minutes' ? '⚡' : '📦';
+    const title = `${icon} Booster Added! ${cleanName}`;
+    const body =
+      `Booster: ${cleanName}\n` +
+      `Paid: ${priceFormatted} · Added: ${quotaLabel}\n` +
+      `Valid Till: ${expiryStr}\n` +
+      `Your booster quota is now active and ready to use!`;
+
+    await sendFcmTopicNotification(`parent_${parentUserId}`, title, body, {
+      type: 'addon_purchased',
+      addonType,
+      addonName: cleanName,
+    });
+  } catch (err: any) {
+    console.warn('[AddonNotification] Warning sending purchase notification:', err?.message);
+  }
+}
+
 /**
  * Sends dual-path SUBSCRIPTION_RESUME to all child devices of parent.
  */
@@ -516,6 +546,23 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
         autoRenew: false,
         ...computeGstFields(price),
         metadata: { region, addonType: addon.type, ...(parentTxnId ? { parentTxnId } : {}) } });
+    }
+
+    if (!skipNotification && !parentTxnId) {
+      const addedQuotaLabel =
+        addon.type === 'live_minutes'
+          ? `+${addon.liveMinutes || 0} mins`
+          : `+${((addon.storageBytes || 0) >= 1024 * 1024 * 1024
+              ? `${Math.round((addon.storageBytes || 0) / (1024 * 1024 * 1024))} GB`
+              : `${Math.round((addon.storageBytes || 0) / (1024 * 1024))} MB`)}`;
+      sendAddonPurchaseNotification({
+        parentUserId,
+        addonName: addon.name,
+        addonType: addon.type === 'live_minutes' ? 'live_minutes' : 'storage',
+        priceFormatted: `${currency}${price}`,
+        quotaLabel: addedQuotaLabel,
+        expiryDate: updatedSub.expireAt,
+      }).catch(() => {});
     }
 
     return { subscription: updatedSub, order, isQueued: false };
