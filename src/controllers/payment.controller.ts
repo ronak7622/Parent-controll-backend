@@ -645,6 +645,14 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         return res.status(404).json({ success: false, message: 'Matching order not found' });
       }
 
+      // Mark order group as directly verified inside active checkout so background approved-notice dialog doesn't duplicate
+      const directFilter = resolvedOrderId
+        ? { providerOrderId: resolvedOrderId, parentUserId }
+        : { _id: (grantResult.order as any)?._id, parentUserId };
+      await Order.updateMany(directFilter, {
+        $set: { 'metadata.directCheckoutVerified': true },
+      }).catch(() => {});
+
       return res.json({
         success: true,
         message: 'Payment verified successfully and entitlement applied.',

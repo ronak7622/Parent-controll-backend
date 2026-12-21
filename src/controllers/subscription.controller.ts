@@ -1824,6 +1824,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         status: { $in: ['completed', 'queued'] },
         type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
         'metadata.parentTxnId': { $exists: false },
+        'metadata.directCheckoutVerified': { $ne: true },
         $or: [
           { reconcileBy: { $exists: true, $ne: null } },
           { txnId: /^txn_gplay_pending_/ },
