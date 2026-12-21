@@ -293,11 +293,13 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
         phoneNumber: user.phoneNumber || '',
         email: user.email || '',
         name: formatCleanNameFromEmail(user.email, user.name),
+        displayName: formatCleanNameFromEmail(user.email, user.name),
         emailVerified: user.emailVerified ?? false,
         languageCode: user.languageCode || 'en',
         timezone: user.timezone || user.timeZone || 'Asia/Kolkata',
         primaryProvider: user.primaryProvider,
         linkedProviders: user.linkedProviders || [],
+        createdAt: user.createdAt,
       },
     });
   } catch (error: any) {
