@@ -482,6 +482,18 @@ export class SubscriptionJob {
           g.failedAt = new Date();
           g.failureReason = 'Google Play pending purchase did not complete in time.';
           await g.save();
+          if (g.parentUserId) {
+            try {
+              getSignalingIo()
+                ?.to(`parent_${String(g.parentUserId)}`)
+                .emit('subscription-updated', {
+                  event: 'payment_failed',
+                  txnId: String(g.txnId || ''),
+                  status: 'failed',
+                  timestamp: new Date().toISOString(),
+                });
+            } catch (_) {}
+          }
         } catch (ge: any) {
           console.error('[PAYMENT-RECONCILE] google stale error', g._id?.toString(), ge?.message);
         }

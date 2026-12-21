@@ -442,6 +442,7 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
   reason: string;
   paymentId?: string;
   paymentMethod?: string;
+  directCheckoutFailed?: boolean;
 }): Promise<number> {
   const {
     providerOrderId,
@@ -451,6 +452,7 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
     reason,
     paymentId,
     paymentMethod,
+    directCheckoutFailed,
   } = params;
 
   const filter: any = {
@@ -482,6 +484,7 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
       failureReason: reason,
       ...(paymentId ? { providerPaymentId: paymentId } : {}),
       ...(paymentMethod ? { paymentMethod } : {}),
+      ...(directCheckoutFailed ? { 'metadata.directCheckoutFailed': true } : {}),
     },
   });
 

@@ -1222,6 +1222,291 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
   }
 };
 
+async function resolveLifecycleNotices(params: {
+  parentUserId: string;
+  billingCurrency: string;
+  subObj: any | null;
+}) {
+  const { parentUserId, billingCurrency, subObj } = params;
+
+  const inferNoticeProvider = (ord: any): string => {
+    const explicit = String(ord?.paymentProvider || '').trim().toLowerCase();
+    if (explicit && explicit !== 'none') return explicit;
+    const pOrderId = String(ord?.providerOrderId || '');
+    const tId = String(ord?.txnId || '');
+    if (pOrderId.startsWith('order_') || tId.startsWith('order_') || ord?.paymentMethod) {
+      return 'razorpay';
+    }
+    if (tId.startsWith('GPA.') || ord?.providerPurchaseToken) {
+      return 'google_play';
+    }
+    return 'razorpay';
+  };
+
+  let recentRevokedNotice: any = null;
+  try {
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const latestRefunded = await Order.findOne({
+      parentUserId,
+      status: 'refunded',
+      'metadata.parentTxnId': { $exists: false },
+      updatedAt: { $gte: thirtyDaysAgo },
+    })
+      .sort({ updatedAt: -1 })
+      .lean() as any;
+
+    if (latestRefunded) {
+      const revokedAt = latestRefunded.refundInfo?.at || latestRefunded.updatedAt;
+      const newerPaidOrder = await Order.findOne({
+        parentUserId,
+        status: { $in: ['completed', 'queued'] },
+        createdAt: { $gt: revokedAt },
+      })
+        .select('_id')
+        .lean();
+
+      if (!newerPaidOrder) {
+        const bundledRefunded = latestRefunded.txnId
+          ? await Order.find({
+              parentUserId,
+              'metadata.parentTxnId': latestRefunded.txnId,
+            })
+              .select('type planLabel amount')
+              .lean()
+          : [];
+        const totalRefundAmt =
+          Number(latestRefunded.amount || 0) +
+          bundledRefunded.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
+        const storageAddon = bundledRefunded.find((a: any) => a.type === 'storage_addon');
+        const liveAddon = bundledRefunded.find((a: any) => a.type === 'live_addon');
+        const resolvedProv = inferNoticeProvider(latestRefunded);
+
+        recentRevokedNotice = {
+          txnId: latestRefunded.txnId,
+          orderId: latestRefunded.providerOrderId || latestRefunded.txnId,
+          providerOrderId: latestRefunded.providerOrderId || null,
+          providerPaymentId: latestRefunded.providerPaymentId || null,
+          planLabel: latestRefunded.planLabel || 'Protection Plan',
+          isAddonOnly: latestRefunded.type === 'storage_addon' || latestRefunded.type === 'live_addon',
+          addonType: (latestRefunded.type === 'storage_addon' || latestRefunded.type === 'live_addon') ? latestRefunded.type : null,
+          storageAddonTitle: storageAddon?.planLabel || null,
+          liveAddonTitle: liveAddon?.planLabel || null,
+          amount: totalRefundAmt,
+          currency: latestRefunded.currency || billingCurrency,
+          paymentProvider: resolvedProv,
+          paymentMethod: latestRefunded.paymentMethod || null,
+          refundId: latestRefunded.refundInfo?.refundId || null,
+          refundStatus: latestRefunded.refundInfo?.status || 'created',
+          refundStartedAt: latestRefunded.refundInfo?.startedAt
+            ? new Date(latestRefunded.refundInfo.startedAt).toISOString()
+            : new Date(revokedAt).toISOString(),
+          refundCompletedAt: latestRefunded.refundInfo?.completedAt
+            ? new Date(latestRefunded.refundInfo.completedAt).toISOString()
+            : null,
+          refundExpectedBy: latestRefunded.refundInfo?.expectedBy
+            ? new Date(latestRefunded.refundInfo.expectedBy).toISOString()
+            : new Date(new Date(revokedAt).getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+          reason:
+            latestRefunded.refundInfo?.reason ||
+            (resolvedProv === 'razorpay'
+              ? 'Payment was refunded or reversed via Razorpay or your bank.'
+              : 'Payment was reversed or charged back by Google Play or your bank.'),
+          revokedAt: new Date(revokedAt).toISOString(),
+        };
+      }
+    }
+  } catch (_) {}
+
+  let recentFailedProcessingNotice: any = null;
+  try {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const latestFailedProc = await Order.findOne({
+      parentUserId,
+      status: { $in: ['failed', 'cancelled'] },
+      type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
+      'metadata.parentTxnId': { $exists: false },
+      'metadata.directCheckoutFailed': { $ne: true },
+      $or: [
+        { reconcileBy: { $exists: true, $ne: null } },
+        { txnId: /^txn_gplay_pending_/ },
+      ],
+      updatedAt: { $gte: sevenDaysAgo },
+    })
+      .sort({ updatedAt: -1 })
+      .lean() as any;
+
+    if (latestFailedProc) {
+      const failedTime = latestFailedProc.failedAt || latestFailedProc.updatedAt;
+      const newerPaidOrder = await Order.findOne({
+        parentUserId,
+        status: { $in: ['completed', 'queued'] },
+        createdAt: { $gt: failedTime },
+      })
+        .select('_id')
+        .lean();
+
+      if (!newerPaidOrder) {
+        const bundledFailed = latestFailedProc.txnId
+          ? await Order.find({
+              parentUserId,
+              'metadata.parentTxnId': latestFailedProc.txnId,
+            })
+              .select('type planLabel amount')
+              .lean()
+          : [];
+        const totalFailedAmt =
+          Number(latestFailedProc.amount || 0) +
+          bundledFailed.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
+        const storageAddon = bundledFailed.find((a: any) => a.type === 'storage_addon');
+        const liveAddon = bundledFailed.find((a: any) => a.type === 'live_addon');
+        const resolvedProv = inferNoticeProvider(latestFailedProc);
+
+        recentFailedProcessingNotice = {
+          txnId: latestFailedProc.txnId,
+          orderId: latestFailedProc.providerOrderId || latestFailedProc.txnId,
+          providerOrderId: latestFailedProc.providerOrderId || null,
+          providerPaymentId: latestFailedProc.providerPaymentId || null,
+          planLabel: latestFailedProc.planLabel || 'Protection Plan',
+          isAddonOnly: latestFailedProc.type === 'storage_addon' || latestFailedProc.type === 'live_addon',
+          addonType: (latestFailedProc.type === 'storage_addon' || latestFailedProc.type === 'live_addon') ? latestFailedProc.type : null,
+          storageAddonTitle: storageAddon?.planLabel || null,
+          liveAddonTitle: liveAddon?.planLabel || null,
+          amount: totalFailedAmt,
+          currency: latestFailedProc.currency || billingCurrency,
+          paymentProvider: resolvedProv,
+          paymentMethod: latestFailedProc.paymentMethod || null,
+          status: latestFailedProc.status,
+          reason:
+            latestFailedProc.failureReason ||
+            (latestFailedProc.status === 'cancelled'
+              ? 'Pending payment was cancelled before completion.'
+              : resolvedProv === 'razorpay'
+              ? 'Payment confirmation was declined by your bank/UPI or Razorpay.'
+              : 'Payment confirmation was declined by your bank or Google Play.'),
+          failedAt: new Date(failedTime).toISOString(),
+        };
+      }
+    }
+  } catch (_) {}
+
+  let recentApprovedProcessingNotice: any = null;
+  try {
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const latestApprovedProc = await Order.findOne({
+      parentUserId,
+      status: { $in: ['completed', 'queued'] },
+      type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
+      'metadata.parentTxnId': { $exists: false },
+      'metadata.directCheckoutVerified': { $ne: true },
+      $or: [
+        { reconcileBy: { $exists: true, $ne: null } },
+        { txnId: /^txn_gplay_pending_/ },
+      ],
+      updatedAt: { $gte: oneDayAgo },
+    })
+      .sort({ updatedAt: -1 })
+      .lean() as any;
+
+    if (latestApprovedProc) {
+      const resolvedProv = inferNoticeProvider(latestApprovedProc);
+      const isStandaloneAddon =
+        latestApprovedProc.type === 'storage_addon' || latestApprovedProc.type === 'live_addon';
+      if (isStandaloneAddon) {
+        const standaloneAddonDoc: any = latestApprovedProc.addonId
+          ? await AddonPlan.findOne({ addonId: latestApprovedProc.addonId }).lean()
+          : null;
+        const addonBytes = Number(standaloneAddonDoc?.storageBytes || 0);
+        const addonMins = Number(standaloneAddonDoc?.liveMinutes || 0);
+        recentApprovedProcessingNotice = {
+          txnId: latestApprovedProc.txnId,
+          orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
+          providerOrderId: latestApprovedProc.providerOrderId || null,
+          providerPaymentId: latestApprovedProc.providerPaymentId || null,
+          planLabel: latestApprovedProc.planLabel || standaloneAddonDoc?.name || 'Booster Pack',
+          isAddonOnly: true,
+          addonType: latestApprovedProc.type,
+          storageAddonTitle: latestApprovedProc.type === 'storage_addon' ? (latestApprovedProc.planLabel || standaloneAddonDoc?.name || null) : null,
+          liveAddonTitle: latestApprovedProc.type === 'live_addon' ? (latestApprovedProc.planLabel || standaloneAddonDoc?.name || null) : null,
+          amount: Number(latestApprovedProc.amount || 0),
+          currency: latestApprovedProc.currency || billingCurrency,
+          paymentProvider: resolvedProv,
+          paymentMethod: latestApprovedProc.paymentMethod || null,
+          status: latestApprovedProc.status,
+          isQueued: false,
+          validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
+          validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
+          totalStorageBytes: addonBytes,
+          addonStorageBytes: addonBytes,
+          dailyLiveLimitMinutes: Number(subObj?.planSnapshot?.liveLimitPerDayInMinutes ?? 60),
+          liveAddonMinutes: addonMins,
+          deviceLimit: Number(subObj?.planSnapshot?.deviceLimit ?? -1),
+        };
+      } else {
+        const bundledApproved = latestApprovedProc.txnId
+          ? await Order.find({
+              parentUserId,
+              'metadata.parentTxnId': latestApprovedProc.txnId,
+              status: { $in: ['completed', 'queued'] },
+            })
+              .select('type planLabel amount addonId')
+              .lean()
+          : [];
+        const totalApprovedAmt =
+          Number(latestApprovedProc.amount || 0) +
+          bundledApproved.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
+        const storageAddon: any = bundledApproved.find((a: any) => a.type === 'storage_addon');
+        const liveAddon: any = bundledApproved.find((a: any) => a.type === 'live_addon');
+        const planDoc: any = latestApprovedProc.planId
+          ? await Plan.findOne({ planId: latestApprovedProc.planId }).lean()
+          : null;
+        const addonIds = bundledApproved.map((a: any) => a.addonId).filter(Boolean);
+        const addonDocs = addonIds.length > 0
+          ? await AddonPlan.find({ addonId: { $in: addonIds } }).lean()
+          : [];
+        const addonStorageBytes = addonDocs
+          .filter((a: any) => a.type !== 'live_minutes')
+          .reduce((s: number, a: any) => s + Number(a.storageBytes || 0), 0);
+        const addonLiveMins = addonDocs
+          .filter((a: any) => a.type === 'live_minutes')
+          .reduce((s: number, a: any) => s + Number(a.liveMinutes || 0), 0);
+
+        const baseStorageBytes = Number(planDoc?.storageBytes ?? planDoc?.storageQuotaBytes ?? subObj?.allowedStorageBytes ?? 0);
+        recentApprovedProcessingNotice = {
+          txnId: latestApprovedProc.txnId,
+          orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
+          providerOrderId: latestApprovedProc.providerOrderId || null,
+          providerPaymentId: latestApprovedProc.providerPaymentId || null,
+          planLabel: latestApprovedProc.planLabel || planDoc?.name || 'Protection Plan',
+          isAddonOnly: false,
+          addonType: null,
+          storageAddonTitle: storageAddon?.planLabel ? String(storageAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
+          liveAddonTitle: liveAddon?.planLabel ? String(liveAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
+          amount: totalApprovedAmt,
+          currency: latestApprovedProc.currency || billingCurrency,
+          paymentProvider: resolvedProv,
+          paymentMethod: latestApprovedProc.paymentMethod || null,
+          status: latestApprovedProc.status,
+          isQueued: latestApprovedProc.status === 'queued',
+          validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
+          validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
+          totalStorageBytes: latestApprovedProc.status === 'queued'
+            ? baseStorageBytes + addonStorageBytes
+            : Math.max(Number(subObj?.allowedStorageBytes || 0), baseStorageBytes + addonStorageBytes),
+          dailyLiveLimitMinutes: Number(planDoc?.liveLimitPerDayInMinutes ?? planDoc?.liveLimitPerDay ?? subObj?.planSnapshot?.liveLimitPerDayInMinutes ?? 60),
+          liveAddonMinutes: addonLiveMins,
+          deviceLimit: Number(planDoc?.deviceLimit ?? subObj?.planSnapshot?.deviceLimit ?? -1),
+        };
+      }
+    }
+  } catch (_) {}
+
+  return {
+    recentRevokedNotice,
+    recentFailedProcessingNotice,
+    recentApprovedProcessingNotice,
+  };
+}
+
 export const getSubscriptionStatus = async (req: Request, res: Response) => {
   try {
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
@@ -1235,9 +1520,14 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
 
     const backupHours = options.storageBackupAfterExpirPlan || (options.graceDays ? options.graceDays * 24 : 72);
 
-    // If no subscription exists, return subscription: null so app routes to purchase screen or trial can be explicitly activated
+    // If no subscription exists, return subscription: null (still include payment lifecycle notices so pending-to-failed/refunded dialogs surface everywhere)
     if (!subscription) {
-      const storageUsage = await StorageAccountingService.getStorageUsage(parentUserId);
+      const fallbackRegion = resolveBillingRegion(req, (options as any)?.regionTierMap).resolvedRegion;
+      const fallbackCurrency = fallbackRegion === 'IN_INR' ? '₹' : '$';
+      const [storageUsage, lifecycleNotices] = await Promise.all([
+        StorageAccountingService.getStorageUsage(parentUserId),
+        resolveLifecycleNotices({ parentUserId, billingCurrency: fallbackCurrency, subObj: null }),
+      ]);
       return res.json({
         success: true,
         subscription: null,
@@ -1245,6 +1535,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         hasEverPurchasedPlan,
         hasQueuedPlan: false,
         queuedPlan: null,
+        ...lifecycleNotices,
         lastPurchasedStorageAddonId: null,
         lastPurchasedLiveAddonId: null,
         storageUsage,
@@ -1654,278 +1945,15 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
     const totalLiveAddonSecondsUsed = Math.max(0, totalLiveAddonSecondsPurchased - liveRemaining.addonPoolRemainingSeconds);
     const totalLiveAddonMinutesUsed = Number((totalLiveAddonSecondsUsed / 60).toFixed(2));
 
-    const inferNoticeProvider = (ord: any): string => {
-      const explicit = String(ord?.paymentProvider || '').trim().toLowerCase();
-      if (explicit && explicit !== 'none') return explicit;
-      const pOrderId = String(ord?.providerOrderId || '');
-      const tId = String(ord?.txnId || '');
-      if (pOrderId.startsWith('order_') || tId.startsWith('order_') || ord?.paymentMethod) {
-        return 'razorpay';
-      }
-      if (tId.startsWith('GPA.') || ord?.providerPurchaseToken) {
-        return 'google_play';
-      }
-      return 'razorpay';
-    };
-
-    // Check for any recent refunded/revoked order so app can surface an in-app notice even if push was missed
-    let recentRevokedNotice: any = null;
-    try {
-      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-      const latestRefunded = await Order.findOne({
-        parentUserId,
-        status: 'refunded',
-        'metadata.parentTxnId': { $exists: false },
-        updatedAt: { $gte: thirtyDaysAgo },
-      })
-        .sort({ updatedAt: -1 })
-        .lean() as any;
-
-      if (latestRefunded) {
-        const revokedAt = latestRefunded.refundInfo?.at || latestRefunded.updatedAt;
-        const newerPaidOrder = await Order.findOne({
-          parentUserId,
-          status: { $in: ['completed', 'queued'] },
-          createdAt: { $gt: revokedAt },
-        })
-          .select('_id')
-          .lean();
-
-        if (!newerPaidOrder) {
-          const bundledRefunded = latestRefunded.txnId
-            ? await Order.find({
-                parentUserId,
-                'metadata.parentTxnId': latestRefunded.txnId,
-              })
-                .select('type planLabel amount')
-                .lean()
-            : [];
-          const totalRefundAmt =
-            Number(latestRefunded.amount || 0) +
-            bundledRefunded.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
-          const storageAddon = bundledRefunded.find((a: any) => a.type === 'storage_addon');
-          const liveAddon = bundledRefunded.find((a: any) => a.type === 'live_addon');
-          const resolvedProv = inferNoticeProvider(latestRefunded);
-
-          recentRevokedNotice = {
-            txnId: latestRefunded.txnId,
-            orderId: latestRefunded.providerOrderId || latestRefunded.txnId,
-            providerOrderId: latestRefunded.providerOrderId || null,
-            providerPaymentId: latestRefunded.providerPaymentId || null,
-            planLabel: latestRefunded.planLabel || 'Protection Plan',
-            isAddonOnly: latestRefunded.type === 'storage_addon' || latestRefunded.type === 'live_addon',
-            addonType: (latestRefunded.type === 'storage_addon' || latestRefunded.type === 'live_addon') ? latestRefunded.type : null,
-            storageAddonTitle: storageAddon?.planLabel || null,
-            liveAddonTitle: liveAddon?.planLabel || null,
-            amount: totalRefundAmt,
-            currency: latestRefunded.currency || billingCurrency,
-            paymentProvider: resolvedProv,
-            paymentMethod: latestRefunded.paymentMethod || null,
-            refundId: latestRefunded.refundInfo?.refundId || null,
-            refundStatus: latestRefunded.refundInfo?.status || 'created',
-            refundStartedAt: latestRefunded.refundInfo?.startedAt
-              ? new Date(latestRefunded.refundInfo.startedAt).toISOString()
-              : new Date(revokedAt).toISOString(),
-            refundCompletedAt: latestRefunded.refundInfo?.completedAt
-              ? new Date(latestRefunded.refundInfo.completedAt).toISOString()
-              : null,
-            refundExpectedBy: latestRefunded.refundInfo?.expectedBy
-              ? new Date(latestRefunded.refundInfo.expectedBy).toISOString()
-              : new Date(new Date(revokedAt).getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-            reason:
-              latestRefunded.refundInfo?.reason ||
-              (resolvedProv === 'razorpay'
-                ? 'Payment was refunded or reversed via Razorpay or your bank.'
-                : 'Payment was reversed or charged back by Google Play or your bank.'),
-            revokedAt: new Date(revokedAt).toISOString(),
-          };
-        }
-      }
-    } catch (_) {}
-
-    // Check for any processing order that later failed/cancelled so user is notified on app open
-    let recentFailedProcessingNotice: any = null;
-    try {
-      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-      const latestFailedProc = await Order.findOne({
-        parentUserId,
-        status: { $in: ['failed', 'cancelled'] },
-        type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
-        'metadata.parentTxnId': { $exists: false },
-        $or: [
-          { reconcileBy: { $exists: true, $ne: null } },
-          { txnId: /^txn_gplay_pending_/ },
-        ],
-        updatedAt: { $gte: sevenDaysAgo },
-      })
-        .sort({ updatedAt: -1 })
-        .lean() as any;
-
-      if (latestFailedProc) {
-        const failedTime = latestFailedProc.failedAt || latestFailedProc.updatedAt;
-        const newerPaidOrder = await Order.findOne({
-          parentUserId,
-          status: { $in: ['completed', 'queued'] },
-          createdAt: { $gt: failedTime },
-        })
-          .select('_id')
-          .lean();
-
-        if (!newerPaidOrder) {
-          const bundledFailed = latestFailedProc.txnId
-            ? await Order.find({
-                parentUserId,
-                'metadata.parentTxnId': latestFailedProc.txnId,
-              })
-                .select('type planLabel amount')
-                .lean()
-            : [];
-          const totalFailedAmt =
-            Number(latestFailedProc.amount || 0) +
-            bundledFailed.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
-          const storageAddon = bundledFailed.find((a: any) => a.type === 'storage_addon');
-          const liveAddon = bundledFailed.find((a: any) => a.type === 'live_addon');
-          const resolvedProv = inferNoticeProvider(latestFailedProc);
-
-          recentFailedProcessingNotice = {
-            txnId: latestFailedProc.txnId,
-            orderId: latestFailedProc.providerOrderId || latestFailedProc.txnId,
-            providerOrderId: latestFailedProc.providerOrderId || null,
-            providerPaymentId: latestFailedProc.providerPaymentId || null,
-            planLabel: latestFailedProc.planLabel || 'Protection Plan',
-            isAddonOnly: latestFailedProc.type === 'storage_addon' || latestFailedProc.type === 'live_addon',
-            addonType: (latestFailedProc.type === 'storage_addon' || latestFailedProc.type === 'live_addon') ? latestFailedProc.type : null,
-            storageAddonTitle: storageAddon?.planLabel || null,
-            liveAddonTitle: liveAddon?.planLabel || null,
-            amount: totalFailedAmt,
-            currency: latestFailedProc.currency || billingCurrency,
-            paymentProvider: resolvedProv,
-            paymentMethod: latestFailedProc.paymentMethod || null,
-            status: latestFailedProc.status,
-            reason:
-              latestFailedProc.failureReason ||
-              (latestFailedProc.status === 'cancelled'
-                ? 'Pending payment was cancelled before completion.'
-                : resolvedProv === 'razorpay'
-                ? 'Payment confirmation was declined by your bank/UPI or Razorpay.'
-                : 'Payment confirmation was declined by your bank or Google Play.'),
-            failedAt: new Date(failedTime).toISOString(),
-          };
-        }
-      }
-    } catch (_) {}
-
-    // Check for any processing order that was recently approved so user gets Payment Successful dialog + auto-refresh
-    let recentApprovedProcessingNotice: any = null;
-    try {
-      const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const latestApprovedProc = await Order.findOne({
-        parentUserId,
-        status: { $in: ['completed', 'queued'] },
-        type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
-        'metadata.parentTxnId': { $exists: false },
-        'metadata.directCheckoutVerified': { $ne: true },
-        $or: [
-          { reconcileBy: { $exists: true, $ne: null } },
-          { txnId: /^txn_gplay_pending_/ },
-        ],
-        updatedAt: { $gte: oneDayAgo },
-      })
-        .sort({ updatedAt: -1 })
-        .lean() as any;
-
-      if (latestApprovedProc) {
-        const resolvedProv = inferNoticeProvider(latestApprovedProc);
-        const isStandaloneAddon =
-          latestApprovedProc.type === 'storage_addon' || latestApprovedProc.type === 'live_addon';
-        if (isStandaloneAddon) {
-          const standaloneAddonDoc: any = latestApprovedProc.addonId
-            ? await AddonPlan.findOne({ addonId: latestApprovedProc.addonId }).lean()
-            : null;
-          const addonBytes = Number(standaloneAddonDoc?.storageBytes || 0);
-          const addonMins = Number(standaloneAddonDoc?.liveMinutes || 0);
-          recentApprovedProcessingNotice = {
-            txnId: latestApprovedProc.txnId,
-            orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
-            providerOrderId: latestApprovedProc.providerOrderId || null,
-            providerPaymentId: latestApprovedProc.providerPaymentId || null,
-            planLabel: latestApprovedProc.planLabel || standaloneAddonDoc?.name || 'Booster Pack',
-            isAddonOnly: true,
-            addonType: latestApprovedProc.type,
-            storageAddonTitle: latestApprovedProc.type === 'storage_addon' ? (latestApprovedProc.planLabel || standaloneAddonDoc?.name || null) : null,
-            liveAddonTitle: latestApprovedProc.type === 'live_addon' ? (latestApprovedProc.planLabel || standaloneAddonDoc?.name || null) : null,
-            amount: Number(latestApprovedProc.amount || 0),
-            currency: latestApprovedProc.currency || billingCurrency,
-            paymentProvider: resolvedProv,
-            paymentMethod: latestApprovedProc.paymentMethod || null,
-            status: latestApprovedProc.status,
-            isQueued: false,
-            validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
-            validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
-            totalStorageBytes: addonBytes,
-            addonStorageBytes: addonBytes,
-            dailyLiveLimitMinutes: Number(subObj?.planSnapshot?.liveLimitPerDayInMinutes ?? 60),
-            liveAddonMinutes: addonMins,
-            deviceLimit: Number(subObj?.planSnapshot?.deviceLimit ?? -1),
-          };
-        } else {
-        const bundledApproved = latestApprovedProc.txnId
-          ? await Order.find({
-              parentUserId,
-              'metadata.parentTxnId': latestApprovedProc.txnId,
-              status: { $in: ['completed', 'queued'] },
-            })
-              .select('type planLabel amount addonId')
-              .lean()
-          : [];
-        const totalApprovedAmt =
-          Number(latestApprovedProc.amount || 0) +
-          bundledApproved.reduce((s: number, a: any) => s + Number(a.amount || 0), 0);
-        const storageAddon: any = bundledApproved.find((a: any) => a.type === 'storage_addon');
-        const liveAddon: any = bundledApproved.find((a: any) => a.type === 'live_addon');
-        const planDoc: any = latestApprovedProc.planId
-          ? await Plan.findOne({ planId: latestApprovedProc.planId }).lean()
-          : null;
-        const addonIds = bundledApproved.map((a: any) => a.addonId).filter(Boolean);
-        const addonDocs = addonIds.length > 0
-          ? await AddonPlan.find({ addonId: { $in: addonIds } }).lean()
-          : [];
-        const addonStorageBytes = addonDocs
-          .filter((a: any) => a.type !== 'live_minutes')
-          .reduce((s: number, a: any) => s + Number(a.storageBytes || 0), 0);
-        const addonLiveMins = addonDocs
-          .filter((a: any) => a.type === 'live_minutes')
-          .reduce((s: number, a: any) => s + Number(a.liveMinutes || 0), 0);
-
-        const baseStorageBytes = Number(planDoc?.storageBytes ?? planDoc?.storageQuotaBytes ?? subObj?.allowedStorageBytes ?? 0);
-        recentApprovedProcessingNotice = {
-          txnId: latestApprovedProc.txnId,
-          orderId: latestApprovedProc.providerOrderId || latestApprovedProc.txnId,
-          providerOrderId: latestApprovedProc.providerOrderId || null,
-          providerPaymentId: latestApprovedProc.providerPaymentId || null,
-          planLabel: latestApprovedProc.planLabel || planDoc?.name || 'Protection Plan',
-          isAddonOnly: false,
-          addonType: null,
-          storageAddonTitle: storageAddon?.planLabel ? String(storageAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
-          liveAddonTitle: liveAddon?.planLabel ? String(liveAddon.planLabel).replace(/\s*\(Advance Queued\)\s*$/i, '') : null,
-          amount: totalApprovedAmt,
-          currency: latestApprovedProc.currency || billingCurrency,
-          paymentProvider: resolvedProv,
-          paymentMethod: latestApprovedProc.paymentMethod || null,
-          status: latestApprovedProc.status,
-          isQueued: latestApprovedProc.status === 'queued',
-          validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
-          validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
-          totalStorageBytes: latestApprovedProc.status === 'queued'
-            ? baseStorageBytes + addonStorageBytes
-            : Math.max(Number(subObj?.allowedStorageBytes || 0), baseStorageBytes + addonStorageBytes),
-          dailyLiveLimitMinutes: Number(planDoc?.liveLimitPerDayInMinutes ?? planDoc?.liveLimitPerDay ?? subObj?.planSnapshot?.liveLimitPerDayInMinutes ?? 60),
-          liveAddonMinutes: addonLiveMins,
-          deviceLimit: Number(planDoc?.deviceLimit ?? subObj?.planSnapshot?.deviceLimit ?? -1),
-        };
-        }
-      }
-    } catch (_) {}
+    const {
+      recentRevokedNotice,
+      recentFailedProcessingNotice,
+      recentApprovedProcessingNotice,
+    } = await resolveLifecycleNotices({
+      parentUserId,
+      billingCurrency,
+      subObj,
+    });
 
     return res.json({
       success: true,

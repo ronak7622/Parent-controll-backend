@@ -716,6 +716,7 @@ export const cancelRazorpayPayment = async (req: Request, res: Response) => {
       parentUserId,
       targetState: 'cancelled',
       reason: 'Payment was cancelled before completion. No amount was charged.',
+      directCheckoutFailed: true,
     });
 
     return res.json({ success: true, message: 'Payment cancelled successfully' });
@@ -763,6 +764,7 @@ export const failRazorpayPayment = async (req: Request, res: Response) => {
       reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Payment transaction failed',
       paymentId: typeof paymentId === 'string' ? paymentId : undefined,
       paymentMethod: resolvedMethod,
+      directCheckoutFailed: true,
     });
 
     notifyParentPaymentEvent(
