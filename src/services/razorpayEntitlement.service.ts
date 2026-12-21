@@ -226,11 +226,13 @@ export async function resolveAndGrantRazorpayOrderGroup(
       );
     }
 
-    // Mark un-finalized orders as processing with payment reference before applying entitlement
+    // Mark un-finalized orders as processing with latest payment reference & clear stale failure fields
     for (const o of allOrders) {
       if (o.status !== 'completed' && o.status !== 'queued' && o.status !== 'refunded') {
-        if (paymentId && !o.providerPaymentId) o.providerPaymentId = paymentId;
-        if (resolvedPayMethod && !o.paymentMethod) o.paymentMethod = resolvedPayMethod;
+        if (paymentId) o.providerPaymentId = paymentId;
+        if (resolvedPayMethod) o.paymentMethod = resolvedPayMethod;
+        o.failedAt = undefined;
+        o.failureReason = undefined;
         if (o._id.toString() === primaryOrder._id.toString()) {
           o.status = 'processing';
         }
@@ -298,11 +300,14 @@ export async function resolveAndGrantRazorpayOrderGroup(
             ...(resolvedPayMethod ? { paymentMethod: resolvedPayMethod } : {}),
             ...(activatesOnVal ? { activatesOn: activatesOnVal } : {}),
           },
+          $unset: { failedAt: 1, failureReason: 1 },
         }).catch(() => {});
       }
       (result.order as any).paymentStatus = 'paid';
       (result.order as any).planStatus = planStatusVal;
       (result.order as any).activatedAt = now;
+      (result.order as any).failedAt = undefined;
+      (result.order as any).failureReason = undefined;
       if (paymentId) (result.order as any).providerPaymentId = paymentId;
       if (resolvedPayMethod) (result.order as any).paymentMethod = resolvedPayMethod;
       if (activatesOnVal) (result.order as any).activatesOn = activatesOnVal;
@@ -317,6 +322,8 @@ export async function resolveAndGrantRazorpayOrderGroup(
             addonOrd.status = 'queued';
             addonOrd.paymentStatus = 'paid';
             addonOrd.planStatus = 'pending_to_active';
+            addonOrd.failedAt = undefined;
+            addonOrd.failureReason = undefined;
             if (paymentId) addonOrd.providerPaymentId = paymentId;
             if (resolvedPayMethod) addonOrd.paymentMethod = resolvedPayMethod;
             addonOrd.activatedAt = now;
@@ -349,6 +356,8 @@ export async function resolveAndGrantRazorpayOrderGroup(
               addonOrd.status = 'completed';
               addonOrd.paymentStatus = 'paid';
               addonOrd.planStatus = 'active';
+              addonOrd.failedAt = undefined;
+              addonOrd.failureReason = undefined;
               addonOrd.activatedAt = now;
               if (paymentId) addonOrd.providerPaymentId = paymentId;
               if (resolvedPayMethod) addonOrd.paymentMethod = resolvedPayMethod;

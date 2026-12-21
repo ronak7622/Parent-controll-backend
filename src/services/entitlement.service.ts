@@ -472,7 +472,8 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
             autoRenew: false,
             validityStart: updatedSub.startAt || now,
             validityEnd: updatedSub.expireAt,
-            ...computeGstFields(price) } },
+            ...computeGstFields(price) },
+          $unset: { failedAt: 1, failureReason: 1 } },
         { new: true }
       );
     }
@@ -646,7 +647,8 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
             autoRenew: false,
             validityStart: currentSub.expireAt,
             validityEnd: new Date(currentSub.expireAt.getTime() + durationMs),
-            ...computeGstFields(price) } },
+            ...computeGstFields(price) },
+          $unset: { failedAt: 1, failureReason: 1 } },
         { new: true }
       );
     }
@@ -774,7 +776,8 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
           autoRenew: false,
           validityStart: startAt,
           validityEnd: expireAt,
-          ...computeGstFields(price) } },
+          ...computeGstFields(price) },
+        $unset: { failedAt: 1, failureReason: 1 } },
       { new: true }
     );
   }
