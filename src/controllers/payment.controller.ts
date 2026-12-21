@@ -1,7 +1,9 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import { Plan } from '../models/Plan';
 import { AddonPlan } from '../models/AddonPlan';
 import { Order } from '../models/Order';
+import { WebhookEvent } from '../models/WebhookEvent';
 import { Subscription } from '../models/Subscription';
 import { User } from '../models/User';
 import { config } from '../config/env';
@@ -26,12 +28,14 @@ import { applyEntitlement, buildPlanSnapshot, sendPlanPurchaseNotification } fro
 import {
   EntitlementAutoRefundedError,
   PaymentMismatchError,
+  emitParentSubscriptionUpdate,
   withRazorpayLock,
   resolveAndGrantRazorpayOrderGroup,
   markRazorpayOrderGroupFailedOrCancelled,
   syncRazorpayOrderPaymentStatus,
   revokeRazorpayOrderEntitlement,
 } from '../services/razorpayEntitlement.service';
+import { enqueueOrProcessRazorpayWebhook } from '../queues/razorpayWebhook.queue';
 import { ConfigService } from '../services/ConfigService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { resolveBillingRegion } from '../utils/geoRegion';
@@ -95,7 +99,13 @@ const notifyParentPaymentEvent = (
   data: Record<string, string> = {}
 ): void => {
   if (!parentUserId) return;
-  sendFcmTopicNotification(`parent_${String(parentUserId)}`, title, body, data).catch(() => {});
+  const uid = String(parentUserId);
+  sendFcmTopicNotification(`parent_${uid}`, title, body, data).catch(() => {});
+  emitParentSubscriptionUpdate(uid, {
+    event: data.type || 'PAYMENT_EVENT',
+    txnId: data.txnId || '',
+    title,
+  });
 };
 
 function isTestCatalogItem(item: any, idField: 'planId' | 'addonId'): boolean {
@@ -832,9 +842,10 @@ export const checkPendingRazorpayOrders = async (req: Request, res: Response) =>
 /**
  * POST /payment/razorpay/webhook
  * Handles asynchronous server-to-server webhook notifications from Razorpay.
- * Idempotent, signature-protected, handles ALL 7 active events:
- * order.paid, payment.captured, payment.authorized, payment.failed,
- * refund.created, refund.processed, refund.failed.
+ * Cryptographically verified, idempotent (WebhookEvent + Redis), BullMQ-backed at 10M+ scale,
+ * and supports: order.paid, payment.captured, payment.authorized, payment.failed,
+ * refund.created, refund.processed, refund.failed, refund.speed_changed,
+ * payment.dispute.created, payment.dispute.lost, payment.dispute.won, payment.dispute.closed.
  */
 export const handleRazorpayWebhook = async (req: Request, res: Response) => {
   try {
@@ -855,279 +866,66 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Invalid webhook signature' });
     }
 
-    const event = req.body.event;
-    const payload = req.body.payload || {};
+    const event = String(req.body?.event || '').trim();
+    const payload = req.body?.payload || {};
+    const headerEventId = (req.headers['x-razorpay-event-id'] as string | undefined)?.trim();
+    const rawDigest = crypto
+      .createHash('sha256')
+      .update(Buffer.isBuffer(rawBody) ? rawBody : String(rawBody))
+      .digest('hex')
+      .slice(0, 32);
+    const eventId = headerEventId || `${event}:${rawDigest}`;
 
-    console.log(`[Razorpay Webhook] Received verified event: ${event}`);
+    const paymentEntity = payload.payment?.entity;
+    const orderEntity = payload.order?.entity;
+    const refundEntity = payload.refund?.entity;
+    const disputeEntity = payload.dispute?.entity;
+    const providerOrderId =
+      orderEntity?.id || paymentEntity?.order_id || refundEntity?.notes?.order_id || undefined;
+    const providerPaymentId =
+      paymentEntity?.id || refundEntity?.payment_id || disputeEntity?.payment_id || undefined;
 
-    // ─────────────────────────────────────────────────────────────
-    // EVENT 1: order.paid / payment.captured (Plans, Combos, Addons, Advance Queued)
-    // ─────────────────────────────────────────────────────────────
-    if (event === 'order.paid' || event === 'payment.captured') {
-      const paymentEntity = payload.payment?.entity;
-      const orderEntity = payload.order?.entity;
+    console.log(`[Razorpay Webhook] Received verified event: ${event} (${eventId})`);
 
-      const orderId = orderEntity?.id || paymentEntity?.order_id;
-      const paymentId = paymentEntity?.id;
-      const paymentMethod = paymentEntity?.method;
-
-      if (orderId) {
-        try {
-          await resolveAndGrantRazorpayOrderGroup({
-            providerOrderId: orderId,
-            paymentId,
-            paymentMethod,
-            paymentAmountSmallestUnit: typeof paymentEntity?.amount === 'number' ? paymentEntity.amount : undefined,
-            paymentCurrency: typeof paymentEntity?.currency === 'string' ? paymentEntity.currency : undefined,
-            platform: 'web',
-          });
-        } catch (whErr: any) {
-          if (whErr instanceof PaymentMismatchError) {
-            console.error('[Razorpay Webhook] Payment mismatch rejected:', orderId, whErr.message);
-          } else if (!(whErr instanceof EntitlementAutoRefundedError)) {
-            console.error('[Razorpay Webhook] Error resolving order:', orderId, whErr?.message);
-          }
+    // Fast Redis idempotency check (protects DB from replay storms)
+    const redis = getRedisClient();
+    if (redis) {
+      try {
+        const fastKey = `rzp:webhook:evt:${eventId}`;
+        const setRes = await redis.set(fastKey, '1', 'EX', 86400 * 7, 'NX');
+        if (setRes !== 'OK') {
+          return res.json({ success: true, received: true, duplicate: true });
         }
-      }
+      } catch {}
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // EVENT 2: payment.authorized (Track authorized payment awaiting capture)
-    // ─────────────────────────────────────────────────────────────
-    else if (event === 'payment.authorized') {
-      const paymentEntity = payload.payment?.entity;
-      const orderId = paymentEntity?.order_id;
-      const paymentId = paymentEntity?.id;
-      const paymentMethod = paymentEntity?.method;
-
-      if (orderId) {
-        await Order.updateMany(
-          {
-            providerOrderId: orderId,
-            status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
-          },
-          {
-            $set: {
-              ...(paymentId ? { providerPaymentId: paymentId } : {}),
-              ...(paymentMethod ? { paymentMethod } : {}),
-              'metadata.authorizedAt': new Date(),
-              'metadata.gatewayStatus': 'authorized',
-            },
-          }
-        );
+    // Persistent MongoDB idempotency record (survives Redis restarts)
+    let webhookDocId: string | undefined;
+    try {
+      const createdEvt = await WebhookEvent.create({
+        provider: 'razorpay',
+        eventId,
+        eventType: event,
+        providerOrderId,
+        providerPaymentId,
+        status: 'queued',
+      });
+      webhookDocId = String(createdEvt._id);
+    } catch (dupErr: any) {
+      if (dupErr?.code === 11000) {
+        return res.json({ success: true, received: true, duplicate: true });
       }
+      throw dupErr;
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // EVENT 3: payment.failed
-    // ─────────────────────────────────────────────────────────────
-    else if (event === 'payment.failed') {
-      const paymentEntity = payload.payment?.entity;
-      const orderId = paymentEntity?.order_id;
-      const paymentId = paymentEntity?.id;
-      const paymentMethod = paymentEntity?.method;
-      const errorDesc = paymentEntity?.error_description || 'Payment failed';
+    const mode = await enqueueOrProcessRazorpayWebhook({
+      webhookEventDocId: webhookDocId,
+      eventId,
+      event,
+      payload,
+    });
 
-      if (orderId) {
-        await markRazorpayOrderGroupFailedOrCancelled({
-          providerOrderId: orderId,
-          targetState: 'failed',
-          reason: errorDesc,
-          paymentId,
-          paymentMethod,
-        });
-      }
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // EVENT 4: refund.created (Combo-safe updateMany + surgical entitlement revocation)
-    // ─────────────────────────────────────────────────────────────
-    else if (event === 'refund.created') {
-      const refundEntity = payload.refund?.entity;
-      const paymentId = refundEntity?.payment_id;
-      const orderId = refundEntity?.notes?.order_id || payload.payment?.entity?.order_id;
-      const refundId = refundEntity?.id;
-      const refundAmt = typeof refundEntity?.amount === 'number' ? refundEntity.amount / 100 : undefined;
-      const refundReason = refundEntity?.notes?.reason || 'Refund initiated at gateway';
-
-      const refundFilter: any =
-        paymentId && orderId
-          ? { $or: [{ providerPaymentId: paymentId }, { providerOrderId: orderId }] }
-          : paymentId
-          ? { providerPaymentId: paymentId }
-          : orderId
-          ? { providerOrderId: orderId }
-          : null;
-
-      if (refundFilter) {
-        const matchingOrders = await Order.find(refundFilter);
-        await revokeRazorpayOrderEntitlement(matchingOrders);
-        const nowRev = new Date();
-        const expectedRefundBy = new Date(nowRev.getTime() + 7 * 24 * 60 * 60 * 1000);
-        await Order.updateMany(refundFilter, {
-          $set: {
-            status: 'refunded',
-            paymentStatus: 'refunded',
-            planStatus: 'in_active',
-            ...(paymentId ? { providerPaymentId: paymentId } : {}),
-            'refundInfo.refundId': refundId,
-            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-            'refundInfo.startedAt': nowRev,
-            'refundInfo.at': nowRev,
-            'refundInfo.expectedBy': expectedRefundBy,
-            'refundInfo.status': 'created',
-            'refundInfo.reason': refundReason,
-          },
-        });
-        if (matchingOrders.length > 0) {
-          const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
-          const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-          const curr = pOrd?.currency || '₹';
-          const isAddonRefund = pOrd?.type === 'storage_addon' || pOrd?.type === 'live_addon';
-          notifyParentPaymentEvent(
-            String(pOrd.parentUserId),
-            isAddonRefund
-              ? `💸 Booster Refund Initiated: ${pOrd.planLabel || 'Booster'}`
-              : `💸 Refund Initiated: ${pOrd.planLabel || 'Plan'}`,
-            buildRichPaymentNotifBody({
-              planLabel: pOrd.planLabel || 'Protection Plan',
-              addons: addonOrds.map((a: any) => ({
-                label: String(a.planLabel || ''),
-                amount: Number(a.amount || 0),
-                kind: String(a.type || ''),
-              })),
-              currency: curr,
-              baseAmount: Number(pOrd.amount || 0),
-              orderedAt: pOrd.createdAt,
-              statusMessage: isAddonRefund
-                ? `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Extra quota from this booster has been removed.`
-                : `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Monitoring from this plan is paused.`,
-            }),
-            { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-          );
-        }
-      }
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // EVENT 5: refund.processed
-    // ─────────────────────────────────────────────────────────────
-    else if (event === 'refund.processed') {
-      const refundEntity = payload.refund?.entity;
-      const paymentId = refundEntity?.payment_id;
-      const orderId = refundEntity?.notes?.order_id || payload.payment?.entity?.order_id;
-      const refundId = refundEntity?.id;
-      const refundAmt = typeof refundEntity?.amount === 'number' ? refundEntity.amount / 100 : undefined;
-
-      const refundFilter: any =
-        paymentId && orderId
-          ? { $or: [{ providerPaymentId: paymentId }, { providerOrderId: orderId }] }
-          : paymentId
-          ? { providerPaymentId: paymentId }
-          : orderId
-          ? { providerOrderId: orderId }
-          : null;
-
-      if (refundFilter) {
-        const matchingOrders = await Order.find(refundFilter);
-        // Ensure surgical revocation runs even if refund.processed arrives before refund.created
-        await revokeRazorpayOrderEntitlement(matchingOrders);
-        const completedAt = new Date();
-        await Order.updateMany(refundFilter, {
-          $set: {
-            status: 'refunded',
-            paymentStatus: 'refunded',
-            planStatus: 'in_active',
-            ...(paymentId ? { providerPaymentId: paymentId } : {}),
-            'refundInfo.refundId': refundId,
-            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-            'refundInfo.completedAt': completedAt,
-            'refundInfo.status': 'processed',
-          },
-        });
-        if (matchingOrders.length > 0) {
-          const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
-          const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-          const curr = pOrd?.currency || '₹';
-          notifyParentPaymentEvent(
-            String(pOrd.parentUserId),
-            `✅ Refund Processed: ${pOrd.planLabel || 'Plan'}`,
-            buildRichPaymentNotifBody({
-              planLabel: pOrd.planLabel || 'Protection Plan',
-              addons: addonOrds.map((a: any) => ({
-                label: String(a.planLabel || ''),
-                amount: Number(a.amount || 0),
-                kind: String(a.type || ''),
-              })),
-              currency: curr,
-              baseAmount: Number(pOrd.amount || 0),
-              orderedAt: pOrd.createdAt,
-              statusMessage: `Refund${refundId ? ` (#${refundId})` : ''} was processed on ${formatNotifDate(completedAt)}. It will reflect in your bank/UPI shortly.`,
-            }),
-            { type: 'REFUND_PROCESSED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-          );
-        }
-      }
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // EVENT 6: refund.failed
-    // ─────────────────────────────────────────────────────────────
-    else if (event === 'refund.failed') {
-      const refundEntity = payload.refund?.entity;
-      const paymentId = refundEntity?.payment_id;
-      const orderId = refundEntity?.notes?.order_id || payload.payment?.entity?.order_id;
-      const refundId = refundEntity?.id;
-      const refundAmt = typeof refundEntity?.amount === 'number' ? refundEntity.amount / 100 : undefined;
-      const reason = refundEntity?.notes?.reason || refundEntity?.status_reason || 'Refund failed at gateway';
-
-      const refundFilter: any =
-        paymentId && orderId
-          ? { $or: [{ providerPaymentId: paymentId }, { providerOrderId: orderId }] }
-          : paymentId
-          ? { providerPaymentId: paymentId }
-          : orderId
-          ? { providerOrderId: orderId }
-          : null;
-
-      if (refundFilter) {
-        const failedMatches = await Order.find(refundFilter).lean();
-        await Order.updateMany(refundFilter, {
-          $set: {
-            'refundInfo.refundId': refundId,
-            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-            'refundInfo.at': new Date(),
-            'refundInfo.reason': reason,
-            'refundInfo.status': 'failed',
-            'refundInfo.expectedBy': new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-          },
-        });
-        if (failedMatches.length > 0) {
-          const pOrd: any = failedMatches.find((o: any) => o.type === 'plan' || o.type === 'trial') || failedMatches[0];
-          const addonOrds = failedMatches.filter((o: any) => String(o._id) !== String(pOrd._id));
-          const curr = pOrd?.currency || '₹';
-          notifyParentPaymentEvent(
-            String(pOrd.parentUserId),
-            `⚠️ Refund Action Needed: ${pOrd.planLabel || 'Plan'}`,
-            buildRichPaymentNotifBody({
-              planLabel: pOrd.planLabel || 'Protection Plan',
-              addons: addonOrds.map((a: any) => ({
-                label: String(a.planLabel || ''),
-                amount: Number(a.amount || 0),
-                kind: String(a.type || ''),
-              })),
-              currency: curr,
-              baseAmount: Number(pOrd.amount || 0),
-              orderedAt: pOrd.createdAt,
-              statusMessage: `Refund${refundId ? ` (#${refundId})` : ''} could not be completed automatically. Please contact support with your Order ID.`,
-            }),
-            { type: 'REFUND_FAILED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-          );
-        }
-      }
-    }
-
-    return res.json({ success: true, received: true });
+    return res.json({ success: true, received: true, mode });
   } catch (err: any) {
     console.error('[Razorpay Webhook] Error processing webhook:', err);
     return res.status(500).json({ success: false, message: err?.message || 'Webhook processing failed' });

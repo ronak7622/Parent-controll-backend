@@ -102,6 +102,8 @@ const OrderSchema: Schema = new Schema(
 
 OrderSchema.index({ parentUserId: 1, createdAt: -1 });
 OrderSchema.index({ parentUserId: 1, status: 1, createdAt: -1 });
+OrderSchema.index({ parentUserId: 1, status: 1, updatedAt: -1 });
+OrderSchema.index({ parentUserId: 1, status: 1, 'metadata.parentTxnId': 1, updatedAt: -1 });
 OrderSchema.index({ paymentStatus: 1, reconcileBy: 1 });
 OrderSchema.index({ providerOrderId: 1 }, { sparse: true });
 OrderSchema.index({ providerPaymentId: 1 }, { sparse: true });

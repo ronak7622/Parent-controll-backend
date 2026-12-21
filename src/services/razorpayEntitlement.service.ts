@@ -4,7 +4,27 @@ import { Subscription } from '../models/Subscription';
 import { getRedisClient } from './cache.service';
 import { applyEntitlement } from './entitlement.service';
 import { sendFcmTopicNotification } from './fcm.service';
+import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { fetchRazorpayOrderPayments, fetchRazorpayPayment, refundRazorpayPayment } from './razorpay.service';
+
+/**
+ * Emits real-time WebSocket update to parent dashboard room so open tabs
+ * update immediately even when browser push permissions are disabled.
+ */
+export function emitParentSubscriptionUpdate(
+  parentUserId: string | undefined | null,
+  payload: Record<string, any> = {}
+): void {
+  if (!parentUserId) return;
+  try {
+    getSignalingIo()
+      ?.to(`parent_${String(parentUserId)}`)
+      .emit('subscription-updated', {
+        ...payload,
+        timestamp: new Date().toISOString(),
+      });
+  } catch {}
+}
 
 export class EntitlementAutoRefundedError extends Error {
   public readonly code = 'ENTITLEMENT_FAILED_REFUNDED';
@@ -340,6 +360,13 @@ export async function resolveAndGrantRazorpayOrderGroup(
         }
       }
 
+      emitParentSubscriptionUpdate(primaryOrder.parentUserId, {
+        event: result.isQueued ? 'payment_queued' : 'payment_activated',
+        txnId: String(result.order?.txnId || primaryOrder.txnId || ''),
+        providerOrderId,
+        status: result.isQueued ? 'queued' : 'completed',
+      });
+
       return {
         alreadyCompleted: false,
         subscription: latestSubscription,
@@ -376,6 +403,12 @@ export async function resolveAndGrantRazorpayOrderGroup(
               },
             }
           );
+          emitParentSubscriptionUpdate(primaryOrder.parentUserId, {
+            event: 'auto_refunded',
+            txnId: String(primaryOrder.txnId || ''),
+            providerOrderId,
+            status: 'refunded',
+          });
           throw new EntitlementAutoRefundedError(
             grantErr?.message || 'Payment captured but activation failed; auto-refund initiated.'
           );
@@ -481,6 +514,12 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
         `${itemLine}\n${priceLine}\n${msg}`,
         { type: isCanc ? 'PAYMENT_CANCELLED' : 'PAYMENT_FAILED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
       ).catch(() => {});
+      emitParentSubscriptionUpdate(pOrd.parentUserId, {
+        event: isCanc ? 'payment_cancelled' : 'payment_failed',
+        txnId: String(pOrd.txnId || ''),
+        providerOrderId: String(pOrd.providerOrderId || ''),
+        status: targetState,
+      });
     } catch (_) {}
   }
 
@@ -638,6 +677,11 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
           { _id: sub._id },
           { $unset: { queuedPlan: 1 }, $set: { lastPaymentSyncAt: new Date() } }
         );
+        emitParentSubscriptionUpdate(parentUserId, {
+          event: 'queued_plan_revoked',
+          txnId: String(po.txnId || ''),
+          status: 'refunded',
+        });
         continue;
       }
 
@@ -663,6 +707,11 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
           }
         );
         planExpiredByThisRefund = true;
+        emitParentSubscriptionUpdate(parentUserId, {
+          event: 'plan_revoked',
+          txnId: String(po.txnId || ''),
+          status: 'refunded',
+        });
       }
     }
 
@@ -713,6 +762,10 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
               },
             }
           );
+          emitParentSubscriptionUpdate(parentUserId, {
+            event: 'addon_revoked',
+            status: 'refunded',
+          });
         }
       }
     }

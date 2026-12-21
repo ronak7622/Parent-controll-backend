@@ -12,6 +12,7 @@ import { runPlanI18nMigration } from './services/PlanMigrationService';
 import { backfillTrialLedgerNormalizedEmail } from './migrations/backfillTrialLedger';
 import { TrialLedger } from './models/TrialLedger';
 import { Order } from './models/Order';
+import { WebhookEvent } from './models/WebhookEvent';
 import apiRoutes from './routes/api.routes';
 import { setupWebRtcSignaling } from './signaling/webrtc.signaling';
 
@@ -20,6 +21,7 @@ import { apiRateLimiter } from './middleware/rateLimiter';
 import { getPrometheusMetrics } from './controllers/metrics.controller';
 import { initIngestQueue } from './queues/ingest.queue';
 import { initSubscriptionQueue } from './queues/subscription.queue';
+import { initRazorpayWebhookQueue } from './queues/razorpayWebhook.queue';
 import { SubscriptionJob } from './jobs/SubscriptionJob';
 import { processPendingR2Deletes } from './services/r2.service';
 
@@ -131,8 +133,14 @@ const startServer = async () => {
   } catch (orderIndexErr: any) {
     console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
   }
+  try {
+    await WebhookEvent.syncIndexes();
+  } catch (webhookIndexErr: any) {
+    console.warn('[WebhookEvent-Index-Sync] Warning syncing indexes:', webhookIndexErr?.message);
+  }
   initIngestQueue();
   await initSubscriptionQueue();
+  await initRazorpayWebhookQueue();
 
   // Run continuous storage auto-delete check every 60 seconds (1 min)
   setInterval(async () => {

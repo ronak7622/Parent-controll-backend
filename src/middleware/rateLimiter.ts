@@ -13,6 +13,11 @@ export const apiRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => {
+    // Webhooks use cryptographic HMAC / PubSub token auth; never block payment gateway IP pools
+    const pathUrl = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl || '';
+    if (pathUrl.includes('/payment/razorpay/webhook') || pathUrl.includes('/payment/google/webhook')) {
+      return true;
+    }
     // Never block local development or internal testing traffic
     if (process.env.NODE_ENV === 'development') return true;
     const ip = req.ip || req.headers['x-forwarded-for'] || '';

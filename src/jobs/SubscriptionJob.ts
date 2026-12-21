@@ -6,6 +6,7 @@ import { Device } from '../models/Device';
 import { Order } from '../models/Order';
 import { applyEntitlement } from '../services/entitlement.service';
 import { syncRazorpayOrderPaymentStatus } from '../services/razorpayEntitlement.service';
+import { getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { StorageDeleteService } from '../services/StorageDeleteService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
@@ -404,6 +405,22 @@ export class SubscriptionJob {
    * Groups combo orders by providerOrderId via syncRazorpayOrderPaymentStatus so plans + bundled addons stay in sync.
    */
   static async processPaymentReconciliation(): Promise<void> {
+    const redis = getRedisClient();
+    const lockKey = 'cron:lock:reconcile';
+    const lockToken = `${process.pid}:${Date.now()}`;
+    let acquired = false;
+    if (redis) {
+      try {
+        const res = await redis.set(lockKey, lockToken, 'PX', 110_000, 'NX');
+        if (res !== 'OK') {
+          return; // Another cluster instance holds the reconciliation leader lock
+        }
+        acquired = true;
+      } catch {
+        // Proceed gracefully if Redis briefly hiccups
+      }
+    }
+
     try {
       const now = new Date();
       const stuck = await Order.find({
@@ -412,28 +429,43 @@ export class SubscriptionJob {
         status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
         reconcileBy: { $lt: now },
       })
+        .sort({ reconcileBy: 1 })
         .select('providerOrderId parentUserId')
         .limit(300)
         .lean();
 
+      const uniqueGroups: Array<{ providerOrderId: string; parentUserId: string }> = [];
       const seenOrderIds = new Set<string>();
       for (const order of stuck) {
         const providerOrderId = order.providerOrderId;
         if (!providerOrderId || seenOrderIds.has(providerOrderId)) continue;
         seenOrderIds.add(providerOrderId);
+        uniqueGroups.push({
+          providerOrderId,
+          parentUserId: String(order.parentUserId || ''),
+        });
+      }
 
-        try {
-          const syncRes = await syncRazorpayOrderPaymentStatus({
-            providerOrderId,
-            parentUserId: order.parentUserId,
-            treatNoPaymentAs: 'failed',
-          });
-          if (syncRes) {
-            console.log(`[PAYMENT-RECONCILE] Order group ${providerOrderId} -> ${syncRes.state}`);
-          }
-        } catch (perr: any) {
-          console.error('[PAYMENT-RECONCILE] order error', providerOrderId, perr?.message);
-        }
+      // Bounded parallel gateway reconciliation so 300 orders finish in seconds at 10M+ scale
+      const CONCURRENCY = 10;
+      for (let i = 0; i < uniqueGroups.length; i += CONCURRENCY) {
+        const slice = uniqueGroups.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          slice.map(async (grp) => {
+            try {
+              const syncRes = await syncRazorpayOrderPaymentStatus({
+                providerOrderId: grp.providerOrderId,
+                parentUserId: grp.parentUserId || undefined,
+                treatNoPaymentAs: 'failed',
+              });
+              if (syncRes) {
+                console.log(`[PAYMENT-RECONCILE] Order group ${grp.providerOrderId} -> ${syncRes.state}`);
+              }
+            } catch (perr: any) {
+              console.error('[PAYMENT-RECONCILE] order error', grp.providerOrderId, perr?.message);
+            }
+          })
+        );
       }
 
       // Google Play pending purchases that never completed -> fail after 72h
@@ -456,6 +488,13 @@ export class SubscriptionJob {
       }
     } catch (err: any) {
       console.error('[PAYMENT-RECONCILE-JOB-ERROR]', err?.message);
+    } finally {
+      if (redis && acquired) {
+        try {
+          const val = await redis.get(lockKey);
+          if (val === lockToken) await redis.del(lockKey);
+        } catch {}
+      }
     }
   }
 
