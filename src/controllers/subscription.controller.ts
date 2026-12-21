@@ -1967,11 +1967,18 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
       subObj,
     });
 
+    const isPlanRefunded = Boolean(
+      subscription.status === 'expired' &&
+        ((baseOrder as any)?.status === 'refunded' ||
+          (recentRevokedNotice && !recentRevokedNotice.isAddonOnly))
+    );
+
     return res.json({
       success: true,
       subscription: subObj,
       hasEverPurchasedPlan,
       hasQueuedPlan,
+      isPlanRefunded,
       queuedPlan: subscription.queuedPlan,
       recentRevokedNotice,
       recentFailedProcessingNotice,
