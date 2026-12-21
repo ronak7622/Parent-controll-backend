@@ -29,7 +29,7 @@ import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { cacheService } from '../services/cache.service';
 import { toMs, DurationUnit } from '../utils/duration';
 import { resolveBillingRegion } from '../utils/geoRegion';
-import { resolvePlanLocalizedFields, sendPlanPurchaseNotification, sendResumeSignal } from '../services/entitlement.service';
+import { activateQueuedPlanTransition, resolvePlanLocalizedFields, sendPlanPurchaseNotification, sendResumeSignal } from '../services/entitlement.service';
 // plansI18n imported ONLY for seeding/migration – NOT used in request response path
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
 import { SUPPORTED_LANG_CODES, normalizeLangCode } from '../utils/lang';
@@ -1044,7 +1044,10 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       subscription?.isTrial ||
       String(subscription?.planSnapshot?.type || '').toLowerCase() === 'trial'
     );
-    if (!subscription || subscription.status !== 'active' || !isCurrentlyTrial || subscription.expireAt <= now) {
+    const isSubCurrentlyActive = Boolean(
+      subscription && (subscription.status === 'active' || subscription.status === 'trial')
+    );
+    if (!subscription || !isSubCurrentlyActive || !isCurrentlyTrial || subscription.expireAt <= now) {
       return res.status(400).json({
         success: false,
         message: 'Immediate activation is only available while on an active Trial plan.',
@@ -1073,7 +1076,7 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     const newAllowedBytes = Number(q.planSnapshot.storageBytes || 10737418240) + Number(q.storageAddon?.storageBytes || 0);
     const currentUsage = await StorageAccountingService.getStorageUsage(parentUserId);
     const currentUsedBytes = currentUsage?.totalBytes || 0;
-    if (newAllowedBytes < currentUsedBytes && q.allowStorageTrim !== true) {
+    if (newAllowedBytes < currentUsedBytes && q.allowStorageTrim === true) {
       await StorageDeleteService.trimOldestExcessStorage(parentUserId, newAllowedBytes).catch((err: any) => {
         console.error('[ActivateQueuedNow] Trim error:', err);
       });
@@ -1151,6 +1154,7 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     subscription.lastPaymentSyncAt = now;
     await subscription.save();
     await Subscription.updateOne({ _id: subscription._id }, { $unset: { queuedPlan: 1 } }).catch(() => {});
+    await LiveUsage.deleteMany({ parentUserId }).catch(() => {});
 
     for (const qo of queuedOrders) {
       qo.status = 'completed';
@@ -1205,7 +1209,7 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       Number(q.liveAddon?.price || 0);
     sendPlanPurchaseNotification({
       parentUserId,
-      kind: 'active',
+      kind: 'advance_active',
       planName: q.planSnapshot.name || 'Protection Plan',
       priceFormatted: `${planCurr}${totalPrice}`,
       activeDate: now,
@@ -1213,7 +1217,20 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       currency: planCurr,
       baseAmount: baseAmt,
       addons: activatedAddonsList,
+      txnId: effectiveActiveTxnId,
+      activatedEarly: true,
     }).catch(() => {});
+
+    try {
+      getSignalingIo()
+        ?.to(`parent_${String(parentUserId)}`)
+        .emit('subscription-updated', {
+          event: 'advance_plan_activated',
+          txnId: String(effectiveActiveTxnId || ''),
+          status: 'completed',
+          timestamp: now.toISOString(),
+        });
+    } catch {}
 
     return res.json({ success: true, subscription });
   } catch (err: any) {
@@ -1246,14 +1263,23 @@ async function resolveLifecycleNotices(params: {
   let recentRevokedNotice: any = null;
   try {
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const latestRefunded = await Order.findOne({
+    const recentRefundedCandidates = await Order.find({
       parentUserId,
       status: 'refunded',
       'metadata.parentTxnId': { $exists: false },
       updatedAt: { $gte: thirtyDaysAgo },
     })
       .sort({ updatedAt: -1 })
-      .lean() as any;
+      .limit(5)
+      .lean() as any[];
+
+    const latestRefunded = recentRefundedCandidates.find((ord) => {
+      const rSt = String(ord?.refundInfo?.status || 'created').toLowerCase();
+      const dismissedList = Array.isArray(ord?.metadata?.revokedDismissedStatuses)
+        ? ord.metadata.revokedDismissedStatuses.map((s: any) => String(s).toLowerCase())
+        : [];
+      return !dismissedList.includes(rSt) && ord?.metadata?.revokedDismissedStatus !== rSt;
+    });
 
     if (latestRefunded) {
       const revokedAt = latestRefunded.refundInfo?.at || latestRefunded.updatedAt;
@@ -1326,6 +1352,7 @@ async function resolveLifecycleNotices(params: {
       type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
       'metadata.parentTxnId': { $exists: false },
       'metadata.directCheckoutFailed': { $ne: true },
+      'metadata.noticeDismissedAt': { $exists: false },
       $or: [
         { reconcileBy: { $exists: true, $ne: null } },
         { txnId: /^txn_gplay_pending_/ },
@@ -1398,6 +1425,7 @@ async function resolveLifecycleNotices(params: {
       type: { $in: ['plan', 'trial', 'storage_addon', 'live_addon'] },
       'metadata.parentTxnId': { $exists: false },
       'metadata.directCheckoutVerified': { $ne: true },
+      'metadata.noticeDismissedAt': { $exists: false },
       $or: [
         { reconcileBy: { $exists: true, $ne: null } },
         { txnId: /^txn_gplay_pending_/ },
@@ -1510,6 +1538,52 @@ async function resolveLifecycleNotices(params: {
     recentApprovedProcessingNotice,
   };
 }
+
+export const dismissLifecycleNotice = async (req: Request, res: Response) => {
+  try {
+    const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
+    if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+    const { txnId, providerOrderId, kind, refundStatus } = req.body || {};
+    const tId = String(txnId || '').trim();
+    const pOrdId = String(providerOrderId || '').trim();
+    if (!tId && !pOrdId) {
+      return res.status(400).json({ success: false, message: 'txnId or providerOrderId is required' });
+    }
+
+    const matchOr: any[] = [];
+    if (tId) {
+      matchOr.push({ txnId: tId }, { providerOrderId: tId });
+    }
+    if (pOrdId) {
+      matchOr.push({ providerOrderId: pOrdId }, { txnId: pOrdId });
+    }
+
+    const now = new Date();
+    const updateOp: any = {};
+    if (kind === 'revoked') {
+      const rSt = String(refundStatus || 'created').trim().toLowerCase();
+      updateOp.$set = {
+        'metadata.revokedDismissedAt': now,
+        'metadata.revokedDismissedStatus': rSt,
+      };
+      updateOp.$addToSet = { 'metadata.revokedDismissedStatuses': rSt };
+    } else {
+      updateOp.$set = {
+        'metadata.noticeDismissedAt': now,
+      };
+    }
+
+    await Order.updateMany(
+      { parentUserId, $or: matchOr },
+      updateOp
+    );
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || 'Failed to dismiss notice' });
+  }
+};
 
 export const getSubscriptionStatus = async (req: Request, res: Response) => {
   try {
@@ -1628,79 +1702,13 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
     // Update status in Mongo if expired/grace
     if (isPlanExpired) {
       if (hasQueuedPlan) {
-        // Activate queued plan immediately on status fetch if expired!
-        const q = subscription.queuedPlan!;
-        const dMs = q.durationMs || (q.planSnapshot?.planDurationValueInMinute ? q.planSnapshot.planDurationValueInMinute * 60 * 1000 : toMs(q.durationDays || q.planSnapshot?.dayLimit || 30, 'days'));
-        const newStartAt = now;
-        const newExpireAt = new Date(newStartAt.getTime() + dMs);
-        const newGraceMs = (q.planSnapshot?.graceTimeInMinute || 4320) * 60 * 1000;
-        const newGraceEndsAt = new Date(newExpireAt.getTime() + newGraceMs);
-
-        subscription.status = 'active';
-        subscription.planSnapshot = q.planSnapshot;
-        subscription.startAt = newStartAt;
-        subscription.expireAt = newExpireAt;
-        subscription.graceEndsAt = newGraceEndsAt;
-        subscription.txnId = q.txnId;
-        subscription.isTrial = false;
-        subscription.planLiveMinutesUsed = 0;
-        subscription.planLiveSecondsUsed = 0;
-        subscription.liveTotalLimitNotified = false;
-        subscription.addonLiveExhaustedNotified = false;
-        subscription.lastExpireWarnNotificationAt = undefined;
-        subscription.lastStorageWarnNotificationAt = undefined;
-        subscription.addonStorageBytes = q.storageAddon?.storageBytes || 0;
-        subscription.lastPurchasedStorageAddonId = q.storageAddon?.addonId;
-        subscription.addonLiveMinutesPool = q.liveAddon?.liveMinutes || 0;
-        subscription.addonLiveSecondsPool = (q.liveAddon?.liveMinutes || 0) * 60;
-        subscription.lastPurchasedLiveAddonId = q.liveAddon?.addonId;
-
-        // Check Part 3 downgrade handling if queued plan has allowStorageTrim: true!
-        if (q.allowStorageTrim) {
-          const newAllowedBytes = (q.planSnapshot?.storageBytes || 10737418240) + (subscription.addonStorageBytes || 0);
-          const currentUsage = await StorageAccountingService.getStorageUsage(parentUserId);
-          if (currentUsage && currentUsage.totalBytes > newAllowedBytes) {
-            await StorageDeleteService.trimOldestExcessStorage(parentUserId, newAllowedBytes);
-          }
-        }
-
-        subscription.queuedPlan = undefined;
-        await subscription.save();
-
-        if (q.txnId) {
-          await Order.updateMany(
-            { $or: [{ txnId: q.txnId }, { 'metadata.parentTxnId': q.txnId }] },
-            {
-              $set: {
-                status: 'completed',
-                paymentStatus: 'paid',
-                planStatus: 'active',
-                activatedAt: now,
-                validityStart: newStartAt,
-                validityEnd: newExpireAt,
-              },
-            }
-          ).catch(() => {});
-        }
-
-        // Signal child devices to resume/ensure active
-        const devs = await Device.find({ parentUserId });
-        for (const d of devs) {
-          // Socket path: instant resume for an online child regardless of fcmToken presence.
-          try {
-            getSignalingIo()?.to(d.deviceId).emit('remote-command', {
-              command: 'SUBSCRIPTION_RESUME',
-              action: 'RESUME_AND_UPLOAD',
-              deviceId: d.deviceId,
-              status: 'active',
-            });
-          } catch (_) {}
-          if (d.fcmToken) {
-            await sendFcmDataCommand(d.fcmToken, 'SUBSCRIPTION_RESUME', {
-              status: 'active',
-              expireAt: newExpireAt.toISOString(),
-              graceEndsAt: newGraceEndsAt.toISOString(),
-            }, d.deviceId).catch(() => {});
+        // Atomically promote queued plan on status fetch if expired (notifies parent once)
+        const transitioned = await activateQueuedPlanTransition({ subscription, now });
+        const freshDoc = transitioned || (await Subscription.findOne({ parentUserId }));
+        if (freshDoc) {
+          subscription.set(freshDoc.toObject());
+          if (!freshDoc.queuedPlan) {
+            subscription.set('queuedPlan', undefined);
           }
         }
 
@@ -2069,7 +2077,7 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
     if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-    const rawOrders = await Order.find({ parentUserId }).sort({ createdAt: -1 }).lean();
+    const rawOrders = await Order.find({ parentUserId }).sort({ createdAt: -1 }).limit(500).lean();
     const now = new Date();
 
     const planIds = Array.from(
@@ -2091,14 +2099,21 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
     const planById = new Map<string, any>(planDocs.map((p: any) => [p.planId, p]));
     const addonById = new Map<string, any>(addonDocs.map((a: any) => [a.addonId, a]));
 
-    // Auto-reconcile queued orders: if validityStart has arrived or passed, update status to completed
+    // Auto-reconcile queued orders in one bulk update: if validityStart has arrived or passed, update status to completed
+    const dueQueuedIds: any[] = [];
     for (const o of rawOrders) {
       if (o.status === 'queued' && o.validityStart && new Date(o.validityStart) <= now) {
         o.status = 'completed';
         (o as any).planStatus = 'active';
         if (!(o as any).activatedAt) (o as any).activatedAt = now;
-        await Order.updateOne({ _id: o._id }, { $set: { status: 'completed', planStatus: 'active', activatedAt: now } }).catch(() => {});
+        dueQueuedIds.push(o._id);
       }
+    }
+    if (dueQueuedIds.length > 0) {
+      await Order.updateMany(
+        { _id: { $in: dueQueuedIds } },
+        { $set: { status: 'completed', planStatus: 'active', activatedAt: now } }
+      ).catch(() => {});
     }
 
     // Backfill the two-part display statuses for legacy orders that pre-date these fields
@@ -2178,24 +2193,40 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
       if (order.type === 'storage_addon' || order.type === 'live_addon') {
         const parentTxnId = order.metadata?.parentTxnId;
         const parentOrderId = order.metadata?.parentOrderId;
+        const isOrderPaidOrQueued =
+          order.status === 'completed' ||
+          order.status === 'queued' ||
+          (order as any).paymentStatus === 'paid';
         const matchingPlan = planOrders.find((p) => {
           if (parentOrderId && String(p._id) === String(parentOrderId)) return true;
           if (parentTxnId && p.txnId === parentTxnId) return true;
           if (p.providerOrderId && order.providerOrderId && p.providerOrderId === order.providerOrderId) return true;
           if (p.txnId && order.txnId && order.txnId.startsWith(`${p.txnId}_`)) return true;
-          if (p.validityEnd && order.validityEnd && new Date(p.validityEnd).getTime() === new Date(order.validityEnd).getTime()) return true;
+          const isPlanPaidOrQueued =
+            p.status === 'completed' ||
+            p.status === 'queued' ||
+            (p as any).paymentStatus === 'paid';
+          if (
+            isOrderPaidOrQueued &&
+            isPlanPaidOrQueued &&
+            p.validityEnd &&
+            order.validityEnd &&
+            new Date(p.validityEnd).getTime() === new Date(order.validityEnd).getTime()
+          ) {
+            return true;
+          }
           return false;
         });
 
         const isBundled = Boolean(
           matchingPlan &&
             (order.metadata?.isBundledWithPlan === true ||
+              order.metadata?.bundledWithPlan === true ||
               order.metadata?.queued === true ||
+              (parentOrderId && String(matchingPlan._id) === String(parentOrderId)) ||
+              (parentTxnId && matchingPlan.txnId === parentTxnId) ||
               (matchingPlan.providerOrderId && order.providerOrderId && matchingPlan.providerOrderId === order.providerOrderId) ||
-              (matchingPlan.txnId && order.txnId && order.txnId.startsWith(`${matchingPlan.txnId}_`)) ||
-              (order.createdAt &&
-                matchingPlan.createdAt &&
-                Math.abs(new Date(order.createdAt).getTime() - new Date(matchingPlan.createdAt).getTime()) <= 15000))
+              (matchingPlan.txnId && order.txnId && order.txnId.startsWith(`${matchingPlan.txnId}_`)))
         );
         (order as any).isBundledWithPlan = isBundled;
 

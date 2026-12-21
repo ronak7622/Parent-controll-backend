@@ -40,74 +40,7 @@ import { enqueueOrProcessRazorpayWebhook } from '../queues/razorpayWebhook.queue
 import { ConfigService } from '../services/ConfigService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { resolveBillingRegion } from '../utils/geoRegion';
-import { sendFcmTopicNotification } from '../services/fcm.service';
-
-const formatNotifDate = (d?: Date | string | null): string => {
-  if (!d) return '';
-  const dt = d instanceof Date ? d : new Date(d);
-  if (Number.isNaN(dt.getTime())) return '';
-  return dt.toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-};
-
-const stripLeadingPlus = (s: string): string => String(s || '').replace(/^\+\s*/, '').trim();
-
-const formatAddonPriceLabel = (a: { label: string; amount: number; kind?: string }): string => {
-  const k = String(a.kind || '').toLowerCase();
-  const l = stripLeadingPlus(a.label).toLowerCase();
-  if (k === 'live_addon' || k === 'live_minutes' || l.includes('live')) return 'Live Min Add-on';
-  if (k === 'storage_addon' || k === 'storage' || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
-  return stripLeadingPlus(a.label) || 'Add-on';
-};
-
-export const buildRichPaymentNotifBody = (opts: {
-  planLabel: string;
-  addons?: Array<{ label: string; amount: number; kind?: string }>;
-  currency: string;
-  baseAmount: number;
-  orderedAt?: Date | string | null;
-  statusMessage: string;
-}): string => {
-  const addons = (opts.addons || [])
-    .map((a) => ({ ...a, label: stripLeadingPlus(a.label), amount: Number(a.amount || 0) }))
-    .filter((a) => a.label.length > 0);
-  const addonsAmt = addons.reduce((s, a) => s + a.amount, 0);
-  const total = Number(opts.baseAmount || 0) + addonsAmt;
-  const itemLine = addons.length > 0
-    ? `Plan: ${stripLeadingPlus(opts.planLabel)} + ${addons.map((a) => a.label).join(' + ')}`
-    : `Plan: ${stripLeadingPlus(opts.planLabel)}`;
-  const priceLine = addons.length > 0
-    ? `Price: Base ${opts.currency}${opts.baseAmount} + ${addons
-        .map((a) => `${formatAddonPriceLabel(a)} ${opts.currency}${a.amount}`)
-        .join(' + ')} = Total ${opts.currency}${total}`
-    : `Total: ${opts.currency}${total}`;
-  const dateStr = formatNotifDate(opts.orderedAt);
-  const orderedLine = dateStr ? `Ordered: ${dateStr}` : '';
-  return [itemLine, priceLine, orderedLine, opts.statusMessage].filter(Boolean).join('\n');
-};
-
-const notifyParentPaymentEvent = (
-  parentUserId: string | undefined | null,
-  title: string,
-  body: string,
-  data: Record<string, string> = {}
-): void => {
-  if (!parentUserId) return;
-  const uid = String(parentUserId);
-  sendFcmTopicNotification(`parent_${uid}`, title, body, data).catch(() => {});
-  emitParentSubscriptionUpdate(uid, {
-    event: data.type || 'PAYMENT_EVENT',
-    txnId: data.txnId || '',
-    title,
-  });
-};
+import { sendNotificationFromOrders, sendUnifiedPaymentNotification } from '../services/paymentNotification.service';
 
 function isTestCatalogItem(item: any, idField: 'planId' | 'addonId'): boolean {
   if (!item) return false;
@@ -354,7 +287,11 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     // Check Single Advance Queue limit
     const currentSub = await Subscription.findOne({ parentUserId });
     const now = new Date();
-    const isAnyPlanActive = Boolean(currentSub && currentSub.status === 'active' && currentSub.expireAt > now);
+    const isAnyPlanActive = Boolean(
+      currentSub &&
+        (currentSub.status === 'active' || currentSub.status === 'trial') &&
+        currentSub.expireAt > now
+    );
     if (isAnyPlanActive && currentSub?.queuedPlan && (currentSub.queuedPlan as any).planSnapshot) {
       return res.status(400).json({
         success: false,
@@ -650,7 +587,10 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
         ? { providerOrderId: resolvedOrderId, parentUserId }
         : { _id: (grantResult.order as any)?._id, parentUserId };
       await Order.updateMany(directFilter, {
-        $set: { 'metadata.directCheckoutVerified': true },
+        $set: {
+          'metadata.directCheckoutVerified': true,
+          'metadata.noticeDismissedAt': new Date(),
+        },
       }).catch(() => {});
 
       return res.json({
@@ -766,13 +706,6 @@ export const failRazorpayPayment = async (req: Request, res: Response) => {
       paymentMethod: resolvedMethod,
       directCheckoutFailed: true,
     });
-
-    notifyParentPaymentEvent(
-      parentUserId,
-      '❌ Payment Failed',
-      'Your recent payment could not be completed. No amount was charged — tap to retry.',
-      { type: 'PAYMENT_FAILED', route: 'purchase_history' }
-    );
 
     return res.json({ success: true, message: 'Order marked as failed' });
   } catch (err: any) {
@@ -1516,19 +1449,21 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       }
     }
 
-    notifyParentPaymentEvent(
-      String(parentUserId),
-      `⏳ Payment Processing: ${planLabel}`,
-      buildRichPaymentNotifBody({
-        planLabel,
-        addons: pendingAddons,
-        currency,
-        baseAmount: amount,
-        orderedAt: now,
-        statusMessage: 'Confirming with Google Play. Your plan will activate automatically once confirmed.',
-      }),
-      { type: 'PAYMENT_PENDING', route: 'purchase_history', txnId: mainPendingTxnId }
-    );
+    sendUnifiedPaymentNotification({
+      parentUserId: String(parentUserId),
+      event: 'payment_processing',
+      itemName: planLabel,
+      isAddonOnly: orderType !== 'plan',
+      addonType: orderType === 'live_addon' ? 'live_minutes' : orderType === 'storage_addon' ? 'storage' : undefined,
+      addons: pendingAddons,
+      currency,
+      baseAmount: amount,
+      eventDate: now,
+      paymentProvider: 'google_play',
+      txnId: mainPendingTxnId,
+      emitSocket: true,
+      socketEvent: 'PAYMENT_PENDING',
+    }).catch(() => {});
 
     return res.json({ success: true, order });
   } catch (err: any) {
@@ -1660,19 +1595,21 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
       }
     }
 
-    notifyParentPaymentEvent(
-      String(parentUserId),
-      `❌ Payment Failed: ${planLabel}`,
-      buildRichPaymentNotifBody({
-        planLabel,
-        addons: failedAddons,
-        currency,
-        baseAmount: amount,
-        orderedAt: now,
-        statusMessage: 'Payment was declined by your card/bank. No amount was charged (if debited, auto-refund in 5-7 business days). Tap to retry.',
-      }),
-      { type: 'PAYMENT_FAILED', route: 'purchase_history', txnId: mainFailedTxnId }
-    );
+    sendUnifiedPaymentNotification({
+      parentUserId: String(parentUserId),
+      event: 'payment_failed',
+      itemName: planLabel,
+      isAddonOnly: orderType !== 'plan',
+      addonType: orderType === 'live_addon' ? 'live_minutes' : orderType === 'storage_addon' ? 'storage' : undefined,
+      addons: failedAddons,
+      currency,
+      baseAmount: amount,
+      eventDate: now,
+      paymentProvider: 'google_play',
+      txnId: mainFailedTxnId,
+      emitSocket: true,
+      socketEvent: 'PAYMENT_FAILED',
+    }).catch(() => {});
 
     return res.json({ success: true, order });
   } catch (err: any) {
@@ -1813,37 +1750,14 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           });
 
           if (matchingOrders.length > 0) {
-            const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
-            const relatedAddons = pOrd?.txnId
-              ? await Order.find({ parentUserId: pOrd.parentUserId, 'metadata.parentTxnId': pOrd.txnId }).lean()
-              : [];
-            const addonOrds = [
-              ...matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id)),
-              ...relatedAddons.filter((a: any) => !matchingOrders.some((m: any) => String(m._id) === String(a._id))),
-            ];
-            const curr = pOrd?.currency || '₹';
-            const isAddonVoid = pOrd?.type === 'storage_addon' || pOrd?.type === 'live_addon';
-            notifyParentPaymentEvent(
-              String(pOrd.parentUserId),
-              isAddonVoid
-                ? `⚠️ Booster Cancelled & Refunded: ${pOrd.planLabel || 'Booster'}`
-                : `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
-              buildRichPaymentNotifBody({
-                planLabel: pOrd.planLabel || 'Protection Plan',
-                addons: addonOrds.map((a: any) => ({
-                  label: String(a.planLabel || ''),
-                  amount: Number(a.amount || 0),
-                  kind: String(a.type || ''),
-                })),
-                currency: curr,
-                baseAmount: Number(pOrd.amount || 0),
-                orderedAt: pOrd.createdAt,
-                statusMessage: isAddonVoid
-                  ? 'Payment was voided/refunded by Google Play (bank credit may take 3-7 business days). Extra quota from this booster has been removed.'
-                  : 'Payment was voided/refunded by Google Play (bank credit may take 3-7 business days). Monitoring from this plan has been paused.',
-              }),
-              { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-            );
+            await sendNotificationFromOrders({
+              orders: matchingOrders,
+              event: 'refund_started',
+              referenceId: orderId || undefined,
+              eventDate: nowVoid,
+              emitSocket: true,
+              socketEvent: 'PLAN_REVOKED_REFUNDED',
+            });
           }
         });
       }
@@ -1920,60 +1834,63 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
             }
           }
         });
-      } else if (notificationType === 2) { // ONE_TIME_PRODUCT_CANCELED (pending purchase cancelled before completion)
-        const pendingMatches = await Order.find({
-          providerPurchaseToken: purchaseToken,
-          status: { $nin: ['completed', 'queued', 'refunded'] },
-        }).lean();
-        await Order.updateMany(
-          {
+      } else if (notificationType === 2) { // ONE_TIME_PRODUCT_CANCELED (pending payment declined/expired/cancelled before capture)
+        await withRazorpayLock(`gplay:${purchaseToken}`, 30000, async () => {
+          const transitionFilter = {
             providerPurchaseToken: purchaseToken,
-            status: { $nin: ['completed', 'queued', 'refunded'] },
-          },
-          {
+            status: { $nin: ['completed', 'queued', 'refunded', 'failed', 'cancelled'] },
+          };
+          const pendingMatches = await Order.find(transitionFilter).lean();
+          if (pendingMatches.length === 0) return;
+
+          const nowFailed = new Date();
+          const failReason =
+            'Pending payment could not be confirmed or was declined by Google Play before completion. No amount was charged.';
+
+          const updateRes = await Order.updateMany(transitionFilter, {
             $set: {
-              status: 'cancelled',
-              paymentStatus: 'cancelled',
+              status: 'failed',
+              paymentStatus: 'failed',
               planStatus: 'in_active',
-              failedAt: new Date(),
-              failureReason: 'Google Play pending purchase was cancelled before completion.',
+              failedAt: nowFailed,
+              failureReason: failReason,
             },
-          }
-        );
-        if (pendingMatches.length > 0) {
-          const pOrd: any = pendingMatches.find((o: any) => o.type === 'plan' || o.type === 'trial') || pendingMatches[0];
-          const bundledCancelled = pOrd?.txnId
+          });
+
+          const pOrd: any =
+            pendingMatches.find((o: any) => o.type === 'plan' || o.type === 'trial') || pendingMatches[0];
+          const bundledFailed = pOrd?.txnId
             ? await Order.find({ parentUserId: pOrd.parentUserId, 'metadata.parentTxnId': pOrd.txnId }).lean()
             : [];
-          if (bundledCancelled.length > 0) {
+          if (bundledFailed.length > 0) {
             await Order.updateMany(
-              { parentUserId: pOrd.parentUserId, 'metadata.parentTxnId': pOrd.txnId, status: { $nin: ['completed', 'queued', 'refunded'] } },
-              { $set: { status: 'cancelled', paymentStatus: 'cancelled', planStatus: 'in_active', failedAt: new Date(), failureReason: 'Google Play pending purchase was cancelled before completion.' } }
+              {
+                parentUserId: pOrd.parentUserId,
+                'metadata.parentTxnId': pOrd.txnId,
+                status: { $nin: ['completed', 'queued', 'refunded', 'failed', 'cancelled'] },
+              },
+              {
+                $set: {
+                  status: 'failed',
+                  paymentStatus: 'failed',
+                  planStatus: 'in_active',
+                  failedAt: nowFailed,
+                  failureReason: failReason,
+                },
+              }
             ).catch(() => {});
           }
-          const addonOrds = [
-            ...pendingMatches.filter((o: any) => String(o._id) !== String(pOrd._id)),
-            ...bundledCancelled.filter((a: any) => !pendingMatches.some((m: any) => String(m._id) === String(a._id))),
-          ];
-          const curr = pOrd?.currency || '₹';
-          notifyParentPaymentEvent(
-            String(pOrd.parentUserId),
-            `❌ Payment Cancelled: ${pOrd.planLabel || 'Plan'}`,
-            buildRichPaymentNotifBody({
-              planLabel: pOrd.planLabel || 'Protection Plan',
-              addons: addonOrds.map((a: any) => ({
-                label: String(a.planLabel || ''),
-                amount: Number(a.amount || 0),
-                kind: String(a.type || ''),
-              })),
-              currency: curr,
-              baseAmount: Number(pOrd.amount || 0),
-              orderedAt: pOrd.createdAt,
-              statusMessage: 'Pending payment was cancelled before completion. If any amount was debited, it will be auto-refunded within 5-7 business days.',
-            }),
-            { type: 'PAYMENT_CANCELLED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-          );
-        }
+
+          if ((updateRes.modifiedCount || 0) > 0) {
+            await sendNotificationFromOrders({
+              orders: [...pendingMatches, ...bundledFailed],
+              event: 'payment_failed',
+              eventDate: pOrd.createdAt || nowFailed,
+              emitSocket: true,
+              socketEvent: 'PAYMENT_FAILED',
+            });
+          }
+        });
       }
     }
 
@@ -1983,28 +1900,32 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       console.log(`[GooglePlay Webhook] Subscription notificationType=${notificationType} (Manual renewal mode - auto-renew suppressed)`);
 
       if (notificationType === 12) { // SUBSCRIPTION_REVOKED
-        const revokedNow = new Date();
-        await Subscription.updateMany(
-          {
-            $or: [
-              { providerRef: purchaseToken },
-              { providerSubscriptionId: purchaseToken },
-            ],
-          },
-          {
-            $set: {
-              status: 'expired',
-              expireAt: revokedNow,
-              graceEndsAt: revokedNow,
-              autoRenew: false,
-              addonStorageBytes: 0,
-              addonLiveMinutesPool: 0,
-              addonLiveSecondsPool: 0,
-              lastPaymentSyncAt: revokedNow,
+        const revokedOrders = await Order.find({ providerPurchaseToken: purchaseToken });
+        if (revokedOrders.length > 0) {
+          await revokeRazorpayOrderEntitlement(revokedOrders);
+        } else {
+          const revokedNow = new Date();
+          await Subscription.updateMany(
+            {
+              $or: [
+                { providerRef: purchaseToken },
+                { providerSubscriptionId: purchaseToken },
+              ],
             },
-          }
-        );
-        const revokedOrders = await Order.find({ providerPurchaseToken: purchaseToken }).lean();
+            {
+              $set: {
+                status: 'expired',
+                expireAt: revokedNow,
+                graceEndsAt: revokedNow,
+                autoRenew: false,
+                addonStorageBytes: 0,
+                addonLiveMinutesPool: 0,
+                addonLiveSecondsPool: 0,
+                lastPaymentSyncAt: revokedNow,
+              },
+            }
+          );
+        }
         const nowSubRev = new Date();
         await Order.updateMany(
           { providerPurchaseToken: purchaseToken },
@@ -2024,26 +1945,13 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           }
         );
         if (revokedOrders.length > 0) {
-          const pOrd: any = revokedOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || revokedOrders[0];
-          const addonOrds = revokedOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-          const curr = pOrd?.currency || '₹';
-          notifyParentPaymentEvent(
-            String(pOrd.parentUserId),
-            `⚠️ Plan Cancelled & Refunded: ${pOrd.planLabel || 'Plan'}`,
-            buildRichPaymentNotifBody({
-              planLabel: pOrd.planLabel || 'Protection Plan',
-              addons: addonOrds.map((a: any) => ({
-                label: String(a.planLabel || ''),
-                amount: Number(a.amount || 0),
-                kind: String(a.type || ''),
-              })),
-              currency: curr,
-              baseAmount: Number(pOrd.amount || 0),
-              orderedAt: pOrd.createdAt,
-              statusMessage: 'Refunded/reversed by Google Play or your bank. Monitoring from this plan has been paused.',
-            }),
-            { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-          );
+          await sendNotificationFromOrders({
+            orders: revokedOrders,
+            event: 'refund_started',
+            eventDate: nowSubRev,
+            emitSocket: true,
+            socketEvent: 'PLAN_REVOKED_REFUNDED',
+          });
         }
       }
     }

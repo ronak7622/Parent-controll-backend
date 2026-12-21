@@ -8,8 +8,9 @@ import { LiveUsage } from '../models/LiveUsage';
 import { LiveUsageService } from './LiveUsageService';
 import { StorageAccountingService } from './StorageAccountingService';
 import { StorageDeleteService } from './StorageDeleteService';
-import { sendFcmDataCommand, sendFcmTopicNotification } from './fcm.service';
+import { sendFcmDataCommand } from './fcm.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
+import { sendUnifiedPaymentNotification } from './paymentNotification.service';
 
 export interface ApplyEntitlementParams {
   parentUserId: string;
@@ -199,7 +200,7 @@ function formatNotifDate(dt: Date): string {
 
 export async function sendPlanPurchaseNotification(params: {
   parentUserId: string;
-  kind: 'trial' | 'active' | 'queued';
+  kind: 'trial' | 'active' | 'queued' | 'advance_active';
   planName: string;
   priceFormatted: string;
   activeDate: Date;
@@ -207,64 +208,36 @@ export async function sendPlanPurchaseNotification(params: {
   currency?: string;
   baseAmount?: number;
   addons?: Array<{ label: string; amount: number; kind?: string }>;
+  txnId?: string;
+  activatedEarly?: boolean;
 }): Promise<void> {
   try {
     const { parentUserId, kind, planName, priceFormatted, activeDate, expiryDate } = params;
-    const activeStr = formatNotifDate(activeDate);
-    const expiryStr = formatNotifDate(expiryDate);
-    const clean = (s: string) => String(s || '').replace(/^\+\s*/, '').trim();
-    const addonList = (params.addons || [])
-      .map((a) => ({ ...a, label: clean(a.label), amount: Number(a.amount || 0) }))
-      .filter((a) => a.label.length > 0);
-    const curr = params.currency || '₹';
-    const baseAmt = Number(params.baseAmount || 0);
-    const addonsTotal = addonList.reduce((s, a) => s + a.amount, 0);
-    const fullPlanLabel = addonList.length > 0
-      ? `${clean(planName)} + ${addonList.map((a) => a.label).join(' + ')}`
-      : clean(planName);
-    const addonTag = (a: { label: string; kind?: string }) => {
-      const k = String(a.kind || '').toLowerCase();
-      const l = a.label.toLowerCase();
-      if (k === 'live_minutes' || k === 'live_addon' || l.includes('live')) return 'Live Min Add-on';
-      if (k === 'storage' || k === 'storage_addon' || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
-      return a.label;
-    };
-    const priceBreakdownLine = addonList.length > 0 && baseAmt > 0
-      ? `Price: Base ${curr}${baseAmt} + ${addonList.map((a) => `${addonTag(a)} ${curr}${a.amount}`).join(' + ')} = Total ${curr}${baseAmt + addonsTotal}`
-      : `Paid: ${priceFormatted}`;
+    const numericFallback = Number(String(priceFormatted || '').replace(/[^0-9.]/g, '')) || 0;
+    const baseAmt =
+      typeof params.baseAmount === 'number' && !Number.isNaN(params.baseAmount)
+        ? params.baseAmount
+        : numericFallback;
+    const eventMap = {
+      trial: 'trial_activated',
+      queued: 'advance_reserved',
+      advance_active: 'advance_now_active',
+      active: 'plan_activated',
+    } as const;
 
-    let title: string;
-    let body: string;
-
-    if (kind === 'trial') {
-      title = '✨ Free Trial Activated! Welcome to ChildProtect';
-      body =
-        `Plan: ${clean(planName)} (Free)\n` +
-        `Active From: ${activeStr}\n` +
-        `Valid Till: ${expiryStr}\n` +
-        `All safety & monitoring features are ready to use!`;
-    } else if (kind === 'queued') {
-      title = `⏳ Advance Plan Reserved: ${clean(planName)}`;
-      body =
-        `Plan: ${fullPlanLabel}\n` +
-        `${priceBreakdownLine}\n` +
-        `Activates On: ${activeStr}\n` +
-        `Valid Till: ${expiryStr}\n` +
-        `Your plan will start automatically once your current plan ends.`;
-    } else {
-      title = `🎉 Protection Active! Enjoy ${clean(planName)}`;
-      body =
-        `Plan: ${fullPlanLabel}\n` +
-        `${priceBreakdownLine}\n` +
-        `Active From: ${activeStr}\n` +
-        `Valid Till: ${expiryStr}\n` +
-        `Thank you! All monitoring & safety features are unlocked.`;
-    }
-
-    await sendFcmTopicNotification(`parent_${parentUserId}`, title, body, {
-      type: 'plan_purchased',
-      kind,
-      planName,
+    await sendUnifiedPaymentNotification({
+      parentUserId,
+      event: eventMap[kind],
+      itemName: planName,
+      isAddonOnly: false,
+      addons: params.addons,
+      currency: params.currency || '₹',
+      baseAmount: baseAmt,
+      activeDate,
+      expiryDate,
+      txnId: params.txnId,
+      activatedEarly: params.activatedEarly,
+      fcmType: kind === 'advance_active' ? 'advance_plan_activated' : 'plan_purchased',
     });
   } catch (err: any) {
     console.warn('[PlanNotification] Warning sending purchase notification:', err?.message);
@@ -278,27 +251,211 @@ export async function sendAddonPurchaseNotification(params: {
   priceFormatted: string;
   quotaLabel: string;
   expiryDate?: Date | null;
+  currency?: string;
+  amount?: number;
+  txnId?: string;
 }): Promise<void> {
   try {
     const { parentUserId, addonName, addonType, priceFormatted, quotaLabel, expiryDate } = params;
-    const cleanName = String(addonName || '').replace(/^\+\s*/, '').trim() || 'Booster Pack';
-    const expiryStr = expiryDate ? formatNotifDate(expiryDate) : 'Current plan validity';
-    const icon = addonType === 'live_minutes' ? '⚡' : '📦';
-    const title = `${icon} Booster Added! ${cleanName}`;
-    const body =
-      `Booster: ${cleanName}\n` +
-      `Paid: ${priceFormatted} · Added: ${quotaLabel}\n` +
-      `Valid Till: ${expiryStr}\n` +
-      `Your booster quota is now active and ready to use!`;
-
-    await sendFcmTopicNotification(`parent_${parentUserId}`, title, body, {
-      type: 'addon_purchased',
+    const numericFallback = Number(String(priceFormatted || '').replace(/[^0-9.]/g, '')) || 0;
+    const currMatch = String(priceFormatted || '').match(/^([^0-9\s.,]+)/);
+    await sendUnifiedPaymentNotification({
+      parentUserId,
+      event: 'addon_activated',
+      itemName: addonName,
+      isAddonOnly: true,
       addonType,
-      addonName: cleanName,
+      quotaLabel,
+      currency: params.currency || currMatch?.[1] || '₹',
+      baseAmount: typeof params.amount === 'number' ? params.amount : numericFallback,
+      expiryDate,
+      txnId: params.txnId,
+      fcmType: 'addon_purchased',
     });
   } catch (err: any) {
     console.warn('[AddonNotification] Warning sending purchase notification:', err?.message);
   }
+}
+
+/**
+ * Atomically promotes a subscription's queued advance plan to active once its predecessor expires
+ * (or grace lapses), marks queued orders active, resumes child devices, and notifies parent once.
+ */
+export async function activateQueuedPlanTransition(params: {
+  subscription: ISubscription;
+  now?: Date;
+}): Promise<ISubscription | null> {
+  const { subscription } = params;
+  const now = params.now || new Date();
+  const q = subscription?.queuedPlan;
+  if (!q || !q.planSnapshot) return null;
+
+  const dMs =
+    q.durationMs && q.durationMs > 0
+      ? q.durationMs
+      : q.planSnapshot?.planDurationValueInMinute && q.planSnapshot.planDurationValueInMinute > 0
+      ? q.planSnapshot.planDurationValueInMinute * 60 * 1000
+      : (q.durationDays || q.planSnapshot?.dayLimit || 30) * 24 * 60 * 60 * 1000;
+  const newStartAt = now;
+  const newExpireAt = new Date(newStartAt.getTime() + dMs);
+  const graceMin =
+    q.planSnapshot?.graceTimeInMinute && q.planSnapshot.graceTimeInMinute > 0
+      ? q.planSnapshot.graceTimeInMinute
+      : 4320;
+  const newGraceEndsAt = new Date(newExpireAt.getTime() + graceMin * 60 * 1000);
+
+  const atomicFilter: any = { _id: subscription._id };
+  if (q.txnId) {
+    atomicFilter['queuedPlan.txnId'] = q.txnId;
+  } else {
+    atomicFilter['queuedPlan.planSnapshot'] = { $exists: true };
+  }
+
+  const addonStorageBytes = Number(q.storageAddon?.storageBytes || 0);
+  const addonLiveMins = Number(q.liveAddon?.liveMinutes || 0);
+
+  const updatedSub = await Subscription.findOneAndUpdate(
+    atomicFilter,
+    {
+      $set: {
+        status: 'active',
+        planSnapshot: q.planSnapshot,
+        startAt: newStartAt,
+        expireAt: newExpireAt,
+        graceEndsAt: newGraceEndsAt,
+        txnId: q.txnId,
+        region: q.region || subscription.region,
+        isTrial: false,
+        planLiveMinutesUsed: 0,
+        planLiveSecondsUsed: 0,
+        addonStorageBytes,
+        lastPurchasedStorageAddonId: q.storageAddon?.addonId,
+        addonLiveMinutesPool: addonLiveMins,
+        addonLiveSecondsPool: addonLiveMins * 60,
+        lastPurchasedLiveAddonId: q.liveAddon?.addonId,
+        autoRenew: false,
+        liveTotalLimitNotified: false,
+        addonLiveExhaustedNotified: false,
+        lastPaymentSyncAt: now,
+      },
+      $unset: {
+        queuedPlan: 1,
+        lastExpireWarnNotificationAt: 1,
+        lastStorageWarnNotificationAt: 1,
+      },
+    },
+    { new: true }
+  );
+
+  // Another concurrent worker or status request already popped this queuedPlan
+  if (!updatedSub) return null;
+
+  const parentUserId = String(updatedSub.parentUserId);
+
+  if (q.allowStorageTrim) {
+    try {
+      const newAllowedBytes = (q.planSnapshot?.storageBytes || 10737418240) + addonStorageBytes;
+      const currentUsage = await StorageAccountingService.getStorageUsage(parentUserId);
+      if (currentUsage && currentUsage.totalBytes > newAllowedBytes) {
+        await StorageDeleteService.trimOldestExcessStorage(parentUserId, newAllowedBytes);
+      }
+    } catch {}
+  }
+
+  // Update queued Order documents cleanly and capture persisted prices/currency if needed
+  let mainOrdDoc: any = null;
+  let bundledOrdDocs: any[] = [];
+  if (q.txnId) {
+    const orderFilter = {
+      parentUserId,
+      $or: [
+        { txnId: q.txnId },
+        { providerPaymentId: q.txnId },
+        { providerOrderId: q.txnId },
+        { 'metadata.parentTxnId': q.txnId },
+        { status: 'queued' },
+      ],
+    };
+    const matchedQueued = await Order.find(orderFilter).catch(() => []);
+    mainOrdDoc =
+      matchedQueued.find((o: any) => o.type === 'plan' || o.txnId === q.txnId) || matchedQueued[0];
+    bundledOrdDocs = matchedQueued.filter((o: any) => mainOrdDoc && String(o._id) !== String(mainOrdDoc._id));
+
+    for (const qo of matchedQueued) {
+      qo.status = 'completed';
+      (qo as any).paymentStatus = 'paid';
+      (qo as any).planStatus = 'active';
+      (qo as any).activatedAt = now;
+      (qo as any).activatesOn = undefined;
+      qo.validityStart = newStartAt;
+      qo.validityEnd = newExpireAt;
+      if (qo.planLabel) {
+        qo.planLabel = qo.planLabel.replace(/\s*\(Advance Queued\)\s*/gi, '').trim();
+      }
+      if (qo.metadata && typeof qo.metadata === 'object') {
+        qo.metadata = { ...qo.metadata, queued: false };
+      }
+      await qo.save().catch(() => {});
+    }
+    await Order.updateMany(orderFilter, { $unset: { activatesOn: 1 } }).catch(() => {});
+  }
+
+  await sendResumeSignal(parentUserId, newExpireAt, newGraceEndsAt);
+  await LiveUsage.deleteMany({ parentUserId }).catch(() => {});
+
+  const curr =
+    mainOrdDoc?.currency ||
+    ((q.region || updatedSub.region) === 'IN_INR' ? '₹' : '$');
+  const baseAmt =
+    typeof mainOrdDoc?.amount === 'number'
+      ? Number(mainOrdDoc.amount)
+      : Number(q.planSnapshot?.price || 0);
+
+  const addons: Array<{ label: string; amount: number; kind?: string }> = [];
+  if (q.storageAddon) {
+    const sOrd = bundledOrdDocs.find((a: any) => a.type === 'storage_addon');
+    addons.push({
+      label: String(q.storageAddon.name || sOrd?.planLabel || 'Storage Add-on'),
+      amount: Number(q.storageAddon.price ?? sOrd?.amount ?? 0),
+      kind: 'storage_addon',
+    });
+  }
+  if (q.liveAddon) {
+    const lOrd = bundledOrdDocs.find((a: any) => a.type === 'live_addon');
+    addons.push({
+      label: String(q.liveAddon.name || lOrd?.planLabel || 'Live Min Add-on'),
+      amount: Number(q.liveAddon.price ?? lOrd?.amount ?? 0),
+      kind: 'live_addon',
+    });
+  }
+  const totalPrice = baseAmt + addons.reduce((s, a) => s + a.amount, 0);
+
+  sendPlanPurchaseNotification({
+    parentUserId,
+    kind: 'advance_active',
+    planName: q.planSnapshot.name || 'Protection Plan',
+    priceFormatted: `${curr}${totalPrice}`,
+    activeDate: newStartAt,
+    expiryDate: newExpireAt,
+    currency: curr,
+    baseAmount: baseAmt,
+    addons,
+    txnId: String(q.txnId || ''),
+    activatedEarly: false,
+  }).catch(() => {});
+
+  try {
+    getSignalingIo()
+      ?.to(`parent_${parentUserId}`)
+      .emit('subscription-updated', {
+        event: 'advance_plan_activated',
+        txnId: String(q.txnId || ''),
+        status: 'completed',
+        timestamp: now.toISOString(),
+      });
+  } catch {}
+
+  return updatedSub;
 }
 
 /**
@@ -596,7 +753,11 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     throw new Error('STORAGE_DOWNGRADE_NEEDS_CONFIRM: Plan storage limit is smaller than current data usage.');
   }
 
-  const isAnyPlanActive = Boolean(currentSub && currentSub.status === 'active' && currentSub.expireAt > now);
+  const isAnyPlanActive = Boolean(
+    currentSub &&
+      (currentSub.status === 'active' || currentSub.status === 'trial') &&
+      currentSub.expireAt > now
+  );
 
   // ----------------------------------------------------------------------
   // SUB-CASE 2A: ADVANCE QUEUED PLAN

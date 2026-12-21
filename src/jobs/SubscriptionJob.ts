@@ -4,7 +4,7 @@ import { LiveUsage } from '../models/LiveUsage';
 import { User } from '../models/User';
 import { Device } from '../models/Device';
 import { Order } from '../models/Order';
-import { applyEntitlement } from '../services/entitlement.service';
+import { activateQueuedPlanTransition, applyEntitlement } from '../services/entitlement.service';
 import { syncRazorpayOrderPaymentStatus } from '../services/razorpayEntitlement.service';
 import { getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
@@ -13,6 +13,7 @@ import { StorageAccountingService } from '../services/StorageAccountingService';
 import { sendFcmDataCommand, sendFcmTopicNotification, sendLocalizedFcmTopicNotification } from '../services/fcm.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { toMs } from '../utils/duration';
+import { sendNotificationFromOrders } from '../services/paymentNotification.service';
 
 export class SubscriptionJob {
   /**
@@ -46,84 +47,10 @@ export class SubscriptionJob {
 
       for (const sub of expiringSubs) {
         if (sub.queuedPlan && sub.queuedPlan.planSnapshot) {
-          // AUTO-ACTIVATE QUEUED ADVANCE PLAN
-          const q = sub.queuedPlan;
-          const dMs = getDurationMs(q);
-          const newStartAt = now;
-          const newExpireAt = new Date(newStartAt.getTime() + dMs);
-          const graceEndsAt = new Date(newExpireAt.getTime() + getGraceMs({ planSnapshot: q.planSnapshot }));
-
-          sub.status = 'active';
-          sub.planSnapshot = q.planSnapshot;
-          sub.startAt = newStartAt;
-          sub.expireAt = newExpireAt;
-          sub.graceEndsAt = graceEndsAt;
-          sub.txnId = q.txnId;
-          sub.region = q.region || sub.region;
-          sub.isTrial = false;
-          sub.planLiveMinutesUsed = 0;
-          sub.planLiveSecondsUsed = 0;
-
-          // Period boundary = add-ons reset to the queued plan's own bundled add-ons only (do NOT accumulate)
-          sub.addonStorageBytes = q.storageAddon?.storageBytes || 0;
-          sub.lastPurchasedStorageAddonId = q.storageAddon?.addonId;
-          sub.addonLiveMinutesPool = q.liveAddon?.liveMinutes || 0;
-          sub.addonLiveSecondsPool = (q.liveAddon?.liveMinutes || 0) * 60;
-          sub.lastPurchasedLiveAddonId = q.liveAddon?.addonId;
-          sub.autoRenew = false;
-          sub.liveTotalLimitNotified = false;
-          sub.addonLiveExhaustedNotified = false;
-          sub.lastExpireWarnNotificationAt = undefined;
-          sub.lastStorageWarnNotificationAt = undefined;
-
-          // If queued plan had storage downgrade confirmed, trim oldest excess data upon activation
-          if (q.allowStorageTrim) {
-            const newAllowedBytes = (q.planSnapshot?.storageBytes || 10737418240) + (sub.addonStorageBytes || 0);
-            const currentUsage = await StorageAccountingService.getStorageUsage(sub.parentUserId);
-            if (currentUsage && currentUsage.totalBytes > newAllowedBytes) {
-              await StorageDeleteService.trimOldestExcessStorage(sub.parentUserId, newAllowedBytes);
-            }
-          }
-
-          sub.queuedPlan = undefined;
-          await sub.save();
-          if (q.txnId) {
-            await Order.updateMany(
-              {
-                parentUserId: sub.parentUserId,
-                $or: [
-                  { txnId: q.txnId },
-                  { providerPaymentId: q.txnId },
-                  { providerOrderId: q.txnId },
-                  { 'metadata.parentTxnId': q.txnId },
-                  { status: 'queued' },
-                ],
-              },
-              {
-                $set: {
-                  status: 'completed',
-                  paymentStatus: 'paid',
-                  planStatus: 'active',
-                  activatedAt: now,
-                  validityStart: newStartAt,
-                  validityEnd: newExpireAt,
-                },
-                $unset: { activatesOn: 1 },
-              }
-            ).catch(() => {});
-          }
-          console.log(`[SUBSCRIPTION-JOB] Auto-activated queued plan for parent ${sub.parentUserId}. New expiry: ${newExpireAt}`);
-
-          // Signal child devices to resume/ensure active
-          const devs = await Device.find({ parentUserId: sub.parentUserId });
-          for (const d of devs) {
-            if (d.fcmToken) {
-              await sendFcmDataCommand(d.fcmToken, 'SUBSCRIPTION_RESUME', {
-                status: 'active',
-                expireAt: newExpireAt.toISOString(),
-                graceEndsAt: graceEndsAt.toISOString(),
-              }, d.deviceId).catch(() => {});
-            }
+          // AUTO-ACTIVATE QUEUED ADVANCE PLAN (atomic & notifies parent once)
+          const activatedSub = await activateQueuedPlanTransition({ subscription: sub, now });
+          if (activatedSub) {
+            console.log(`[SUBSCRIPTION-JOB] Auto-activated queued plan for parent ${sub.parentUserId}. New expiry: ${activatedSub.expireAt}`);
           }
         } else {
           // Transition to GRACE state
@@ -224,74 +151,9 @@ export class SubscriptionJob {
       }
 
       for (const sub of postGraceSubs) {
-        // If a queued plan arrived, activate it instead of wiping
+        // If a queued plan arrived, activate it atomically instead of wiping
         if (sub.queuedPlan && sub.queuedPlan.planSnapshot) {
-          const q = sub.queuedPlan;
-          const dMs = getDurationMs(q);
-          const newStartAt = now;
-          const newExpireAt = new Date(newStartAt.getTime() + dMs);
-          const graceEndsAt = new Date(newExpireAt.getTime() + getGraceMs({ planSnapshot: q.planSnapshot }));
-
-          sub.status = 'active';
-          sub.planSnapshot = q.planSnapshot;
-          sub.startAt = newStartAt;
-          sub.expireAt = newExpireAt;
-          sub.graceEndsAt = graceEndsAt;
-          sub.txnId = q.txnId;
-          sub.region = q.region || sub.region;
-          sub.isTrial = false;
-          sub.planLiveMinutesUsed = 0;
-          sub.planLiveSecondsUsed = 0;
-
-          if (q.storageAddon) {
-            sub.addonStorageBytes = (sub.addonStorageBytes || 0) + (q.storageAddon.storageBytes || 0);
-            sub.lastPurchasedStorageAddonId = q.storageAddon.addonId;
-          }
-          if (q.liveAddon) {
-            const prevAddonSec = sub.addonLiveSecondsPool !== undefined
-              ? sub.addonLiveSecondsPool
-              : Math.round((sub.addonLiveMinutesPool || 0) * 60);
-            sub.addonLiveMinutesPool = (sub.addonLiveMinutesPool || 0) + (q.liveAddon.liveMinutes || 0);
-            sub.addonLiveSecondsPool = prevAddonSec + (q.liveAddon.liveMinutes || 0) * 60;
-            sub.lastPurchasedLiveAddonId = q.liveAddon.addonId;
-          }
-
-          // If queued plan had storage downgrade confirmed, trim oldest excess data upon activation
-          if (q.allowStorageTrim) {
-            const newAllowedBytes = (q.planSnapshot?.storageBytes || 10737418240) + (sub.addonStorageBytes || 0);
-            const currentUsage = await StorageAccountingService.getStorageUsage(sub.parentUserId);
-            if (currentUsage && currentUsage.totalBytes > newAllowedBytes) {
-              await StorageDeleteService.trimOldestExcessStorage(sub.parentUserId, newAllowedBytes);
-            }
-          }
-
-          sub.queuedPlan = undefined;
-          await sub.save();
-          if (q.txnId) {
-            await Order.updateMany(
-              {
-                parentUserId: sub.parentUserId,
-                $or: [
-                  { txnId: q.txnId },
-                  { providerPaymentId: q.txnId },
-                  { providerOrderId: q.txnId },
-                  { 'metadata.parentTxnId': q.txnId },
-                  { status: 'queued' },
-                ],
-              },
-              {
-                $set: {
-                  status: 'completed',
-                  paymentStatus: 'paid',
-                  planStatus: 'active',
-                  activatedAt: now,
-                  validityStart: newStartAt,
-                  validityEnd: newExpireAt,
-                },
-                $unset: { activatesOn: 1 },
-              }
-            ).catch(() => {});
-          }
+          await activateQueuedPlanTransition({ subscription: sub, now });
           continue;
         }
 
@@ -482,17 +344,15 @@ export class SubscriptionJob {
           g.failedAt = new Date();
           g.failureReason = 'Google Play pending purchase did not complete in time.';
           await g.save();
-          if (g.parentUserId) {
-            try {
-              getSignalingIo()
-                ?.to(`parent_${String(g.parentUserId)}`)
-                .emit('subscription-updated', {
-                  event: 'payment_failed',
-                  txnId: String(g.txnId || ''),
-                  status: 'failed',
-                  timestamp: new Date().toISOString(),
-                });
-            } catch (_) {}
+          if (g.parentUserId && !(g.metadata as any)?.parentTxnId) {
+            sendNotificationFromOrders({
+              orders: [g],
+              event: 'payment_failed',
+              eventDate: g.createdAt || new Date(),
+              emitSocket: true,
+              socketEvent: 'payment_failed',
+              socketExtra: { status: 'failed' },
+            }).catch(() => {});
           }
         } catch (ge: any) {
           console.error('[PAYMENT-RECONCILE] google stale error', g._id?.toString(), ge?.message);

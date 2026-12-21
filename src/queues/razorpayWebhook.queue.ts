@@ -2,15 +2,14 @@ import { Queue, Worker, Job } from 'bullmq';
 import { config } from '../config/env';
 import { Order } from '../models/Order';
 import { WebhookEvent } from '../models/WebhookEvent';
-import { sendFcmTopicNotification } from '../services/fcm.service';
 import {
   EntitlementAutoRefundedError,
   PaymentMismatchError,
-  emitParentSubscriptionUpdate,
   markRazorpayOrderGroupFailedOrCancelled,
   resolveAndGrantRazorpayOrderGroup,
   revokeRazorpayOrderEntitlement,
 } from '../services/razorpayEntitlement.service';
+import { sendNotificationFromOrders } from '../services/paymentNotification.service';
 
 interface RazorpayWebhookJobData {
   webhookEventDocId?: string;
@@ -26,73 +25,6 @@ const connection = {
   url: config.redisUri,
   maxRetriesPerRequest: null,
   enableOfflineQueue: false,
-};
-
-const stripPlus = (s: string) => String(s || '').replace(/^\+\s*/, '').trim();
-
-const fmtDateIST = (d?: Date | string | null): string => {
-  if (!d) return '';
-  const dt = d instanceof Date ? d : new Date(d);
-  if (Number.isNaN(dt.getTime())) return '';
-  return dt.toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-};
-
-const buildWebhookRichBody = (opts: {
-  planLabel: string;
-  addons?: Array<{ label: string; amount: number; kind?: string }>;
-  currency: string;
-  baseAmount: number;
-  orderedAt?: Date | string | null;
-  statusMessage: string;
-}): string => {
-  const addons = (opts.addons || [])
-    .map((a) => ({ ...a, label: stripPlus(a.label), amount: Number(a.amount || 0) }))
-    .filter((a) => a.label.length > 0);
-  const addonsAmt = addons.reduce((s, a) => s + a.amount, 0);
-  const total = Number(opts.baseAmount || 0) + addonsAmt;
-  const itemLine =
-    addons.length > 0
-      ? `Plan: ${stripPlus(opts.planLabel)} + ${addons.map((a) => a.label).join(' + ')}`
-      : `Plan: ${stripPlus(opts.planLabel)}`;
-  const addonTag = (a: { label: string; kind?: string }) => {
-    const k = String(a.kind || '').toLowerCase();
-    const l = a.label.toLowerCase();
-    if (k.includes('live') || l.includes('live')) return 'Live Min Add-on';
-    if (k.includes('storage') || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
-    return a.label;
-  };
-  const priceLine =
-    addons.length > 0
-      ? `Price: Base ${opts.currency}${opts.baseAmount} + ${addons
-          .map((a) => `${addonTag(a)} ${opts.currency}${a.amount}`)
-          .join(' + ')} = Total ${opts.currency}${total}`
-      : `Total: ${opts.currency}${total}`;
-  const orderedLine = fmtDateIST(opts.orderedAt) ? `Ordered: ${fmtDateIST(opts.orderedAt)}` : '';
-  return [itemLine, priceLine, orderedLine, opts.statusMessage].filter(Boolean).join('\n');
-};
-
-const notifyWebhookParent = (
-  parentUserId: string | undefined | null,
-  title: string,
-  body: string,
-  data: Record<string, string> = {}
-) => {
-  if (!parentUserId) return;
-  const uid = String(parentUserId);
-  sendFcmTopicNotification(`parent_${uid}`, title, body, data).catch(() => {});
-  emitParentSubscriptionUpdate(uid, {
-    event: data.type || 'PAYMENT_EVENT',
-    txnId: data.txnId || '',
-    title,
-  });
 };
 
 const buildPaymentOrderFilter = (paymentId?: string, orderId?: string) => {
@@ -150,7 +82,14 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
     const paymentMethod = paymentEntity?.method;
 
     if (orderId) {
-      await Order.updateMany(
+      const authNow = new Date();
+      const pendingNotifyOrders = await Order.find({
+        providerOrderId: orderId,
+        status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
+        'metadata.confirmNotifiedAt': { $exists: false },
+      }).lean();
+
+      const authUpd = await Order.updateMany(
         {
           providerOrderId: orderId,
           status: { $nin: ['completed', 'queued', 'refunded', 'cancelled', 'failed'] },
@@ -159,11 +98,22 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
           $set: {
             ...(paymentId ? { providerPaymentId: paymentId } : {}),
             ...(paymentMethod ? { paymentMethod } : {}),
-            'metadata.authorizedAt': new Date(),
+            'metadata.authorizedAt': authNow,
             'metadata.gatewayStatus': 'authorized',
+            'metadata.confirmNotifiedAt': authNow,
           },
         }
       );
+
+      if (pendingNotifyOrders.length > 0 && (authUpd.modifiedCount || 0) > 0) {
+        await sendNotificationFromOrders({
+          orders: pendingNotifyOrders,
+          event: 'payment_processing',
+          eventDate: pendingNotifyOrders[0]?.createdAt || authNow,
+          emitSocket: true,
+          socketEvent: 'PAYMENT_PENDING',
+        });
+      }
     }
     return;
   }
@@ -205,48 +155,46 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
       const nowRev = new Date();
       const expectedDays = refundSpeed === 'optimum' ? 1 : 7;
       const expectedRefundBy = new Date(nowRev.getTime() + expectedDays * 24 * 60 * 60 * 1000);
-      await Order.updateMany(refundFilter, {
-        $set: {
-          status: 'refunded',
-          paymentStatus: 'refunded',
-          planStatus: 'in_active',
-          ...(paymentId ? { providerPaymentId: paymentId } : {}),
-          'refundInfo.refundId': refundId,
-          ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-          'refundInfo.startedAt': nowRev,
-          'refundInfo.at': nowRev,
-          'refundInfo.expectedBy': expectedRefundBy,
-          'refundInfo.status': 'created',
-          'refundInfo.reason': refundReason,
-          ...(refundSpeed ? { 'metadata.refundSpeed': refundSpeed } : {}),
-        },
+
+      // Avoid overwriting 'processed' if webhooks arrived out-of-order, and avoid double-notifying auto-refunded orders
+      const ordersForStartNotif = matchingOrders.filter((o: any) => {
+        const alreadyAutoRefunded =
+          o.status === 'refunded' &&
+          String(o.refundInfo?.reason || '').toLowerCase().includes('auto-refund');
+        const alreadyProcessed = o.refundInfo?.status === 'processed';
+        const sameRefundAlreadyRecorded = refundId && o.refundInfo?.refundId === refundId;
+        return !alreadyAutoRefunded && !alreadyProcessed && !sameRefundAlreadyRecorded;
       });
-      if (matchingOrders.length > 0) {
-        const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
-        const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-        const curr = pOrd?.currency || '₹';
-        const isAddonRefund = pOrd?.type === 'storage_addon' || pOrd?.type === 'live_addon';
-        notifyWebhookParent(
-          String(pOrd.parentUserId),
-          isAddonRefund
-            ? `💸 Booster Refund Initiated: ${pOrd.planLabel || 'Booster'}`
-            : `💸 Refund Initiated: ${pOrd.planLabel || 'Plan'}`,
-          buildWebhookRichBody({
-            planLabel: pOrd.planLabel || 'Protection Plan',
-            addons: addonOrds.map((a: any) => ({
-              label: String(a.planLabel || ''),
-              amount: Number(a.amount || 0),
-              kind: String(a.type || ''),
-            })),
-            currency: curr,
-            baseAmount: Number(pOrd.amount || 0),
-            orderedAt: pOrd.createdAt,
-            statusMessage: isAddonRefund
-              ? `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Extra quota from this booster has been removed.`
-              : `Refund initiated${refundId ? ` (#${refundId})` : ''}. Expected in your bank/UPI within 5-7 business days. Monitoring from this plan is paused.`,
-          }),
-          { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-        );
+
+      await Order.updateMany(
+        { ...refundFilter, 'refundInfo.status': { $ne: 'processed' } },
+        {
+          $set: {
+            status: 'refunded',
+            paymentStatus: 'refunded',
+            planStatus: 'in_active',
+            ...(paymentId ? { providerPaymentId: paymentId } : {}),
+            'refundInfo.refundId': refundId,
+            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
+            'refundInfo.startedAt': nowRev,
+            'refundInfo.at': nowRev,
+            'refundInfo.expectedBy': expectedRefundBy,
+            'refundInfo.status': 'created',
+            'refundInfo.reason': refundReason,
+            ...(refundSpeed ? { 'metadata.refundSpeed': refundSpeed } : {}),
+          },
+        }
+      );
+      if (ordersForStartNotif.length > 0) {
+        await sendNotificationFromOrders({
+          orders: ordersForStartNotif,
+          event: 'refund_started',
+          referenceId: refundId,
+          eventDate: nowRev,
+          overrideTotalAmount: refundAmt,
+          emitSocket: true,
+          socketEvent: 'PLAN_REVOKED_REFUNDED',
+        });
       }
     }
     return;
@@ -278,26 +226,15 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
         },
       });
       if (matchingOrders.length > 0) {
-        const pOrd: any = matchingOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || matchingOrders[0];
-        const addonOrds = matchingOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-        const curr = pOrd?.currency || '₹';
-        notifyWebhookParent(
-          String(pOrd.parentUserId),
-          `✅ Refund Processed: ${pOrd.planLabel || 'Plan'}`,
-          buildWebhookRichBody({
-            planLabel: pOrd.planLabel || 'Protection Plan',
-            addons: addonOrds.map((a: any) => ({
-              label: String(a.planLabel || ''),
-              amount: Number(a.amount || 0),
-              kind: String(a.type || ''),
-            })),
-            currency: curr,
-            baseAmount: Number(pOrd.amount || 0),
-            orderedAt: pOrd.createdAt,
-            statusMessage: `Refund${refundId ? ` (#${refundId})` : ''} was processed on ${fmtDateIST(completedAt)}. It will reflect in your bank/UPI shortly.`,
-          }),
-          { type: 'REFUND_PROCESSED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-        );
+        await sendNotificationFromOrders({
+          orders: matchingOrders,
+          event: 'refund_processed',
+          referenceId: refundId,
+          eventDate: completedAt,
+          overrideTotalAmount: refundAmt,
+          emitSocket: true,
+          socketEvent: 'REFUND_PROCESSED',
+        });
       }
     }
     return;
@@ -326,26 +263,15 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
         },
       });
       if (failedMatches.length > 0) {
-        const pOrd: any = failedMatches.find((o: any) => o.type === 'plan' || o.type === 'trial') || failedMatches[0];
-        const addonOrds = failedMatches.filter((o: any) => String(o._id) !== String(pOrd._id));
-        const curr = pOrd?.currency || '₹';
-        notifyWebhookParent(
-          String(pOrd.parentUserId),
-          `⚠️ Refund Action Needed: ${pOrd.planLabel || 'Plan'}`,
-          buildWebhookRichBody({
-            planLabel: pOrd.planLabel || 'Protection Plan',
-            addons: addonOrds.map((a: any) => ({
-              label: String(a.planLabel || ''),
-              amount: Number(a.amount || 0),
-              kind: String(a.type || ''),
-            })),
-            currency: curr,
-            baseAmount: Number(pOrd.amount || 0),
-            orderedAt: pOrd.createdAt,
-            statusMessage: `Refund${refundId ? ` (#${refundId})` : ''} could not be completed automatically. Please contact support with your Order ID.`,
-          }),
-          { type: 'REFUND_FAILED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-        );
+        await sendNotificationFromOrders({
+          orders: failedMatches,
+          event: 'refund_failed',
+          referenceId: refundId,
+          eventDate: new Date(),
+          overrideTotalAmount: refundAmt,
+          emitSocket: true,
+          socketEvent: 'REFUND_FAILED',
+        });
       }
     }
     return;
@@ -371,11 +297,14 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
         },
       });
       if (matches.length > 0) {
-        const pOrd: any = matches.find((o: any) => o.type === 'plan' || o.type === 'trial') || matches[0];
-        emitParentSubscriptionUpdate(String(pOrd.parentUserId), {
-          event: 'REFUND_SPEED_CHANGED',
-          txnId: String(pOrd.txnId || ''),
-          refundId: refundId || '',
+        await sendNotificationFromOrders({
+          orders: matches,
+          event: 'refund_speed_changed',
+          referenceId: refundId,
+          eventDate: new Date(),
+          emitSocket: true,
+          socketEvent: 'REFUND_SPEED_CHANGED',
+          socketExtra: { refundId: refundId || '' },
         });
       }
     }
@@ -404,10 +333,14 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
             'metadata.disputeUpdatedAt': new Date(),
           },
         });
-        if (pOrd) {
-          emitParentSubscriptionUpdate(String(pOrd.parentUserId), {
-            event: 'PAYMENT_DISPUTE_CREATED',
-            txnId: String(pOrd.txnId || ''),
+        if (matchingOrders.length > 0) {
+          await sendNotificationFromOrders({
+            orders: matchingOrders,
+            event: 'dispute_created',
+            referenceId: disputeId,
+            eventDate: new Date(),
+            emitSocket: true,
+            socketEvent: 'PAYMENT_DISPUTE_CREATED',
           });
         }
       } else if (event === 'payment.dispute.lost') {
@@ -429,13 +362,15 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
             'metadata.disputeUpdatedAt': nowDispute,
           },
         });
-        if (pOrd) {
-          notifyWebhookParent(
-            String(pOrd.parentUserId),
-            `⚠️ Payment Reversed (Chargeback): ${pOrd.planLabel || 'Plan'}`,
-            `Your payment (#${pOrd.txnId || ''}) was reversed due to a bank dispute/chargeback, so monitoring from this plan has been paused.`,
-            { type: 'PLAN_REVOKED_REFUNDED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-          );
+        if (matchingOrders.length > 0) {
+          await sendNotificationFromOrders({
+            orders: matchingOrders,
+            event: 'dispute_lost',
+            referenceId: disputeId,
+            eventDate: nowDispute,
+            emitSocket: true,
+            socketEvent: 'PLAN_REVOKED_REFUNDED',
+          });
         }
       } else if (event === 'payment.dispute.won' || event === 'payment.dispute.closed') {
         const finalStatus = event === 'payment.dispute.won' ? 'won' : 'closed';

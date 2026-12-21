@@ -1,11 +1,14 @@
 import { AddonPlan } from '../models/AddonPlan';
+import { Device } from '../models/Device';
+import { LiveUsage } from '../models/LiveUsage';
 import { Order, IOrder } from '../models/Order';
 import { Subscription } from '../models/Subscription';
 import { getRedisClient } from './cache.service';
 import { applyEntitlement } from './entitlement.service';
-import { sendFcmTopicNotification } from './fcm.service';
+import { sendFcmDataCommand } from './fcm.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { fetchRazorpayOrderPayments, fetchRazorpayPayment, refundRazorpayPayment } from './razorpay.service';
+import { sendNotificationFromOrders } from './paymentNotification.service';
 
 /**
  * Emits real-time WebSocket update to parent dashboard room so open tabs
@@ -351,6 +354,8 @@ export async function resolveAndGrantRazorpayOrderGroup(
                 providerOrderId,
                 providerPaymentId: paymentId,
                 existingOrderId: addonOrd._id.toString(),
+                parentTxnId: String(result.order?.txnId || primaryOrder.txnId || ''),
+                skipNotification: true,
               });
               latestSubscription = addonRes.subscription;
               addonOrd.status = 'completed';
@@ -412,12 +417,17 @@ export async function resolveAndGrantRazorpayOrderGroup(
               },
             }
           );
-          emitParentSubscriptionUpdate(primaryOrder.parentUserId, {
-            event: 'auto_refunded',
-            txnId: String(primaryOrder.txnId || ''),
-            providerOrderId,
-            status: 'refunded',
-          });
+          sendNotificationFromOrders({
+            orders: allOrders,
+            event: 'auto_refund_initiated',
+            eventDate: now,
+            emitSocket: true,
+            socketEvent: 'auto_refunded',
+            socketExtra: {
+              providerOrderId,
+              status: 'refunded',
+            },
+          }).catch(() => {});
           throw new EntitlementAutoRefundedError(
             grantErr?.message || 'Payment captured but activation failed; auto-refund initiated.'
           );
@@ -490,47 +500,20 @@ export async function markRazorpayOrderGroupFailedOrCancelled(params: {
 
   if (affectedOrders.length > 0 && (updateRes.modifiedCount || 0) > 0) {
     try {
-      const pOrd: any = affectedOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || affectedOrders[0];
+      const pOrd: any =
+        affectedOrders.find((o: any) => o.type === 'plan' || o.type === 'trial') || affectedOrders[0];
       const addonOrds = affectedOrders.filter((o: any) => String(o._id) !== String(pOrd._id));
-      const curr = pOrd?.currency || '₹';
       const isCanc = targetState === 'cancelled';
-      const clean = (s: string) => String(s || '').replace(/^\+\s*/, '').trim();
-      const addons = addonOrds
-        .map((a: any) => ({
-          label: clean(String(a.planLabel || '')),
-          amount: Number(a.amount || 0),
-          kind: String(a.type || ''),
-        }))
-        .filter((a) => a.label.length > 0);
-      const baseAmt = Number(pOrd.amount || 0);
-      const total = baseAmt + addons.reduce((s, a) => s + a.amount, 0);
-      const itemLine = addons.length > 0
-        ? `Plan: ${clean(pOrd.planLabel || 'Protection Plan')} + ${addons.map((a) => a.label).join(' + ')}`
-        : `Plan: ${clean(pOrd.planLabel || 'Protection Plan')}`;
-      const addonTag = (a: { label: string; kind: string }) => {
-        const k = a.kind.toLowerCase();
-        const l = a.label.toLowerCase();
-        if (k.includes('live') || l.includes('live')) return 'Live Min Add-on';
-        if (k.includes('storage') || l.includes('storage') || l.includes('gb')) return 'Storage Add-on';
-        return a.label;
-      };
-      const priceLine = addons.length > 0
-        ? `Price: Base ${curr}${baseAmt} + ${addons.map((a) => `${addonTag(a)} ${curr}${a.amount}`).join(' + ')} = Total ${curr}${total}`
-        : `Total: ${curr}${total}`;
-      const msg = isCanc
-        ? 'Pending payment was cancelled before completion. If any amount was debited, it will be auto-refunded within 5-7 business days.'
-        : 'Payment was declined by your card/bank. No amount was charged (if debited, auto-refund in 5-7 business days). Tap to retry.';
-      sendFcmTopicNotification(
-        `parent_${pOrd.parentUserId}`,
-        `${isCanc ? '❌ Payment Cancelled' : '❌ Payment Failed'}: ${clean(pOrd.planLabel || 'Plan')}`,
-        `${itemLine}\n${priceLine}\n${msg}`,
-        { type: isCanc ? 'PAYMENT_CANCELLED' : 'PAYMENT_FAILED', route: 'purchase_history', txnId: String(pOrd.txnId || '') }
-      ).catch(() => {});
-      emitParentSubscriptionUpdate(pOrd.parentUserId, {
+      await sendNotificationFromOrders({
+        orders: [pOrd, ...addonOrds],
         event: isCanc ? 'payment_cancelled' : 'payment_failed',
-        txnId: String(pOrd.txnId || ''),
-        providerOrderId: String(pOrd.providerOrderId || ''),
-        status: targetState,
+        eventDate: pOrd.createdAt || new Date(),
+        emitSocket: true,
+        socketEvent: isCanc ? 'payment_cancelled' : 'payment_failed',
+        socketExtra: {
+          providerOrderId: String(pOrd.providerOrderId || ''),
+          status: targetState,
+        },
       });
     } catch (_) {}
   }
@@ -719,6 +702,30 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
           }
         );
         planExpiredByThisRefund = true;
+        // Stop child device monitoring immediately when an active paid plan is refunded/revoked
+        try {
+          await LiveUsage.deleteMany({ parentUserId }).catch(() => {});
+          const devices = await Device.find({ parentUserId }).select('deviceId fcmToken').lean();
+          const io = getSignalingIo();
+          for (const dev of devices as any[]) {
+            try {
+              io?.to(dev.deviceId).emit('remote-command', {
+                command: 'MONITORING_STOP',
+                action: 'STOP_REVOKED',
+                deviceId: dev.deviceId,
+                status: 'expired',
+              });
+            } catch {}
+            if (dev.fcmToken) {
+              sendFcmDataCommand(
+                dev.fcmToken,
+                'MONITORING_STOP',
+                { status: 'expired', action: 'STOP_REVOKED' },
+                dev.deviceId
+              ).catch(() => {});
+            }
+          }
+        } catch {}
         emitParentSubscriptionUpdate(parentUserId, {
           event: 'plan_revoked',
           txnId: String(po.txnId || ''),
@@ -739,7 +746,7 @@ export async function revokeRazorpayOrderEntitlement(refundedOrders: IOrder[]): 
         o.addonId
     );
 
-    if (standaloneAddons.length > 0 && (sub.status === 'active' || sub.status === 'grace')) {
+    if (standaloneAddons.length > 0 && (sub.status === 'active' || sub.status === 'trial' || sub.status === 'grace')) {
       let storageDelta = 0;
       let liveMinDelta = 0;
       for (const ao of standaloneAddons) {
