@@ -15,6 +15,7 @@ import {
   verifyRazorpayWebhookSignature,
   getAmountInSmallestUnit,
   fetchRazorpayOrderPayments,
+  fetchRazorpayPayment,
 } from '../services/razorpay.service';
 import {
   isGooglePlayConfigured,
@@ -726,9 +727,24 @@ export const failRazorpayPayment = async (req: Request, res: Response) => {
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
     if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-    const { internalOrderId, providerOrderId, paymentId, reason } = req.body || {};
+    const { internalOrderId, providerOrderId, paymentId, reason, paymentMethod: rawPaymentMethod } = req.body || {};
     if (!internalOrderId && !providerOrderId) {
       return res.status(400).json({ success: false, message: 'OrderId required to mark failure' });
+    }
+
+    let resolvedMethod = typeof rawPaymentMethod === 'string' && rawPaymentMethod.trim()
+      ? rawPaymentMethod.trim()
+      : undefined;
+    if (!resolvedMethod && typeof paymentId === 'string' && paymentId.trim()) {
+      try {
+        const fetchedPayment = await Promise.race([
+          fetchRazorpayPayment(paymentId.trim()),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        ]);
+        if (fetchedPayment?.method) {
+          resolvedMethod = String(fetchedPayment.method).trim();
+        }
+      } catch {}
     }
 
     await markRazorpayOrderGroupFailedOrCancelled({
@@ -738,6 +754,7 @@ export const failRazorpayPayment = async (req: Request, res: Response) => {
       targetState: 'failed',
       reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Payment transaction failed',
       paymentId: typeof paymentId === 'string' ? paymentId : undefined,
+      paymentMethod: resolvedMethod,
     });
 
     notifyParentPaymentEvent(
