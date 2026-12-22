@@ -311,8 +311,14 @@ export async function activateQueuedPlanTransition(params: {
     atomicFilter['queuedPlan.planSnapshot'] = { $exists: true };
   }
 
-  const addonStorageBytes = Number(q.storageAddon?.storageBytes || 0);
-  const addonLiveMins = Number(q.liveAddon?.liveMinutes || 0);
+  const hasStorageAddon = Boolean(
+    q.storageAddon && (q.storageAddon.addonId || Number(q.storageAddon.storageBytes || 0) > 0)
+  );
+  const hasLiveAddon = Boolean(
+    q.liveAddon && (q.liveAddon.addonId || Number(q.liveAddon.liveMinutes || 0) > 0)
+  );
+  const addonStorageBytes = hasStorageAddon ? Number(q.storageAddon?.storageBytes || 0) : 0;
+  const addonLiveMins = hasLiveAddon ? Number(q.liveAddon?.liveMinutes || 0) : 0;
 
   const updatedSub = await Subscription.findOneAndUpdate(
     atomicFilter,
@@ -329,10 +335,10 @@ export async function activateQueuedPlanTransition(params: {
         planLiveMinutesUsed: 0,
         planLiveSecondsUsed: 0,
         addonStorageBytes,
-        lastPurchasedStorageAddonId: q.storageAddon?.addonId,
+        lastPurchasedStorageAddonId: hasStorageAddon ? q.storageAddon?.addonId : undefined,
         addonLiveMinutesPool: addonLiveMins,
         addonLiveSecondsPool: addonLiveMins * 60,
-        lastPurchasedLiveAddonId: q.liveAddon?.addonId,
+        lastPurchasedLiveAddonId: hasLiveAddon ? q.liveAddon?.addonId : undefined,
         autoRenew: false,
         liveTotalLimitNotified: false,
         addonLiveExhaustedNotified: false,
@@ -412,7 +418,7 @@ export async function activateQueuedPlanTransition(params: {
       : Number(q.planSnapshot?.price || 0);
 
   const addons: Array<{ label: string; amount: number; kind?: string }> = [];
-  if (q.storageAddon) {
+  if (hasStorageAddon && q.storageAddon) {
     const sOrd = bundledOrdDocs.find((a: any) => a.type === 'storage_addon');
     addons.push({
       label: String(q.storageAddon.name || sOrd?.planLabel || 'Storage Add-on'),
@@ -420,7 +426,7 @@ export async function activateQueuedPlanTransition(params: {
       kind: 'storage_addon',
     });
   }
-  if (q.liveAddon) {
+  if (hasLiveAddon && q.liveAddon) {
     const lOrd = bundledOrdDocs.find((a: any) => a.type === 'live_addon');
     addons.push({
       label: String(q.liveAddon.name || lOrd?.planLabel || 'Live Min Add-on'),

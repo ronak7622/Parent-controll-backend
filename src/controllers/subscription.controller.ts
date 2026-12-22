@@ -1133,16 +1133,23 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     }
     subscription.planLiveMinutesUsed = 0;
     subscription.planLiveSecondsUsed = 0;
-    subscription.addonStorageBytes = Number(q.storageAddon?.storageBytes || 0);
-    if (q.storageAddon?.addonId) {
+    const hasStorageAddon = Boolean(
+      q.storageAddon && (q.storageAddon.addonId || Number(q.storageAddon.storageBytes || 0) > 0)
+    );
+    const hasLiveAddon = Boolean(
+      q.liveAddon && (q.liveAddon.addonId || Number(q.liveAddon.liveMinutes || 0) > 0)
+    );
+
+    subscription.addonStorageBytes = hasStorageAddon ? Number(q.storageAddon?.storageBytes || 0) : 0;
+    if (hasStorageAddon && q.storageAddon?.addonId) {
       subscription.lastPurchasedStorageAddonId = q.storageAddon.addonId;
     } else {
       subscription.lastPurchasedStorageAddonId = undefined;
     }
-    const addedLiveMins = Number(q.liveAddon?.liveMinutes || 0);
+    const addedLiveMins = hasLiveAddon ? Number(q.liveAddon?.liveMinutes || 0) : 0;
     subscription.addonLiveMinutesPool = addedLiveMins;
     subscription.addonLiveSecondsPool = addedLiveMins * 60;
-    if (q.liveAddon?.addonId) {
+    if (hasLiveAddon && q.liveAddon?.addonId) {
       subscription.lastPurchasedLiveAddonId = q.liveAddon.addonId;
     } else {
       subscription.lastPurchasedLiveAddonId = undefined;
@@ -1191,24 +1198,23 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     const planCurr = q.planSnapshot.currency || '₹';
     const baseAmt = Number(q.planSnapshot.price || 0);
     const activatedAddonsList: Array<{ label: string; amount: number; kind?: string }> = [];
-    if (q.storageAddon) {
+    if (hasStorageAddon && q.storageAddon) {
+      const sOrd = queuedOrders.find((o) => o.type === 'storage_addon');
       activatedAddonsList.push({
-        label: String(q.storageAddon.name || 'Storage Add-on'),
-        amount: Number(q.storageAddon.price || 0),
+        label: String(q.storageAddon.name || sOrd?.planLabel || 'Storage Add-on'),
+        amount: Number(q.storageAddon.price ?? sOrd?.amount ?? 0),
         kind: 'storage_addon',
       });
     }
-    if (q.liveAddon) {
+    if (hasLiveAddon && q.liveAddon) {
+      const lOrd = queuedOrders.find((o) => o.type === 'live_addon');
       activatedAddonsList.push({
-        label: String(q.liveAddon.name || 'Live Min Add-on'),
-        amount: Number(q.liveAddon.price || 0),
+        label: String(q.liveAddon.name || lOrd?.planLabel || 'Live Min Add-on'),
+        amount: Number(q.liveAddon.price ?? lOrd?.amount ?? 0),
         kind: 'live_addon',
       });
     }
-    const totalPrice =
-      baseAmt +
-      Number(q.storageAddon?.price || 0) +
-      Number(q.liveAddon?.price || 0);
+    const totalPrice = baseAmt + activatedAddonsList.reduce((s, a) => s + a.amount, 0);
     sendPlanPurchaseNotification({
       parentUserId,
       kind: 'advance_active',
