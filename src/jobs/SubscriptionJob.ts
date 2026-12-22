@@ -6,6 +6,8 @@ import { Device } from '../models/Device';
 import { Order } from '../models/Order';
 import { activateQueuedPlanTransition, applyEntitlement } from '../services/entitlement.service';
 import { syncRazorpayOrderPaymentStatus } from '../services/razorpayEntitlement.service';
+import { fetchRazorpayPaymentRefunds, fetchRazorpayRefund, isRazorpayConfigured } from '../services/razorpay.service';
+import { processVerifiedRazorpayWebhookEvent } from '../queues/razorpayWebhook.queue';
 import { getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { StorageDeleteService } from '../services/StorageDeleteService';
@@ -360,6 +362,123 @@ export class SubscriptionJob {
       }
     } catch (err: any) {
       console.error('[PAYMENT-RECONCILE-JOB-ERROR]', err?.message);
+    } finally {
+      if (redis && acquired) {
+        try {
+          const val = await redis.get(lockKey);
+          if (val === lockToken) await redis.del(lockKey);
+        } catch {}
+      }
+    }
+  }
+
+  /**
+   * Fallback Cron for multi-day Razorpay refunds (when a refund.processed / refund.failed webhook was missed).
+   * Polls Razorpay API for refunds still in 'created'/'pending' state after 10 minutes (up to 45 days old).
+   */
+  static async processPendingRefundReconciliation(): Promise<void> {
+    if (!isRazorpayConfigured()) return;
+
+    const redis = getRedisClient();
+    const lockKey = 'cron:lock:reconcile_refunds';
+    const lockToken = `${process.pid}:${Date.now()}`;
+    let acquired = false;
+    if (redis) {
+      try {
+        const res = await redis.set(lockKey, lockToken, 'PX', 110_000, 'NX');
+        if (res !== 'OK') return;
+        acquired = true;
+      } catch {}
+    }
+
+    try {
+      const now = new Date();
+      const tenMinsAgo = new Date(now.getTime() - 10 * 60 * 1000);
+      const fortyFiveDaysAgo = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000);
+
+      const pendingRefundOrders = await Order.find({
+        paymentProvider: 'razorpay',
+        paymentStatus: 'refunded',
+        'refundInfo.status': { $in: ['created', 'pending'] },
+        updatedAt: { $lt: tenMinsAgo, $gt: fortyFiveDaysAgo },
+      })
+        .sort({ updatedAt: 1 })
+        .select('providerOrderId providerPaymentId refundInfo metadata')
+        .limit(200)
+        .lean();
+
+      if (pendingRefundOrders.length === 0) return;
+
+      const uniqueRefundGroups = new Map<
+        string,
+        { refundId?: string; paymentId?: string; orderId?: string; currentSpeed?: string }
+      >();
+
+      for (const ord of pendingRefundOrders as any[]) {
+        const refundId = ord?.refundInfo?.refundId ? String(ord.refundInfo.refundId) : undefined;
+        const paymentId = ord?.providerPaymentId ? String(ord.providerPaymentId) : undefined;
+        const orderId = ord?.providerOrderId ? String(ord.providerOrderId) : undefined;
+        const dedupeKey = refundId || paymentId || orderId;
+        if (!dedupeKey || uniqueRefundGroups.has(dedupeKey)) continue;
+        // Skip dispute IDs (disputes settle immediately under chargeback flow)
+        if (refundId && !refundId.startsWith('rfnd_') && !paymentId) continue;
+        uniqueRefundGroups.set(dedupeKey, {
+          refundId,
+          paymentId,
+          orderId,
+          currentSpeed: ord?.metadata?.refundSpeed ? String(ord.metadata.refundSpeed) : undefined,
+        });
+      }
+
+      const targets = Array.from(uniqueRefundGroups.values());
+      const CONCURRENCY = 5;
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        const slice = targets.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          slice.map(async (item) => {
+            try {
+              let rfEntity: any = null;
+              if (item.refundId && item.refundId.startsWith('rfnd_')) {
+                rfEntity = await fetchRazorpayRefund(item.refundId);
+              }
+              if (!rfEntity && item.paymentId) {
+                const list = await fetchRazorpayPaymentRefunds(item.paymentId);
+                if (list.length > 0) {
+                  rfEntity =
+                    (item.refundId && list.find((r: any) => r?.id === item.refundId)) || list[0];
+                }
+              }
+              if (!rfEntity) return;
+
+              const payload = {
+                refund: { entity: rfEntity },
+                ...(item.orderId ? { payment: { entity: { order_id: item.orderId } } } : {}),
+              };
+              const rfStatus = String(rfEntity.status || '').toLowerCase();
+              if (rfStatus === 'processed') {
+                await processVerifiedRazorpayWebhookEvent('refund.processed', payload);
+                console.log(`[REFUND-RECONCILE] Marked refund ${rfEntity.id} as processed`);
+              } else if (rfStatus === 'failed') {
+                await processVerifiedRazorpayWebhookEvent('refund.failed', payload);
+                console.log(`[REFUND-RECONCILE] Marked refund ${rfEntity.id} as failed`);
+              } else if (
+                rfEntity.speed_processed &&
+                rfEntity.speed_processed !== item.currentSpeed
+              ) {
+                await processVerifiedRazorpayWebhookEvent('refund.speed_changed', payload);
+              }
+            } catch (rErr: any) {
+              console.error(
+                '[REFUND-RECONCILE] error',
+                item.refundId || item.paymentId,
+                rErr?.message
+              );
+            }
+          })
+        );
+      }
+    } catch (err: any) {
+      console.error('[REFUND-RECONCILE-JOB-ERROR]', err?.message);
     } finally {
       if (redis && acquired) {
         try {

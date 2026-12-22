@@ -918,6 +918,8 @@ export const activateTrial = async (req: Request, res: Response) => {
     const startAt = new Date();
     const expireAt = new Date(startAt.getTime() + durationMs);
     const options = await ConfigService.getMergedOptions();
+    const trialRegion = resolveBillingRegion(req, (options as any)?.regionTierMap).resolvedRegion;
+    const trialCurrency = trialRegion === 'IN_INR' ? '₹' : '$';
     const graceEndsAt = new Date(expireAt.getTime() + graceMs);
 
     const storageBytesVal = trialOptions.storageBytes || 104857600;
@@ -932,7 +934,7 @@ export const activateTrial = async (req: Request, res: Response) => {
       name: trialOptions.name || '1 Day Free Trial',
       type: 'trial',
       price: 0,
-      currency: '₹',
+      currency: trialCurrency,
       nameI18n: (trialOptions as any).nameI18n,
       storageBytes: storageBytesVal,
       liveMinutesTotal: liveMinutes,
@@ -976,7 +978,7 @@ export const activateTrial = async (req: Request, res: Response) => {
         expireAt,
         graceEndsAt,
         txnId,
-        region: 'IN_INR',
+        region: trialRegion,
         isTrial: true,
       },
       { upsert: true, new: true }
@@ -991,12 +993,12 @@ export const activateTrial = async (req: Request, res: Response) => {
       planId: planSnapshot.planId,
       planLabel: planSnapshot.name,
       amount: 0,
-      currency: '₹',
+      currency: trialCurrency,
       validityStart: startAt,
       validityEnd: expireAt,
       txnId,
       status: 'completed',
-      metadata: { isTrial: true },
+      metadata: { isTrial: true, region: trialRegion },
     });
 
     sendPlanPurchaseNotification({

@@ -152,7 +152,10 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
     if (refundFilter) {
       const matchingOrders = await Order.find(refundFilter);
       await revokeRazorpayOrderEntitlement(matchingOrders);
-      const nowRev = new Date();
+      const nowRev =
+        typeof refundEntity?.created_at === 'number' && refundEntity.created_at > 0
+          ? new Date(refundEntity.created_at * 1000)
+          : new Date();
       const expectedDays = refundSpeed === 'optimum' ? 1 : 7;
       const expectedRefundBy = new Date(nowRev.getTime() + expectedDays * 24 * 60 * 60 * 1000);
 
@@ -210,24 +213,50 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
     const refundFilter = buildPaymentOrderFilter(paymentId, orderId);
 
     if (refundFilter) {
-      const matchingOrders = await Order.find(refundFilter);
-      await revokeRazorpayOrderEntitlement(matchingOrders);
-      const completedAt = new Date();
-      await Order.updateMany(refundFilter, {
-        $set: {
-          status: 'refunded',
-          paymentStatus: 'refunded',
-          planStatus: 'in_active',
-          ...(paymentId ? { providerPaymentId: paymentId } : {}),
-          'refundInfo.refundId': refundId,
-          ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-          'refundInfo.completedAt': completedAt,
-          'refundInfo.status': 'processed',
-        },
+      const ordersToUpdate = await Order.find({
+        ...refundFilter,
+        'refundInfo.status': { $ne: 'processed' },
       });
-      if (matchingOrders.length > 0) {
+      await revokeRazorpayOrderEntitlement(ordersToUpdate);
+      const completedAt = new Date();
+      const gatewayStartedAt =
+        typeof refundEntity?.created_at === 'number' && refundEntity.created_at > 0
+          ? new Date(refundEntity.created_at * 1000)
+          : completedAt;
+
+      await Order.updateMany(
+        { ...refundFilter, 'refundInfo.status': { $ne: 'processed' } },
+        {
+          $set: {
+            status: 'refunded',
+            paymentStatus: 'refunded',
+            planStatus: 'in_active',
+            ...(paymentId ? { providerPaymentId: paymentId } : {}),
+            'refundInfo.refundId': refundId,
+            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
+            'refundInfo.completedAt': completedAt,
+            'refundInfo.status': 'processed',
+          },
+        }
+      );
+
+      // Preserve Day-0 startedAt when refund.created ran earlier; backfill only when missing (instant / out-of-order processed webhook)
+      await Order.updateMany(
+        {
+          ...refundFilter,
+          $or: [{ 'refundInfo.startedAt': { $exists: false } }, { 'refundInfo.startedAt': null }],
+        },
+        {
+          $set: {
+            'refundInfo.startedAt': gatewayStartedAt,
+            'refundInfo.at': gatewayStartedAt,
+          },
+        }
+      );
+
+      if (ordersToUpdate.length > 0) {
         await sendNotificationFromOrders({
-          orders: matchingOrders,
+          orders: ordersToUpdate,
           event: 'refund_processed',
           referenceId: refundId,
           eventDate: completedAt,
@@ -251,17 +280,23 @@ export async function processVerifiedRazorpayWebhookEvent(event: string, payload
     const refundFilter = buildPaymentOrderFilter(paymentId, orderId);
 
     if (refundFilter) {
-      const failedMatches = await Order.find(refundFilter).lean();
-      await Order.updateMany(refundFilter, {
-        $set: {
-          'refundInfo.refundId': refundId,
-          ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
-          'refundInfo.at': new Date(),
-          'refundInfo.reason': reason,
-          'refundInfo.status': 'failed',
-          'refundInfo.expectedBy': new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        },
-      });
+      const failedMatches = await Order.find({
+        ...refundFilter,
+        'refundInfo.status': { $ne: 'failed' },
+      }).lean();
+      await Order.updateMany(
+        { ...refundFilter, 'refundInfo.status': { $ne: 'failed' } },
+        {
+          $set: {
+            'refundInfo.refundId': refundId,
+            ...(refundAmt !== undefined ? { 'refundInfo.amount': refundAmt } : {}),
+            'refundInfo.at': new Date(),
+            'refundInfo.reason': reason,
+            'refundInfo.status': 'failed',
+            'refundInfo.expectedBy': new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          },
+        }
+      );
       if (failedMatches.length > 0) {
         await sendNotificationFromOrders({
           orders: failedMatches,

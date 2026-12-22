@@ -169,6 +169,15 @@ const startServer = async () => {
     }
   }, 120000);
 
+  // Fallback reconciliation for multi-day pending Razorpay refunds (if refund.processed/failed webhook was missed) every 15 minutes
+  setInterval(async () => {
+    try {
+      await SubscriptionJob.processPendingRefundReconciliation();
+    } catch (err: any) {
+      console.error('[REFUND-RECONCILE-INTERVAL-ERROR]', err?.message);
+    }
+  }, 900000);
+
   // Run verification for devices with admin disabled (confirms true uninstallation vs permission toggle) every 60 seconds
   setInterval(async () => {
     try {

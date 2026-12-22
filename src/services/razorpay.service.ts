@@ -279,3 +279,30 @@ export async function fetchRazorpayPayment(paymentId: string): Promise<any | nul
   }
 }
 
+/**
+ * Fetches a single Razorpay refund entity by refundId (used by delayed refund reconciliation fallback).
+ */
+export async function fetchRazorpayRefund(refundId: string): Promise<any | null> {
+  const rzp = getRazorpayClient();
+  if (!rzp || !refundId) return null;
+  try {
+    return await rzp.refunds.fetch(refundId);
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Fetches all refunds attached to a captured Razorpay paymentId.
+ */
+export async function fetchRazorpayPaymentRefunds(paymentId: string): Promise<any[]> {
+  const rzp = getRazorpayClient();
+  if (!rzp || !paymentId) return [];
+  try {
+    const res = await rzp.refunds.all({ payment_id: paymentId, count: 10 });
+    return Array.isArray(res?.items) ? res.items : [];
+  } catch (e) {
+    return [];
+  }
+}
+
