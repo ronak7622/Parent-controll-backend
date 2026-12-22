@@ -1461,6 +1461,7 @@ async function resolveLifecycleNotices(params: {
           paymentMethod: latestApprovedProc.paymentMethod || null,
           status: latestApprovedProc.status,
           isQueued: false,
+          orderedAt: latestApprovedProc.createdAt ? new Date(latestApprovedProc.createdAt).toISOString() : null,
           validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
           validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
           totalStorageBytes: addonBytes,
@@ -1519,6 +1520,7 @@ async function resolveLifecycleNotices(params: {
           paymentMethod: latestApprovedProc.paymentMethod || null,
           status: latestApprovedProc.status,
           isQueued: latestApprovedProc.status === 'queued',
+          orderedAt: latestApprovedProc.createdAt ? new Date(latestApprovedProc.createdAt).toISOString() : null,
           validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
           validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
           totalStorageBytes: latestApprovedProc.status === 'queued'

@@ -1009,33 +1009,45 @@ async function fulfillGooglePlayPlanPurchase(params: {
         const addonType = a.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
         const aPrice = getAddonAppPrice(a);
         const aCurr = normRegion === 'IN_INR' ? '₹' : '$';
-        const updatedPendingAddon = await Order.findOneAndUpdate(
-          {
-            parentUserId,
-            addonId: a.addonId,
-            'metadata.parentTxnId': parentTxnId,
-            status: { $in: ['pending', 'processing'] },
-          },
-          {
-            $set: {
-              type: addonType,
-              planLabel: `${a.name} (Advance Queued)`,
-              amount: aPrice,
-              currency: aCurr,
-              validityStart: (result.order as any)?.validityStart || new Date(),
-              validityEnd: (result.order as any)?.validityEnd || new Date(),
-              status: 'queued',
-              paymentStatus: 'paid',
-              planStatus: 'pending_to_active',
-              paymentProvider: 'google_play',
-              providerOrderId: verificationOrderId,
-              providerPurchaseToken: purchaseToken,
-              autoRenew: false,
-              'metadata.queued': true,
-            },
-          },
+        const childTxnSuffix = a.type === 'live_minutes' ? 'live' : 'storage';
+        const childQuery = {
+          parentUserId,
+          addonId: a.addonId,
+          $or: [
+            { 'metadata.parentTxnId': parentTxnId },
+            { txnId: { $in: [`${parentTxnId}_${childTxnSuffix}`, `${parentTxnId}_${a.addonId}`] } },
+          ],
+          status: { $in: ['pending', 'processing'] },
+        };
+        const queuedSetBase: Record<string, any> = {
+          type: addonType,
+          planLabel: `${a.name} (Advance Queued)`,
+          amount: aPrice,
+          currency: aCurr,
+          validityStart: (result.order as any)?.validityStart || new Date(),
+          validityEnd: (result.order as any)?.validityEnd || new Date(),
+          status: 'queued',
+          paymentStatus: 'paid',
+          planStatus: 'pending_to_active',
+          paymentProvider: 'google_play',
+          providerOrderId: verificationOrderId,
+          autoRenew: false,
+          'metadata.queued': true,
+        };
+        let updatedPendingAddon = await Order.findOneAndUpdate(
+          childQuery,
+          { $set: { ...queuedSetBase, providerPurchaseToken: purchaseToken } },
           { new: true }
-        ).catch(() => null);
+        ).catch(async (err: any) => {
+          if (err?.code === 11000) {
+            return Order.findOneAndUpdate(
+              childQuery,
+              { $set: { ...queuedSetBase, 'metadata.providerPurchaseTokenRef': purchaseToken } },
+              { new: true }
+            ).catch(() => null);
+          }
+          return null;
+        });
 
         if (!updatedPendingAddon) {
           await Order.create({
@@ -1056,16 +1068,43 @@ async function fulfillGooglePlayPlanPurchase(params: {
             providerPurchaseToken: purchaseToken,
             autoRenew: false,
             metadata: { region: normRegion, parentTxnId, queued: true },
-          }).catch((e) => console.warn('[GooglePlay Combo] Queued addon order warning:', e?.message));
+          }).catch(async (e: any) => {
+            if (e?.code === 11000) {
+              await Order.create({
+                parentUserId,
+                type: addonType,
+                addonId: a.addonId,
+                planLabel: `${a.name} (Advance Queued)`,
+                amount: aPrice,
+                currency: aCurr,
+                validityStart: (result.order as any)?.validityStart || new Date(),
+                validityEnd: (result.order as any)?.validityEnd || new Date(),
+                txnId: `${parentTxnId}_${a.addonId}`,
+                status: 'queued',
+                paymentStatus: 'paid',
+                planStatus: 'pending_to_active',
+                paymentProvider: 'google_play',
+                providerOrderId: verificationOrderId,
+                autoRenew: false,
+                metadata: { region: normRegion, parentTxnId, queued: true, providerPurchaseTokenRef: purchaseToken },
+              }).catch(() => {});
+              return;
+            }
+            console.warn('[GooglePlay Combo] Queued addon order warning:', e?.message);
+          });
         }
       }
     } else {
       for (const a of bundledAddons as any[]) {
         try {
+          const childTxnSuffix = a.type === 'live_minutes' ? 'live' : 'storage';
           const pendingChildAddon = await Order.findOne({
             parentUserId,
             addonId: a.addonId,
-            'metadata.parentTxnId': parentTxnId,
+            $or: [
+              { 'metadata.parentTxnId': parentTxnId },
+              { txnId: { $in: [`${parentTxnId}_${childTxnSuffix}`, `${parentTxnId}_${a.addonId}`] } },
+            ],
             status: { $in: ['pending', 'processing'] },
           }).select('_id').lean();
           const addonRes = await applyEntitlement({
@@ -1084,7 +1123,7 @@ async function fulfillGooglePlayPlanPurchase(params: {
           });
           latestSubscription = addonRes.subscription;
         } catch (aErr: any) {
-          console.error('[GooglePlay Combo] Bundled addon applyEntitlement failed:', aErr?.message);
+          console.error('[GooglePlay Combo] Bundled addon applyEntitlement failed:', aErr?.stack || aErr?.message);
         }
       }
     }
@@ -1177,6 +1216,32 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
             code: 'PURCHASE_REFUNDED',
             message: 'This Google Play purchase has been refunded or voided.',
           });
+        }
+        // Self-heal any bundled combo child orders that were left in pending/processing when the main plan completed
+        if (comboAddonIds.length > 0 && anyAppliedOrder.txnId) {
+          const isQ = anyAppliedOrder.status === 'queued';
+          await Order.updateMany(
+            {
+              parentUserId,
+              $or: [
+                { 'metadata.parentTxnId': anyAppliedOrder.txnId },
+                { txnId: { $in: [`${anyAppliedOrder.txnId}_storage`, `${anyAppliedOrder.txnId}_live`, ...comboAddonIds.map((id) => `${anyAppliedOrder.txnId}_${id}`)] } },
+              ],
+              status: { $in: ['pending', 'processing'] },
+            },
+            {
+              $set: {
+                status: isQ ? 'queued' : 'completed',
+                paymentStatus: 'paid',
+                planStatus: isQ ? 'pending_to_active' : 'active',
+                paymentProvider: 'google_play',
+                ...(anyAppliedOrder.providerOrderId ? { providerOrderId: anyAppliedOrder.providerOrderId } : {}),
+                validityStart: anyAppliedOrder.validityStart,
+                validityEnd: anyAppliedOrder.validityEnd,
+              },
+              $unset: { failedAt: 1, failureReason: 1 },
+            }
+          ).catch(() => {});
         }
         const currentSub = await Subscription.findOne({ parentUserId });
         return res.json({

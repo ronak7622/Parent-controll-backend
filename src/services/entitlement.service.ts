@@ -612,81 +612,87 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
 
     if (!updatedSub) throw new Error('Failed to update subscription with add-on');
 
-    // Update or create Order
+    // Update or create Order (retrying without providerPurchaseToken on E11000 so child combo orders never stay stuck in processing)
+    const baseAddonOrderSet: Record<string, any> = {
+      status: 'completed',
+      paymentStatus: 'paid',
+      planStatus: 'active',
+      paymentProvider,
+      providerOrderId,
+      providerPaymentId,
+      autoRenew: false,
+      validityStart: updatedSub.startAt || now,
+      validityEnd: updatedSub.expireAt,
+      ...computeGstFields(price),
+    };
+    const fullAddonOrderSet: Record<string, any> = {
+      ...baseAddonOrderSet,
+      ...(providerPurchaseToken ? { providerPurchaseToken } : {}),
+    };
+    const fallbackAddonOrderSet: Record<string, any> = {
+      ...baseAddonOrderSet,
+      ...(providerPurchaseToken ? { 'metadata.providerPurchaseTokenRef': providerPurchaseToken } : {}),
+    };
+
+    const runAddonOrderUpdate = async (fn: (fields: Record<string, any>) => Promise<IOrder | null>): Promise<IOrder | null> => {
+      try {
+        return await fn(fullAddonOrderSet);
+      } catch (err: any) {
+        if (err?.code === 11000 && providerPurchaseToken) {
+          return await fn(fallbackAddonOrderSet);
+        }
+        throw err;
+      }
+    };
+
     let order: IOrder | null = null;
     if (existingOrderId) {
-      order = await Order.findByIdAndUpdate(
-        existingOrderId,
-        {
-          $set: {
-            status: 'completed',
-            paymentStatus: 'paid',
-            planStatus: 'active',
-            paymentProvider,
-            providerOrderId,
-            providerPaymentId,
-            providerPurchaseToken,
-            autoRenew: false,
-            validityStart: updatedSub.startAt || now,
-            validityEnd: updatedSub.expireAt,
-            ...computeGstFields(price) },
-          $unset: { failedAt: 1, failureReason: 1 } },
-        { new: true }
+      order = await runAddonOrderUpdate((fields) =>
+        Order.findByIdAndUpdate(
+          existingOrderId,
+          { $set: fields, $unset: { failedAt: 1, failureReason: 1 } },
+          { new: true }
+        )
       );
     }
 
     if (!order && parentTxnId) {
-      order = await Order.findOneAndUpdate(
-        {
-          parentUserId,
-          addonId: addon.addonId,
-          'metadata.parentTxnId': parentTxnId,
-          status: { $in: ['pending', 'processing', 'completed', 'queued'] },
-        },
-        {
-          $set: {
-            status: 'completed',
-            paymentStatus: 'paid',
-            planStatus: 'active',
-            paymentProvider,
-            providerOrderId,
-            providerPaymentId,
-            providerPurchaseToken,
-            autoRenew: false,
-            validityStart: updatedSub.startAt || now,
-            validityEnd: updatedSub.expireAt,
-            ...computeGstFields(price),
+      const childTxnCandidates = [
+        `${parentTxnId}_${addon.type === 'live_minutes' ? 'live' : 'storage'}`,
+        `${parentTxnId}_${addon.addonId}`,
+      ];
+      order = await runAddonOrderUpdate((fields) =>
+        Order.findOneAndUpdate(
+          {
+            parentUserId,
+            addonId: addon.addonId,
+            $or: [
+              { 'metadata.parentTxnId': parentTxnId },
+              { txnId: { $in: childTxnCandidates } },
+            ],
+            status: { $in: ['pending', 'processing', 'completed', 'queued'] },
           },
-        },
-        { new: true }
+          { $set: fields, $unset: { failedAt: 1, failureReason: 1 } },
+          { new: true }
+        )
       );
     }
 
     if (!order && providerOrderId) {
       const expectedAddonType = addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon';
-      order = await Order.findOneAndUpdate(
-        { providerOrderId, parentUserId, addonId: addon.addonId, type: expectedAddonType },
-        {
-          $set: {
-            status: 'completed',
-            paymentStatus: 'paid',
-            planStatus: 'active',
-            paymentProvider,
-            providerOrderId,
-            providerPaymentId,
-            providerPurchaseToken,
-            autoRenew: false,
-            validityStart: updatedSub.startAt || now,
-            validityEnd: updatedSub.expireAt,
-            ...computeGstFields(price) } },
-        { new: true }
+      order = await runAddonOrderUpdate((fields) =>
+        Order.findOneAndUpdate(
+          { providerOrderId, parentUserId, addonId: addon.addonId, type: expectedAddonType },
+          { $set: fields, $unset: { failedAt: 1, failureReason: 1 } },
+          { new: true }
+        )
       );
     }
 
     if (!order) {
-      order = await Order.create({
+      const createPayload = (withToken: boolean) => ({
         parentUserId,
-        type: addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon',
+        type: (addon.type === 'live_minutes' ? 'live_addon' : 'storage_addon') as 'live_addon' | 'storage_addon',
         addonId: addon.addonId,
         planLabel: addon.name,
         amount: price,
@@ -694,16 +700,31 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
         validityStart: updatedSub.startAt || now,
         validityEnd: updatedSub.expireAt,
         txnId,
-        status: 'completed',
-        paymentStatus: 'paid',
-        planStatus: 'active',
+        status: 'completed' as const,
+        paymentStatus: 'paid' as const,
+        planStatus: 'active' as const,
         paymentProvider,
         providerOrderId,
         providerPaymentId,
-        providerPurchaseToken,
+        ...(withToken && providerPurchaseToken ? { providerPurchaseToken } : {}),
         autoRenew: false,
         ...computeGstFields(price),
-        metadata: { region, addonType: addon.type, ...(parentTxnId ? { parentTxnId } : {}) } });
+        metadata: {
+          region,
+          addonType: addon.type,
+          ...(parentTxnId ? { parentTxnId } : {}),
+          ...(!withToken && providerPurchaseToken ? { providerPurchaseTokenRef: providerPurchaseToken } : {}),
+        },
+      });
+      try {
+        order = await Order.create(createPayload(true));
+      } catch (createErr: any) {
+        if (createErr?.code === 11000 && providerPurchaseToken) {
+          order = await Order.create(createPayload(false));
+        } else {
+          throw createErr;
+        }
+      }
     }
 
     if (!skipNotification && !parentTxnId) {

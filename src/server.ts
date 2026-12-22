@@ -129,6 +129,15 @@ const startServer = async () => {
     console.warn('[TrialLedger-Index-Sync] Warning syncing indexes:', indexErr?.message);
   }
   try {
+    const existingOrderIndexes = await Order.collection.indexes().catch(() => []);
+    for (const idx of existingOrderIndexes) {
+      const k = idx?.key || {};
+      const keys = Object.keys(k);
+      if (idx?.unique === true && keys.length === 1 && keys[0] === 'providerPurchaseToken' && idx.name) {
+        await Order.collection.dropIndex(idx.name).catch(() => {});
+        console.warn(`[Order-Index-Sync] Dropped legacy single-field unique index: ${idx.name}`);
+      }
+    }
     await Order.syncIndexes();
   } catch (orderIndexErr: any) {
     console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
