@@ -1462,6 +1462,9 @@ async function resolveLifecycleNotices(params: {
           status: latestApprovedProc.status,
           isQueued: false,
           orderedAt: latestApprovedProc.createdAt ? new Date(latestApprovedProc.createdAt).toISOString() : null,
+          activatedAt: (latestApprovedProc as any).activatedAt
+            ? new Date((latestApprovedProc as any).activatedAt).toISOString()
+            : (latestApprovedProc.updatedAt ? new Date(latestApprovedProc.updatedAt).toISOString() : null),
           validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
           validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
           totalStorageBytes: addonBytes,
@@ -1521,6 +1524,11 @@ async function resolveLifecycleNotices(params: {
           status: latestApprovedProc.status,
           isQueued: latestApprovedProc.status === 'queued',
           orderedAt: latestApprovedProc.createdAt ? new Date(latestApprovedProc.createdAt).toISOString() : null,
+          activatedAt: latestApprovedProc.status === 'completed'
+            ? ((latestApprovedProc as any).activatedAt
+                ? new Date((latestApprovedProc as any).activatedAt).toISOString()
+                : (latestApprovedProc.updatedAt ? new Date(latestApprovedProc.updatedAt).toISOString() : null))
+            : null,
           validityStart: latestApprovedProc.validityStart ? new Date(latestApprovedProc.validityStart).toISOString() : null,
           validityEnd: latestApprovedProc.validityEnd ? new Date(latestApprovedProc.validityEnd).toISOString() : null,
           totalStorageBytes: latestApprovedProc.status === 'queued'
@@ -2151,7 +2159,10 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
 
       // Display-only timestamp backfill for legacy orders that pre-date timeline fields
       if ((o as any).planStatus === 'active' && !(o as any).activatedAt) {
-        (o as any).activatedAt = (o as any).validityStart || (o as any).updatedAt || (o as any).createdAt;
+        const isAddonOrder = o.type === 'storage_addon' || o.type === 'live_addon';
+        (o as any).activatedAt = isAddonOrder
+          ? ((o as any).updatedAt || (o as any).createdAt)
+          : ((o as any).validityStart || (o as any).updatedAt || (o as any).createdAt);
       }
       if (((o as any).paymentStatus === 'failed' || (o as any).paymentStatus === 'cancelled') && !(o as any).failedAt) {
         (o as any).failedAt = (o as any).updatedAt || (o as any).createdAt;

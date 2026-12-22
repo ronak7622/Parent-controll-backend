@@ -1236,6 +1236,7 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
                 planStatus: isQ ? 'pending_to_active' : 'active',
                 paymentProvider: 'google_play',
                 ...(anyAppliedOrder.providerOrderId ? { providerOrderId: anyAppliedOrder.providerOrderId } : {}),
+                ...(!isQ ? { activatedAt: (anyAppliedOrder as any).activatedAt || anyAppliedOrder.updatedAt || new Date() } : {}),
                 validityStart: anyAppliedOrder.validityStart,
                 validityEnd: anyAppliedOrder.validityEnd,
               },
