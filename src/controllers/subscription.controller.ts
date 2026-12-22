@@ -787,6 +787,8 @@ export const activateTrial = async (req: Request, res: Response) => {
     const normEmail = email ? normalizeEmail(email) : '';
     const rawDevId = req.headers['x-device-id'] || req.headers['device-id'] || req.headers['x-device-uuid'] || req.body?.deviceId || '';
     const deviceId = (typeof rawDevId === 'string' ? rawDevId : Array.isArray(rawDevId) ? rawDevId[0] : '').trim();
+    const rawPlatform = (req.body?.platform || req.headers['x-platform'] || req.query?.platform || '').toString().toLowerCase().trim();
+    const trialPlatform: 'app' | 'web' = (rawPlatform === 'app' || rawPlatform === 'android' || rawPlatform === 'ios') ? 'app' : 'web';
 
     // DISPOSABLE-EMAIL BLOCK: Prevent trial activation with disposable/temporary emails (check normalized)
     if (normEmail && isDisposableEmail(normEmail)) {
@@ -978,6 +980,8 @@ export const activateTrial = async (req: Request, res: Response) => {
         expireAt,
         graceEndsAt,
         txnId,
+        paymentProvider: 'trial',
+        providerRef: trialPlatform,
         region: trialRegion,
         isTrial: true,
       },
@@ -997,8 +1001,9 @@ export const activateTrial = async (req: Request, res: Response) => {
       validityStart: startAt,
       validityEnd: expireAt,
       txnId,
+      paymentProvider: 'trial',
       status: 'completed',
-      metadata: { isTrial: true, region: trialRegion },
+      metadata: { isTrial: true, region: trialRegion, platform: trialPlatform },
     });
 
     sendPlanPurchaseNotification({
@@ -2154,6 +2159,12 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
       }
     };
     for (const o of rawOrders) {
+      if (
+        (!(o as any).paymentProvider || (o as any).paymentProvider === 'none') &&
+        (String((o as any).txnId || '').startsWith('trial_') || (o as any).metadata?.isTrial === true)
+      ) {
+        (o as any).paymentProvider = 'trial';
+      }
       const d = deriveStatuses(o.status as any);
       if (!(o as any).paymentStatus) (o as any).paymentStatus = d.paymentStatus;
       if (!(o as any).planStatus) (o as any).planStatus = d.planStatus;
