@@ -318,7 +318,7 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     // Exact webPriceByRegion (matches UI resolvedPrice; planPriceDiscountPercen is display-only)
     const effectivePlanPrice = price;
 
-    const totalCombinedPrice = effectivePlanPrice + storagePrice + livePrice;
+    const totalCombinedPrice = Math.round((effectivePlanPrice + storagePrice + livePrice) * 100) / 100;
     const receipt = `rcpt_plan_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const { amount, currency: rzpCurrency } = getAmountInSmallestUnit(totalCombinedPrice, region);
 
@@ -1130,8 +1130,11 @@ async function fulfillGooglePlayPlanPurchase(params: {
   }
 
   const totalCombinedPrice =
-    Number((result.order as any)?.amount ?? 0) +
-    bundledAddons.reduce((s: number, a: any) => s + getAddonAppPrice(a), 0);
+    Math.round(
+      (Number((result.order as any)?.amount ?? 0) +
+        bundledAddons.reduce((s: number, a: any) => s + getAddonAppPrice(a), 0)) *
+        100
+    ) / 100;
 
   if (bundledAddons.length > 0) {
     const curr = (result.order as any)?.currency || (normRegion === 'IN_INR' ? '₹' : '$');

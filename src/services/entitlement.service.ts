@@ -434,7 +434,7 @@ export async function activateQueuedPlanTransition(params: {
       kind: 'live_addon',
     });
   }
-  const totalPrice = baseAmt + addons.reduce((s, a) => s + a.amount, 0);
+  const totalPrice = Math.round((baseAmt + addons.reduce((s, a) => s + a.amount, 0)) * 100) / 100;
 
   sendPlanPurchaseNotification({
     parentUserId,
@@ -883,9 +883,12 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       });
     }
     const comboTotalPrice =
-      price +
-      Number(params.queuedStorageAddon?.price || 0) +
-      Number(params.queuedLiveAddon?.price || 0);
+      Math.round(
+        (price +
+          Number(params.queuedStorageAddon?.price || 0) +
+          Number(params.queuedLiveAddon?.price || 0)) *
+          100
+      ) / 100;
     if (!skipNotification) {
       sendPlanPurchaseNotification({
         parentUserId,
@@ -1015,9 +1018,12 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
     });
   }
   const immediateTotalPrice =
-    price +
-    Number(params.queuedStorageAddon?.price || 0) +
-    Number(params.queuedLiveAddon?.price || 0);
+    Math.round(
+      (price +
+        Number(params.queuedStorageAddon?.price || 0) +
+        Number(params.queuedLiveAddon?.price || 0)) *
+        100
+    ) / 100;
 
   if (!skipNotification) {
     sendPlanPurchaseNotification({

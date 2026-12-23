@@ -519,15 +519,16 @@ export const getPlans = async (req: Request, res: Response) => {
       const liveTotal = p.liveLimitTotalInMinute || p.liveMinutesTotal || (livePerDay * days);
       const discountPercen = p.planPriceDiscountPercen !== undefined ? p.planPriceDiscountPercen : (p.type === 'yearly' ? dynamicSavePercent : 0);
 
+      const formattedPrice = Math.round(Number(price || 0) * 100) / 100;
       let billingCycleText = 'Billed monthly';
       if (p.type === 'yearly' || days >= 365) {
-        billingCycleText = `Billed annually ${currency}${price}`;
+        billingCycleText = `Billed annually ${currency}${formattedPrice}`;
       } else if (p.type === '6_months' || p.type === 'half_yearly' || days >= 180) {
-        billingCycleText = `Billed semi-annually ${currency}${price}`;
+        billingCycleText = `Billed semi-annually ${currency}${formattedPrice}`;
       } else if (p.type === '3_months' || p.type === 'quarterly' || days >= 90) {
-        billingCycleText = `Billed quarterly ${currency}${price}`;
+        billingCycleText = `Billed quarterly ${currency}${formattedPrice}`;
       } else if (days !== 30) {
-        billingCycleText = `Billed every ${days} days (${currency}${price})`;
+        billingCycleText = `Billed every ${days} days (${currency}${formattedPrice})`;
       }
 
       const normalizedFeaturesI18n: Record<string, string[]> = {};
@@ -1182,7 +1183,18 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
         qo.planLabel = qo.planLabel.replace(/\s*\(Advance Queued\)\s*/gi, '').trim();
       }
       if (qo.metadata && typeof qo.metadata === 'object') {
-        qo.metadata = { ...qo.metadata, queued: false, activatedEarlyFromTrial: true };
+        qo.metadata = {
+          ...qo.metadata,
+          queued: false,
+          activatedEarlyFromTrial: true,
+          noticeDismissedAt: (qo.metadata as any).noticeDismissedAt || now,
+        };
+      } else {
+        qo.metadata = {
+          queued: false,
+          activatedEarlyFromTrial: true,
+          noticeDismissedAt: now,
+        };
       }
       await qo.save().catch(() => {});
     }
@@ -1219,7 +1231,7 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
         kind: 'live_addon',
       });
     }
-    const totalPrice = baseAmt + activatedAddonsList.reduce((s, a) => s + a.amount, 0);
+    const totalPrice = Math.round((baseAmt + activatedAddonsList.reduce((s, a) => s + a.amount, 0)) * 100) / 100;
     sendPlanPurchaseNotification({
       parentUserId,
       kind: 'advance_active',
@@ -1245,7 +1257,47 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
         });
     } catch {}
 
-    return res.json({ success: true, subscription });
+    const storageAddonObj = hasStorageAddon && q.storageAddon ? q.storageAddon : null;
+    const liveAddonObj = hasLiveAddon && q.liveAddon ? q.liveAddon : null;
+    const storageOrdDoc = queuedOrders.find((o) => o.type === 'storage_addon');
+    const liveOrdDoc = queuedOrders.find((o) => o.type === 'live_addon');
+    const baseStorageBytes = Number((q.planSnapshot as any)?.storageBytes || 0);
+    const addonStorageBytesVal = Number(subscription.addonStorageBytes || 0);
+    const activatedOrder = {
+      planId: (q.planSnapshot as any)?.planId,
+      planName: q.planSnapshot.name || 'Protection Plan',
+      storageAddonName: storageAddonObj
+        ? String(storageAddonObj.name || storageOrdDoc?.planLabel || 'Storage Add-on')
+        : null,
+      liveAddonName: liveAddonObj
+        ? String(liveAddonObj.name || liveOrdDoc?.planLabel || 'Live Min Add-on')
+        : null,
+      basePlanAmount: baseAmt,
+      storageAddonAmount: storageAddonObj ? Number(storageAddonObj.price ?? storageOrdDoc?.amount ?? 0) : 0,
+      liveAddonAmount: liveAddonObj ? Number(liveAddonObj.price ?? liveOrdDoc?.amount ?? 0) : 0,
+      amount: totalPrice,
+      currency: planCurr,
+      storageBytes: baseStorageBytes + addonStorageBytesVal,
+      addonStorageDeltaBytes: addonStorageBytesVal,
+      liveMinutes: Number(
+        (q.planSnapshot as any)?.liveLimitPerDayInMinutes ?? (q.planSnapshot as any)?.liveLimitPerDay ?? 0
+      ),
+      liveTotalMinutes: Number((q.planSnapshot as any)?.liveLimitTotalInMinute ?? -1),
+      addonLiveDeltaMinutes: addedLiveMins,
+      deviceLimit: Number((q.planSnapshot as any)?.deviceLimit ?? 1),
+      orderedAt: (mainQueuedOrder as any)?.createdAt
+        ? new Date((mainQueuedOrder as any).createdAt).toISOString()
+        : now.toISOString(),
+      activatedAt: now.toISOString(),
+      validityStart: now.toISOString(),
+      validityEnd: newExpireAt.toISOString(),
+      txnId: String(effectiveActiveTxnId || ''),
+      paymentId: mainQueuedOrder?.providerPaymentId || null,
+      paymentProvider: resolvedProvider,
+      paymentMethod: (mainQueuedOrder as any)?.paymentMethod || null,
+    };
+
+    return res.json({ success: true, subscription, activatedOrder });
   } catch (err: any) {
     console.error('[ActivateQueuedNow] Error:', err);
     return res.status(500).json({ success: false, message: err?.message || 'Failed to activate queued plan.' });
@@ -2278,22 +2330,26 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
     }
 
     for (const pOrder of planOrders) {
-      const basePlanAmount = Number(pOrder.amount ?? 0);
+      const basePlanAmount = Math.round(Number(pOrder.amount ?? 0) * 100) / 100;
       const addonsList = (pOrder.addons || []) as any[];
       const paidAddons = addonsList.filter((a) => (a.paymentStatus || 'paid') === 'paid');
-      const bundledAddonsAmount = paidAddons
-        .filter((a) => a.isBundledWithPlan)
-        .reduce((s, a) => s + Number(a.amount ?? 0), 0);
-      const separateAddonsAmount = paidAddons
-        .filter((a) => !a.isBundledWithPlan)
-        .reduce((s, a) => s + Number(a.amount ?? 0), 0);
+      const bundledAddonsAmount = Math.round(
+        paidAddons
+          .filter((a) => a.isBundledWithPlan)
+          .reduce((s, a) => s + Number(a.amount ?? 0), 0) * 100
+      ) / 100;
+      const separateAddonsAmount = Math.round(
+        paidAddons
+          .filter((a) => !a.isBundledWithPlan)
+          .reduce((s, a) => s + Number(a.amount ?? 0), 0) * 100
+      ) / 100;
       pOrder.billingSummary = {
         basePlanAmount,
         bundledAddonsAmount,
         separateAddonsAmount,
-        totalAddonsAmount: bundledAddonsAmount + separateAddonsAmount,
-        initialCheckoutTotal: basePlanAmount + bundledAddonsAmount,
-        totalPaidCombined: basePlanAmount + bundledAddonsAmount + separateAddonsAmount,
+        totalAddonsAmount: Math.round((bundledAddonsAmount + separateAddonsAmount) * 100) / 100,
+        initialCheckoutTotal: Math.round((basePlanAmount + bundledAddonsAmount) * 100) / 100,
+        totalPaidCombined: Math.round((basePlanAmount + bundledAddonsAmount + separateAddonsAmount) * 100) / 100,
       };
     }
 
