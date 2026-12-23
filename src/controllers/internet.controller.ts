@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { InternetLog } from '../models/internet-log.model';
-import { getReadQuery, parsePageParams, buildPaginationMeta } from '../dal/db.dal';
+import { getReadQuery, findWithCursorOrPage, buildCursorPaginationMeta } from '../dal/db.dal';
 import { Device } from '../models/Device';
 import { checkQuotaBlocked } from './ingest.controller';
 import { encryptText, decryptText } from '../utils/crypto.utils';
@@ -195,8 +195,7 @@ export const ingestInternetLog = async (req: Request, res: Response) => {
 export const getInternetHistory = async (req: Request, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit: limitQuery = 200 } = req.query;
-    const { pageNum, limitNum, skip } = parsePageParams(page, limitQuery, 500, 100);
+    const { date, page = 1, limit: limitQuery = 100, cursor, before } = req.query;
 
     const filter: any = { deviceId };
 
@@ -207,13 +206,18 @@ export const getInternetHistory = async (req: Request, res: Response) => {
       }
     }
 
-    const [logs, total] = await Promise.all([
-      getReadQuery(InternetLog).find(filter)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      InternetLog.countDocuments(filter),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: InternetLog,
+      query: filter,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limitQuery,
+      maxLimit: 200,
+      defaultLimit: 100,
+      useReadReplica: true,
+    });
+    const logs = pageRes.docs;
 
     const now = new Date();
     let totalBytesForDay = 0;
@@ -300,7 +304,7 @@ export const getInternetHistory = async (req: Request, res: Response) => {
         nightCount,
       },
       data: formattedLogs,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     console.error('[INTERNET-LOG] Retrieval error:', error);

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import rateLimit from 'express-rate-limit';
+import RedisStore from 'rate-limit-redis';
 import { User } from '../models/User';
 import { config } from '../config/env';
 import { connectDatabase } from '../config/database';
@@ -9,7 +10,7 @@ import { verifyFirebaseToken, normalizeProvider, ensureFirebaseAdminInitialized 
 import admin from 'firebase-admin';
 import { isDisposableEmail, validateEmailDomainStrict } from '../utils/disposableEmail';
 import { normalizeEmail } from '../utils/normalizeEmail';
-import { cacheService } from '../services/cache.service';
+import { cacheService, getRedisClient } from '../services/cache.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { TrialLedger } from '../models/TrialLedger';
 import { recordTrialOrPlanUsage } from './subscription.controller';
@@ -24,6 +25,14 @@ export const authRateLimiter = rateLimit({
   max: 100, // limit each IP to 100 requests per 15 minutes
   standardHeaders: true,
   legacyHeaders: false,
+  passOnStoreError: true,
+  store: getRedisClient()
+    ? new RedisStore({
+        // @ts-ignore
+        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
+        prefix: 'rla:',
+      })
+    : undefined,
   message: {
     success: false,
     message: 'Too many authentication attempts from this IP, please try again after 15 minutes.',

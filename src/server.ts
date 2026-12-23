@@ -13,12 +13,17 @@ import { backfillTrialLedgerNormalizedEmail } from './migrations/backfillTrialLe
 import { TrialLedger } from './models/TrialLedger';
 import { Order } from './models/Order';
 import { WebhookEvent } from './models/WebhookEvent';
+import { ChildNotification } from './models/ChildNotification';
+import { MediaCapture } from './models/MediaCapture';
+import { Recording } from './models/Recording';
+import { Device } from './models/Device';
 import apiRoutes from './routes/api.routes';
 import { setupWebRtcSignaling } from './signaling/webrtc.signaling';
 
 import mongoose from 'mongoose';
 import { apiRateLimiter } from './middleware/rateLimiter';
 import { getPrometheusMetrics } from './controllers/metrics.controller';
+import { cacheService, closeRedisClient } from './services/cache.service';
 import { initIngestQueue } from './queues/ingest.queue';
 import { initSubscriptionQueue } from './queues/subscription.queue';
 import { initRazorpayWebhookQueue } from './queues/razorpayWebhook.queue';
@@ -44,7 +49,10 @@ app.use(
   express.json({
     limit: '50mb',
     verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
+      // Preserve rawBody ONLY for Razorpay webhook HMAC verification to avoid duplicating RAM buffers across all JSON routes
+      if (req.originalUrl && req.originalUrl.includes('/payment/razorpay/webhook')) {
+        req.rawBody = buf;
+      }
     },
   })
 );
@@ -57,8 +65,25 @@ app.use('/api', apiRateLimiter);
 app.use('/uploads', express.static(uploadsDir));
 app.use('/api/uploads', express.static(uploadsDir));
 
-// Metrics & Health Checks
-app.get('/metrics', getPrometheusMetrics);
+// Metrics & Health Checks (restrict /metrics in production via METRICS_SECRET or internal IP)
+app.get('/metrics', (req, res, next) => {
+  if (config.env === 'production') {
+    const expectedSecret = process.env.METRICS_SECRET || '';
+    const authHeader = String(req.headers.authorization || '');
+    const ip = String(req.ip || req.headers['x-forwarded-for'] || '');
+    const isInternal =
+      ip.includes('127.0.0.1') ||
+      ip.includes('::1') ||
+      ip.startsWith('10.') ||
+      ip.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip);
+    const hasSecret = expectedSecret.length > 0 && authHeader === `Bearer ${expectedSecret}`;
+    if (!hasSecret && !isInternal) {
+      return res.status(403).json({ success: false, message: 'Forbidden' });
+    }
+  }
+  return next();
+}, getPrometheusMetrics);
 
 app.get(['/', '/api'], (req, res) => {
   const dbConnected = mongoose.connection.readyState === 1;
@@ -120,33 +145,54 @@ process.on('uncaughtException', (error: Error) => {
 
 // Start Server
 const startServer = async () => {
+  if (config.env === 'production' && config.jwtSecret === 'super_secret_jwt_key_child_protect_2026') {
+    console.error('[SECURITY-CRITICAL] Default fallback JWT_SECRET is active in production! Set JWT_SECRET in .env immediately.');
+  }
   await connectDatabase();
-  await migrateYoutubeAppBlockToAppRule();
-  await backfillTrialLedgerNormalizedEmail();
-  try {
-    await TrialLedger.syncIndexes();
-  } catch (indexErr: any) {
-    console.warn('[TrialLedger-Index-Sync] Warning syncing indexes:', indexErr?.message);
-  }
-  try {
-    const existingOrderIndexes = await Order.collection.indexes().catch(() => []);
-    for (const idx of existingOrderIndexes) {
-      const k = idx?.key || {};
-      const keys = Object.keys(k);
-      if (idx?.unique === true && keys.length === 1 && keys[0] === 'providerPurchaseToken' && idx.name) {
-        await Order.collection.dropIndex(idx.name).catch(() => {});
-        console.warn(`[Order-Index-Sync] Dropped legacy single-field unique index: ${idx.name}`);
-      }
+  await cacheService.withDistributedLock('startup_migrations', 120_000, async () => {
+    await migrateYoutubeAppBlockToAppRule();
+    await backfillTrialLedgerNormalizedEmail();
+    try {
+      await TrialLedger.syncIndexes();
+    } catch (indexErr: any) {
+      console.warn('[TrialLedger-Index-Sync] Warning syncing indexes:', indexErr?.message);
     }
-    await Order.syncIndexes();
-  } catch (orderIndexErr: any) {
-    console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
-  }
-  try {
-    await WebhookEvent.syncIndexes();
-  } catch (webhookIndexErr: any) {
-    console.warn('[WebhookEvent-Index-Sync] Warning syncing indexes:', webhookIndexErr?.message);
-  }
+    try {
+      const existingOrderIndexes = await Order.collection.indexes().catch(() => []);
+      for (const idx of existingOrderIndexes) {
+        const k = idx?.key || {};
+        const keys = Object.keys(k);
+        if (idx?.unique === true && keys.length === 1 && keys[0] === 'providerPurchaseToken' && idx.name) {
+          await Order.collection.dropIndex(idx.name).catch(() => {});
+          console.warn(`[Order-Index-Sync] Dropped legacy single-field unique index: ${idx.name}`);
+        }
+      }
+      await Order.syncIndexes();
+    } catch (orderIndexErr: any) {
+      console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
+    }
+    try {
+      await WebhookEvent.syncIndexes();
+    } catch (webhookIndexErr: any) {
+      console.warn('[WebhookEvent-Index-Sync] Warning syncing indexes:', webhookIndexErr?.message);
+    }
+    try {
+      const notifIndexes = await ChildNotification.collection.indexes().catch(() => []);
+      for (const idx of notifIndexes) {
+        const k = idx?.key || {};
+        if (idx?.unique === true && ('title' in k || 'body' in k) && idx.name) {
+          await ChildNotification.collection.dropIndex(idx.name).catch(() => {});
+          console.warn(`[ChildNotification-Index-Sync] Dropped legacy encrypted-field unique index: ${idx.name}`);
+        }
+      }
+      await ChildNotification.syncIndexes();
+    } catch (notifErr: any) {
+      console.warn('[ChildNotification-Index-Sync] Warning syncing indexes:', notifErr?.message);
+    }
+    await MediaCapture.syncIndexes().catch((e: any) => console.warn('[MediaCapture-Index-Sync]', e?.message));
+    await Recording.syncIndexes().catch((e: any) => console.warn('[Recording-Index-Sync]', e?.message));
+    await Device.syncIndexes().catch((e: any) => console.warn('[Device-Index-Sync]', e?.message));
+  });
   initIngestQueue();
   await initSubscriptionQueue();
   await initRazorpayWebhookQueue();
@@ -207,6 +253,29 @@ const startServer = async () => {
     console.log(`⚡ Real-time WebRTC Signaling: /webrtc-signaling`);
     console.log(`=======================================================`);
   });
+
+  // Graceful Shutdown (drains HTTP, Socket.IO, Redis & MongoDB cleanly on OVH/PM2/K8s restart)
+  let isShuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[SHUTDOWN] Received ${signal}. Draining connections cleanly...`);
+    const forceTimer = setTimeout(() => process.exit(1), 15000);
+    forceTimer.unref();
+    try {
+      await new Promise<void>((resolve) => io.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closeRedisClient();
+      await mongoose.disconnect();
+      console.log('[SHUTDOWN] Clean shutdown completed.');
+      process.exit(0);
+    } catch (err: any) {
+      console.error('[SHUTDOWN-ERROR]', err?.message);
+      process.exit(1);
+    }
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 };
 
 startServer();

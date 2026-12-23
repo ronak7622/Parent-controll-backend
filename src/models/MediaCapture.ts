@@ -32,6 +32,7 @@ const MediaCaptureSchema = new Schema<IMediaCapture>(
 
 // Compound index for fast screenshot/photo queries at scale
 MediaCaptureSchema.index({ deviceId: 1, type: 1, captureType: 1, timestamp: -1 });
+MediaCaptureSchema.index({ deviceId: 1, mediaUrl: 1 });
 applyTtlIndex(MediaCaptureSchema, 'timestamp');
 
 export const MediaCapture = mongoose.model<IMediaCapture>('MediaCapture', MediaCaptureSchema);

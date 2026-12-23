@@ -13,7 +13,7 @@ import { StorageAccountingService } from '../services/StorageAccountingService';
 import { DeletedRecording } from '../models/DeletedRecording';
 import { deleteMediaFromR2, bulkDeleteMediaFromR2, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, uploadDirectBuffer, isR2Configured } from '../services/r2.service';
 import { config } from '../config/env';
-import { parsePageParams, buildPaginationMeta } from '../dal/db.dal';
+import { findWithCursorOrPage, buildCursorPaginationMeta } from '../dal/db.dal';
 import { checkQuotaBlocked } from './ingest.controller';
 
 // Format duration helper
@@ -410,7 +410,7 @@ export const getActiveRecordingStatus = async (req: Request, res: Response) => {
  */
 export const getRecordings = async (req: Request, res: Response) => {
   try {
-    const { deviceId: inputDeviceId, type, date, page = 1, limit = 50 } = req.query;
+    const { deviceId: inputDeviceId, type, date, page = 1, limit = 50, cursor, before } = req.query;
 
     if (!inputDeviceId || typeof inputDeviceId !== 'string') {
       return res.status(400).json({ success: false, message: 'deviceId parameter is required' });
@@ -436,15 +436,18 @@ export const getRecordings = async (req: Request, res: Response) => {
       }
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 200, 50);
-
-    const [list, total] = await Promise.all([
-      Recording.find(query)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      Recording.countDocuments(query),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: Recording,
+      query,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limit,
+      maxLimit: 200,
+      defaultLimit: 50,
+      useReadReplica: false,
+    });
+    const list = pageRes.docs;
 
     const recordings = await Promise.all(
       list.map(async (item) => ({
@@ -469,7 +472,7 @@ export const getRecordings = async (req: Request, res: Response) => {
       success: true,
       count: list.length,
       recordings,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -654,9 +657,25 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, message: 'Invalid or unauthorized upload key' });
     }
     if (isR2Configured()) {
+      const maxUploadBytes = 50 * 1024 * 1024; // 50 MB safety cap
       const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      let totalBytes = 0;
+      let abortedForSize = false;
+      req.on('data', (chunk: Buffer) => {
+        if (abortedForSize) return;
+        totalBytes += chunk.length;
+        if (totalBytes > maxUploadBytes) {
+          abortedForSize = true;
+          if (!res.headersSent) {
+            res.status(413).json({ success: false, message: 'Upload exceeds 50MB size limit' });
+          }
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
       req.on('end', async () => {
+        if (abortedForSize) return;
         try {
           const buffer = Buffer.concat(chunks);
           const ext = path.extname(cleanKey).toLowerCase();

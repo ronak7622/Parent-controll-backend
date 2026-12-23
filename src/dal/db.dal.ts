@@ -75,3 +75,137 @@ export function buildPaginationMeta(pageNum: number, limitNum: number, total: nu
   };
 }
 
+/**
+ * Decodes a timestamp cursor string (`cursor` or `before`) for O(1) index-backed seeks.
+ * Supports ISO timestamps or composite `<ISO>|<id>` strings.
+ */
+export function decodeTimeCursor(rawCursor: unknown): Date | null {
+  if (typeof rawCursor !== 'string') return null;
+  const trimmed = rawCursor.trim();
+  if (!trimmed) return null;
+  const tsPart = trimmed.includes('|') ? trimmed.split('|')[0] : trimmed;
+  const d = new Date(tsPart);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Encodes the cursor token from the last returned document's sort field.
+ */
+export function encodeTimeCursor(doc: any, field = 'timestamp'): string | null {
+  const val = doc?.[field];
+  if (!val) return null;
+  const d = new Date(val);
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+/**
+ * Clones a Mongo filter and narrows `[field] < cursorDate` without clobbering existing bounds.
+ */
+export function applyTimeCursorFilter<T>(
+  baseFilter: FilterQuery<T>,
+  cursorDate: Date | null,
+  field = 'timestamp',
+): FilterQuery<T> {
+  if (!cursorDate) return baseFilter;
+  const next: any = { ...baseFilter };
+  const existing = next[field];
+  if (existing && typeof existing === 'object' && !Array.isArray(existing) && !(existing instanceof Date)) {
+    const existingLt = existing.$lt ? new Date(existing.$lt) : null;
+    const minLt = existingLt && !isNaN(existingLt.getTime()) && existingLt < cursorDate ? existingLt : cursorDate;
+    next[field] = { ...existing, $lt: minLt };
+  } else {
+    next[field] = { $lt: cursorDate };
+  }
+  return next;
+}
+
+export interface CursorPaginateOptions<T> {
+  model: Model<T>;
+  query: FilterQuery<T>;
+  sortField?: string;
+  cursorRaw?: unknown;
+  pageRaw?: unknown;
+  limitRaw?: unknown;
+  maxLimit?: number;
+  defaultLimit?: number;
+  useReadReplica?: boolean;
+  lean?: boolean;
+}
+
+export interface CursorPaginateResult<T> {
+  docs: T[];
+  pageNum: number;
+  limitNum: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+  total?: number;
+  totalPages?: number;
+}
+
+/**
+ * Executes a 10M-scale query using O(1) cursor (`before`/`cursor`) seeks when provided,
+ * falling back cleanly to `skip` only for legacy callers requesting `page > 1` without a cursor.
+ * Skips `countDocuments` on subsequent pages (`cursor` or `page > 1`) to halve DB read load.
+ */
+export async function findWithCursorOrPage<T extends Document>({
+  model,
+  query,
+  sortField = 'timestamp',
+  cursorRaw,
+  pageRaw,
+  limitRaw,
+  maxLimit = 200,
+  defaultLimit = 50,
+  useReadReplica = true,
+  lean = false,
+}: CursorPaginateOptions<T>): Promise<CursorPaginateResult<any>> {
+  const { pageNum, limitNum, skip } = parsePageParams(pageRaw, limitRaw, maxLimit, defaultLimit);
+  const cursorDate = decodeTimeCursor(cursorRaw);
+  const effectiveQuery = cursorDate ? applyTimeCursorFilter(query, cursorDate, sortField) : query;
+
+  const baseFind = useReadReplica ? getReadQuery(model as Model<any>) : model.find();
+  let q = (baseFind as Query<any, any>)
+    .find(effectiveQuery)
+    .sort({ [sortField]: -1 })
+    .limit(limitNum + 1);
+
+  if (!cursorDate && pageNum > 1) {
+    q = q.skip(skip);
+  }
+  if (lean) {
+    q = q.lean();
+  }
+
+  const shouldCount = !cursorDate && pageNum === 1;
+  const [rawDocs, total] = await Promise.all([
+    q.exec(),
+    shouldCount ? model.countDocuments(query) : Promise.resolve(undefined),
+  ]);
+
+  const hasMore = rawDocs.length > limitNum;
+  const docs = hasMore ? rawDocs.slice(0, limitNum) : rawDocs;
+  const nextCursor = hasMore && docs.length > 0 ? encodeTimeCursor(docs[docs.length - 1], sortField) : null;
+  const totalPages =
+    typeof total === 'number' && limitNum > 0 ? Math.max(1, Math.ceil(total / limitNum)) : undefined;
+
+  return {
+    docs,
+    pageNum,
+    limitNum,
+    hasMore,
+    nextCursor,
+    ...(typeof total === 'number' ? { total, totalPages } : {}),
+  };
+}
+
+export function buildCursorPaginationMeta(result: CursorPaginateResult<any>) {
+  return {
+    ...(typeof result.total === 'number' ? { total: result.total, totalPages: result.totalPages } : {}),
+    page: result.pageNum,
+    limit: result.limitNum,
+    hasMore: result.hasMore,
+    nextCursor: result.nextCursor,
+  };
+}
+

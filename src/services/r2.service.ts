@@ -6,6 +6,7 @@ import { config } from '../config/env';
 import { v4 as uuidv4 } from 'uuid';
 import { PendingR2Delete } from '../models/PendingR2Delete';
 import { recordR2Failure, recordR2Success } from './r2Alert.service';
+import { cacheService } from './cache.service';
 
 const s3Client = new S3Client({
   region: 'auto',
@@ -469,6 +470,7 @@ export const processPendingR2Deletes = async (batchSize: number = 50): Promise<{
   let failed = 0;
 
   try {
+    await cacheService.withDistributedLock('r2_pending_deletes', 240_000, async () => {
     const now = new Date();
     const dueJobs = await PendingR2Delete.find({
       attempts: { $lt: 15 },
@@ -545,6 +547,7 @@ export const processPendingR2Deletes = async (batchSize: number = 50): Promise<{
     if (processed > 0) {
       console.log(`[R2-RETRY-QUEUE] Processed=${processed}, Succeeded=${succeeded}, Failed=${failed}`);
     }
+    });
   } catch (err: any) {
     console.warn('[R2-RETRY-QUEUE-WARN] Error processing pending R2 deletes:', err?.message);
   } finally {

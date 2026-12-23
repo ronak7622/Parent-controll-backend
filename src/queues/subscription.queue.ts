@@ -6,9 +6,9 @@ import { User } from '../models/User';
 import { sendFcmTopicNotification, sendLocalizedFcmTopicNotification } from '../services/fcm.service';
 import { formatRelativeDateTimeForNotification } from '../config/notificationTemplates';
 import { StorageAccountingService } from '../services/StorageAccountingService';
+import { cacheService } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { SubscriptionJob } from '../jobs/SubscriptionJob';
-import { processPendingAppRemovals } from '../controllers/device.controller';
 
 let subscriptionQueue: Queue | null = null;
 let subscriptionWorker: Worker | null = null;
@@ -20,21 +20,13 @@ const connection = {
 };
 
 const processSubscriptionJobs = async () => {
+  await cacheService.withDistributedLock('subscription_scan', 55_000, async () => {
   const now = new Date();
   const options: Record<string, any> = await ConfigService.getMergedOptions().catch(() => ({}));
 
   // -----------------------------------------------------------------
-  // 0. VERIFY PENDING APP REMOVALS (Admin disabled followed by silence -> App Removed)
-  // -----------------------------------------------------------------
-  try {
-    await processPendingAppRemovals();
-  } catch (err: any) {
-    console.error(`[PENDING-APP-REMOVALS-ERROR] ${err?.message}`);
-  }
-
-  // -----------------------------------------------------------------
   // 1. UNIFIED SUBSCRIPTION LIFECYCLE (Active, Trial, Queued, Grace, Expired & Wipe)
-  // Single source of truth in SubscriptionJob.processSubscriptionLifecycle()
+  // (processPendingAppRemovals & processAutoDeleteSettings run in their own locked intervals in server.ts)
   // -----------------------------------------------------------------
   try {
     await SubscriptionJob.processSubscriptionLifecycle();
@@ -43,22 +35,15 @@ const processSubscriptionJobs = async () => {
   }
 
   // -----------------------------------------------------------------
-  // 1b. SCHEDULED AUTO-DELETE PURGE (Honors per-device retention & categories)
-  // -----------------------------------------------------------------
-  try {
-    await SubscriptionJob.processAutoDeleteSettings();
-  } catch (err: any) {
-    console.error(`[AUTO-DELETE-SCAN-ERROR] ${err?.message}`);
-  }
-
-  // -----------------------------------------------------------------
   // 2. SCHEDULED BATCH FCM NOTIFICATIONS (Expiring Soon & Storage Alerts)
-  // Ensures notifications arrive even when parent app is killed / closed!
+  // Stream via cursor({ batchSize: 200 }) so 10M users never blow Node heap RAM
   // -----------------------------------------------------------------
   try {
-    const activeSubs = await Subscription.find({ status: { $in: ['active', 'trial', 'grace', 'expired'] } });
+    const subCursor = Subscription.find({ status: { $in: ['active', 'trial', 'grace', 'expired'] } })
+      .lean()
+      .cursor({ batchSize: 200 });
 
-    for (const sub of activeSubs) {
+    for await (const sub of subCursor as AsyncIterable<any>) {
      try {
       const parentUserId = sub.parentUserId;
 
@@ -230,7 +215,7 @@ const processSubscriptionJobs = async () => {
   // Periodic FCM push notifications grouped per parent user so multiple affected devices produce ONE combined alert
   // -----------------------------------------------------------------
   try {
-    const devicesNeedingAlert = await Device.find({
+    const devCursor = Device.find({
       $or: [
         { appRemoved: true },
         { criticalPermissionsOff: true },
@@ -240,11 +225,13 @@ const processSubscriptionJobs = async () => {
       parentUserId: { $exists: true, $ne: null },
       isPaired: { $ne: false },
       isSetupComplete: true,
-    });
+    })
+      .lean()
+      .cursor({ batchSize: 200 });
 
-    // Group devices by parentUserId
+    // Group devices by parentUserId in bounded memory chunks
     const devicesByParent = new Map<string, any[]>();
-    for (const dev of devicesNeedingAlert) {
+    for await (const dev of devCursor as AsyncIterable<any>) {
       const pId = String(dev.parentUserId);
       if (!devicesByParent.has(pId)) devicesByParent.set(pId, []);
       devicesByParent.get(pId)!.push(dev);
@@ -462,7 +449,7 @@ const processSubscriptionJobs = async () => {
     try {
       const targetVersion = targetChildVersion;
       const updateIntervalMin = Number(options.childAppNeedToUpdateIntervalForNotification) || 1440;
-      const outdatedDevices = await Device.find({
+      const outdatedCursor = Device.find({
         parentUserId: { $exists: true, $ne: null },
         isPaired: { $ne: false },
         isSetupComplete: true,
@@ -472,22 +459,31 @@ const processSubscriptionJobs = async () => {
           { appVersionCode: { $exists: false } },
           { appVersionCode: null },
         ],
-      });
+      })
+        .select('deviceId deviceName parentUserId appVersionCode appVersionName childAppUpdateNotifiedAt')
+        .lean()
+        .cursor({ batchSize: 200 });
 
-      if (outdatedDevices.length > 0) {
-        const activeSubscriptions = await Subscription.find({
-          status: { $in: ['active', 'trial', 'grace'] },
-        }).select('parentUserId').lean();
-        const activeParentIds = new Set(activeSubscriptions.map((s) => String(s.parentUserId)));
-
-        // Group outdated devices by parent
-        const outdatedByParent = new Map<string, any[]>();
-        for (const dev of outdatedDevices) {
-          const pId = String(dev.parentUserId);
-          if (!activeParentIds.has(pId)) continue;
-          if (!outdatedByParent.has(pId)) outdatedByParent.set(pId, []);
-          outdatedByParent.get(pId)!.push(dev);
+      const outdatedByParent = new Map<string, any[]>();
+      const parentActiveCache = new Map<string, boolean>();
+      for await (const dev of outdatedCursor as AsyncIterable<any>) {
+        const pId = String(dev.parentUserId);
+        let isActive = parentActiveCache.get(pId);
+        if (typeof isActive === 'undefined') {
+          isActive = Boolean(
+            await Subscription.exists({
+              parentUserId: pId,
+              status: { $in: ['active', 'trial', 'grace'] },
+            })
+          );
+          parentActiveCache.set(pId, isActive);
         }
+        if (!isActive) continue;
+        if (!outdatedByParent.has(pId)) outdatedByParent.set(pId, []);
+        outdatedByParent.get(pId)!.push(dev);
+      }
+
+      if (outdatedByParent.size > 0) {
 
         for (const [parentUserId, pOutdatedList] of outdatedByParent.entries()) {
           const dueOutdated = pOutdatedList.filter((dev) => {
@@ -564,6 +560,7 @@ const processSubscriptionJobs = async () => {
       console.error(`[CHILD-UPDATE-ALERT-SCAN-ERROR] ${childUpdateErr?.message}`);
     }
   }
+  });
 };
 
 export const initSubscriptionQueue = async () => {

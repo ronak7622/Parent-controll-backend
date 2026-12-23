@@ -53,11 +53,9 @@ const ChildNotificationSchema = new Schema<IChildNotification>(
 
 ChildNotificationSchema.index({ deviceId: 1, packageName: 1, date: 1, timestamp: -1 });
 ChildNotificationSchema.index({ deviceId: 1, packageName: 1, isRead: 1 });
-// Best-effort de-dupe key: the same notification re-sent by a retried batch upserts instead of duplicating.
-ChildNotificationSchema.index(
-  { deviceId: 1, packageName: 1, timestamp: 1, title: 1, body: 1 },
-  { unique: true }
-);
+// Compound lookup index aligned with upsert filter ({ deviceId, packageName, timestamp }).
+// Avoid indexing encrypted title/body fields to prevent >1024-byte B-tree key errors.
+ChildNotificationSchema.index({ deviceId: 1, packageName: 1, timestamp: 1 });
 applyTtlIndex(ChildNotificationSchema, 'timestamp');
 
 export const ChildNotification = mongoose.model<IChildNotification>('ChildNotification', ChildNotificationSchema);

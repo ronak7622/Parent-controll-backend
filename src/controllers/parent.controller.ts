@@ -24,7 +24,15 @@ import { ChatMessage } from '../models/ChatMessage';
 import { Device, isDeviceFresh } from '../models/Device';
 import { getSignalingIo, isChildOnline } from '../signaling/webrtc.signaling';
 import { sendFcmDataCommand } from '../services/fcm.service';
-import { getReadQuery, buildShardFilter, clampPaginationLimit, parsePageParams, buildPaginationMeta } from '../dal/db.dal';
+import {
+  getReadQuery,
+  buildShardFilter,
+  clampPaginationLimit,
+  parsePageParams,
+  buildPaginationMeta,
+  findWithCursorOrPage,
+  buildCursorPaginationMeta,
+} from '../dal/db.dal';
 import { cacheService } from '../services/cache.service';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { bulkDeleteMediaFromR2, deleteMediaFromR2, generatePresignedGetUrl } from '../services/r2.service';
@@ -64,7 +72,7 @@ export function getISTDateString(val?: any): string {
 export const getBrowserHistory = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit = 500 } = req.query;
+    const { date, page = 1, limit = 100, cursor, before } = req.query;
 
     const query: any = { deviceId };
     if (date) {
@@ -74,15 +82,18 @@ export const getBrowserHistory = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 500, 100);
-    const [items, total] = await Promise.all([
-      getReadQuery(BrowserHistory)
-        .find(query)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      BrowserHistory.countDocuments(query),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: BrowserHistory,
+      query,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limit,
+      maxLimit: 200,
+      defaultLimit: 100,
+      useReadReplica: true,
+    });
+    const items = pageRes.docs;
 
     let totalBrowsingDurationSeconds = 0;
     let morningSeconds = 0;
@@ -176,7 +187,7 @@ export const getBrowserHistory = async (req: AuthRequest, res: Response) => {
         peakPeriod,
         peakHour,
       },
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -201,9 +212,21 @@ export const deleteBrowserHistory = async (req: AuthRequest, res: Response) => {
  */
 export const deleteBrowserHistoryBatch = async (req: AuthRequest, res: Response) => {
   try {
+    const parentUserId = req.user?.userId;
+    if (!parentUserId) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
     const { ids } = req.body;
     if (Array.isArray(ids) && ids.length > 0) {
-      await BrowserHistory.deleteMany({ $or: [{ _id: { $in: ids } }, { id: { $in: ids } }] });
+      const ownedDevices = await Device.find({ parentUserId }).select('deviceId').lean();
+      const ownedDeviceIds = ownedDevices.map((d: any) => d.deviceId).filter(Boolean);
+      if (ownedDeviceIds.length === 0) {
+        return res.status(403).json({ success: false, message: 'No owned devices found' });
+      }
+      await BrowserHistory.deleteMany({
+        deviceId: { $in: ownedDeviceIds },
+        $or: [{ _id: { $in: ids } }, { id: { $in: ids } }],
+      });
     }
     return res.json({ success: true, message: 'Batch browser history records deleted' });
   } catch (error: any) {
@@ -285,7 +308,7 @@ export const deleteBrowserHistoryForDevice = async (req: AuthRequest, res: Respo
 export const getYouTubeHistory = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit = 500 } = req.query;
+    const { date, page = 1, limit = 100, cursor, before } = req.query;
 
     const query: any = { deviceId };
     if (date) {
@@ -295,15 +318,21 @@ export const getYouTubeHistory = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 500, 100);
-    const [items, total, dev] = await Promise.all([
-      YouTubeHistory.find(query)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      YouTubeHistory.countDocuments(query),
+    const [pageRes, dev] = await Promise.all([
+      findWithCursorOrPage({
+        model: YouTubeHistory,
+        query,
+        sortField: 'timestamp',
+        cursorRaw: cursor || before,
+        pageRaw: page,
+        limitRaw: limit,
+        maxLimit: 200,
+        defaultLimit: 100,
+        useReadReplica: false,
+      }),
       Device.findOne({ deviceId }).select('lastYoutubeSyncTime'),
     ]);
+    const items = pageRes.docs;
 
     const decryptedItems = items.map((doc) => {
       const obj: any = doc.toObject();
@@ -322,7 +351,7 @@ export const getYouTubeHistory = async (req: AuthRequest, res: Response) => {
       items: decryptedItems,
       events: decryptedItems,
       lastSyncTime: dev?.lastYoutubeSyncTime,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -335,29 +364,35 @@ export const getYouTubeHistory = async (req: AuthRequest, res: Response) => {
 export const getYouTubeSessions = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit = 500 } = req.query;
+    const { date, page = 1, limit = 100, cursor, before } = req.query;
 
     const query: any = { deviceId };
     if (date) {
       query.date = date as string;
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 500, 100);
-    const [sessions, total, dev] = await Promise.all([
-      YouTubeSession.find(query)
-        .sort({ startTime: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      YouTubeSession.countDocuments(query),
+    const [pageRes, dev] = await Promise.all([
+      findWithCursorOrPage({
+        model: YouTubeSession,
+        query,
+        sortField: 'startTime',
+        cursorRaw: cursor || before,
+        pageRaw: page,
+        limitRaw: limit,
+        maxLimit: 200,
+        defaultLimit: 100,
+        useReadReplica: false,
+      }),
       Device.findOne({ deviceId }).select('lastYoutubeSyncTime'),
     ]);
+    const sessions = pageRes.docs;
 
     return res.json({
       success: true,
       sessions,
       items: sessions,
       lastSyncTime: dev?.lastYoutubeSyncTime,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -465,7 +500,7 @@ export const deleteYouTubeHistoryForDevice = async (req: AuthRequest, res: Respo
 export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { type, captureType, date, packageName, page = 1, limit = 100 } = req.query;
+    const { type, captureType, date, packageName, page = 1, limit = 50, cursor, before } = req.query;
 
     const PHOTO_TYPES = ['screenshot', 'front_photo', 'back_photo', 'photo', 'manual_photo'];
     const includeAllPhotos = type === 'all_photos' || (!type && !captureType && !packageName);
@@ -486,14 +521,18 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 200, 50);
-    const [items, total] = await Promise.all([
-      MediaCapture.find(query)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      MediaCapture.countDocuments(query),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: MediaCapture,
+      query,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limit,
+      maxLimit: 200,
+      defaultLimit: 50,
+      useReadReplica: false,
+    });
+    const items = pageRes.docs;
 
     const host = req.get('host') || 'localhost:5000';
     const baseUrl = `${req.protocol}://${host}`;
@@ -538,7 +577,7 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
       success: true,
       items: formattedItems,
       captures: formattedItems,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -550,7 +589,10 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
  */
 export const getScheduleConfig = async (req: AuthRequest, res: Response) => {
   try {
-    const { deviceId } = req.params;
+    const deviceId = req.params.deviceId || (req as any).deviceId;
+    if (!deviceId) {
+      return res.status(400).json({ success: false, message: 'deviceId is required' });
+    }
     let config = await ScheduleConfig.findOne({ deviceId });
     if (!config) {
       config = new ScheduleConfig({ deviceId });
@@ -733,12 +775,17 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
 
     if (page || limit) {
       pageNum = Math.max(1, parseInt(page as string, 10) || 1);
-      limitNum = Math.min(10000, Math.max(1, parseInt(limit as string, 10) || 5000));
+      limitNum = Math.min(2000, Math.max(1, parseInt(limit as string, 10) || 2000));
       if (!searchStr) {
         const skip = (pageNum - 1) * limitNum;
         contactsQuery = contactsQuery.skip(skip).limit(limitNum);
         total = await Contact.countDocuments(query);
+      } else {
+        contactsQuery = contactsQuery.limit(2000);
       }
+    } else {
+      // Defensive ceiling at 10M scale for legacy callers omitting pagination
+      contactsQuery = contactsQuery.limit(2000);
     }
 
     const contacts = await contactsQuery;
@@ -893,7 +940,7 @@ const buildContactPhotoLookup = async (deviceIds: string[], targetDeviceId: stri
 export const getCallLogs = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, type, search, phoneNumber, page, limit } = req.query;
+    const { date, type, search, phoneNumber, page, limit, cursor, before } = req.query;
 
     let targetDeviceId = deviceId;
     if (mongoose.isValidObjectId(deviceId)) {
@@ -973,25 +1020,22 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    let logsQuery = CallLog.find(query).sort({ timestamp: -1 });
-    let total = 0;
-    let pageNum = 1;
-    let limitNum = 0;
-
-    if (page || limit) {
-      pageNum = Math.max(1, parseInt(page as string, 10) || 1);
-      limitNum = Math.min(500, Math.max(1, parseInt(limit as string, 10) || 100));
-      const skip = (pageNum - 1) * limitNum;
-      logsQuery = logsQuery.skip(skip).limit(limitNum);
-      total = await CallLog.countDocuments(query);
-    }
-
-    const [logs, recordings] = await Promise.all([
-      logsQuery,
+    const hasPageOrLimit = page !== undefined || limit !== undefined;
+    const [pageRes, recordings] = await Promise.all([
+      findWithCursorOrPage({
+        model: CallLog,
+        query,
+        sortField: 'timestamp',
+        cursorRaw: cursor || before,
+        pageRaw: page,
+        limitRaw: limit,
+        maxLimit: 200,
+        defaultLimit: hasPageOrLimit ? 50 : 200,
+        useReadReplica: false,
+      }),
       CallRecording.find({ deviceId: { $in: [deviceId, targetDeviceId] } }).sort({ timestamp: -1 }).limit(100),
     ]);
-
-    if (!total) total = logs.length;
+    const logs = pageRes.docs;
 
     const targetDev = await Device.findOne({ deviceId: { $in: [deviceId, targetDeviceId] } });
     const blockedPhoneList: string[] = (targetDev?.blockedPhoneNumbers || []).map((n: string) => {
@@ -1081,10 +1125,7 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
       success: true,
       logs: sanitizedLogs,
       recordings: formattedRecordings,
-      total,
-      page: pageNum,
-      totalPages: limitNum > 0 ? Math.ceil(total / limitNum) : 1,
-      hasMore: limitNum > 0 ? pageNum * limitNum < total : false,
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -2016,7 +2057,7 @@ export const getCallRecordingContacts = async (req: AuthRequest, res: Response) 
 export const getCallRecordings = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { page = 1, limit = 50, phoneNumber, date } = req.query;
+    const { page = 1, limit = 50, phoneNumber, date, cursor, before } = req.query;
 
     let targetDeviceId = deviceId;
     if (mongoose.isValidObjectId(deviceId)) {
@@ -2054,14 +2095,18 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const pageNum = Math.max(1, parseInt(page as string, 10) || 1);
-    const limitNum = Math.min(200, Math.max(1, parseInt(limit as string, 10) || 50));
-    const skip = (pageNum - 1) * limitNum;
-
-    const [recordings, total] = await Promise.all([
-      CallRecording.find(query).sort({ timestamp: -1 }).skip(skip).limit(limitNum),
-      CallRecording.countDocuments(query),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: CallRecording,
+      query,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limit,
+      maxLimit: 200,
+      defaultLimit: 50,
+      useReadReplica: false,
+    });
+    const recordings = pageRes.docs;
 
     const host = req.get('host') || 'localhost:5000';
     const baseUrl = `${req.protocol}://${host}`;
@@ -2084,10 +2129,7 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
     return res.json({
       success: true,
       recordings: formattedRecordings,
-      total,
-      page: pageNum,
-      totalPages: Math.ceil(total / limitNum),
-      hasMore: pageNum * limitNum < total,
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -3282,7 +3324,7 @@ export const getInstalledApps = async (req: AuthRequest, res: Response) => {
 export const getNotificationsForApp = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { packageName, date, page = 1, limit = 100 } = req.query;
+    const { packageName, date, page = 1, limit = 100, cursor, before } = req.query;
 
     if (!packageName) {
       return res.status(400).json({ success: false, message: 'packageName is required' });
@@ -3293,11 +3335,18 @@ export const getNotificationsForApp = async (req: AuthRequest, res: Response) =>
       query.date = String(date).trim();
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 300, 100);
-    const [items, total] = await Promise.all([
-      ChildNotification.find(query).sort({ timestamp: -1 }).skip(skip).limit(limitNum),
-      ChildNotification.countDocuments(query),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: ChildNotification,
+      query,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limit,
+      maxLimit: 200,
+      defaultLimit: 100,
+      useReadReplica: false,
+    });
+    const items = pageRes.docs;
 
     const decryptedItems = await Promise.all(
       items.map(async (doc: any) => {
@@ -3325,7 +3374,7 @@ export const getNotificationsForApp = async (req: AuthRequest, res: Response) =>
       success: true,
       notifications: decryptedItems,
       date: query.date || 'all',
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -3463,7 +3512,7 @@ export const markAllNotificationsRead = async (req: AuthRequest, res: Response) 
 export const getLocationHistory = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit = 1000 } = req.query;
+    const { date, page = 1, limit = 100, cursor, before } = req.query;
 
     let targetDeviceId = deviceId;
     if (mongoose.isValidObjectId(deviceId)) {
@@ -3491,14 +3540,18 @@ export const getLocationHistory = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 1000, 100);
-    const [logs, total] = await Promise.all([
-      LocationLog.find(query)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      LocationLog.countDocuments(query),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: LocationLog,
+      query,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limit,
+      maxLimit: 300,
+      defaultLimit: 100,
+      useReadReplica: false,
+    });
+    const logs = pageRes.docs;
 
     const decryptedLogs = logs.map((log) => {
       const obj = log.toObject();
@@ -3543,7 +3596,7 @@ export const getLocationHistory = async (req: AuthRequest, res: Response) => {
         movingCount,
         totalPoints: decryptedLogs.length,
       },
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -3679,19 +3732,29 @@ export const deleteLocationLogItem = async (req: AuthRequest, res: Response) => 
 export const getDrivingHistory = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit = 100 } = req.query;
+    const { date, page = 1, limit = 50, cursor, before } = req.query;
 
     const query: any = { deviceId };
     if (date) {
       query.date = date as string;
     }
 
-    const { pageNum, limitNum, skip } = parsePageParams(page, limit, 300, 100);
-    const [dev, dbTrips, total] = await Promise.all([
+    const [dev, pageRes] = await Promise.all([
       Device.findOne({ deviceId }).select('lastLocationSyncTime isOnline batteryLevel lastSeenAt'),
-      DrivingTrip.find(query).sort({ startTime: -1 }).skip(skip).limit(limitNum).lean(),
-      DrivingTrip.countDocuments(query),
+      findWithCursorOrPage({
+        model: DrivingTrip,
+        query,
+        sortField: 'startTime',
+        cursorRaw: cursor || before,
+        pageRaw: page,
+        limitRaw: limit,
+        maxLimit: 200,
+        defaultLimit: 50,
+        useReadReplica: false,
+        lean: true,
+      }),
     ]);
+    const dbTrips = pageRes.docs;
 
     const filteredTrips = (dbTrips || []).filter((dt) => (dt.distanceKm >= 0.05 || dt.durationSeconds >= 30));
 
@@ -3783,7 +3846,7 @@ export const getDrivingHistory = async (req: AuthRequest, res: Response) => {
       items: finalTrips,
       totalCount: finalTrips.length,
       lastSyncTime: dev?.lastLocationSyncTime,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -3985,7 +4048,7 @@ export const deleteMonitoredKeyword = async (req: AuthRequest, res: Response) =>
 export const getKeyboardHistory = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit = 100 } = req.query;
+    const { date, page = 1, limit = 100, cursor, before } = req.query;
 
     const query: any = { deviceId };
 
@@ -3996,15 +4059,21 @@ export const getKeyboardHistory = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const pageNum = Math.max(1, parseInt(page as string, 10) || 1);
-    const limitNum = Math.min(500, Math.max(1, parseInt(limit as string, 10) || 100));
-    const skip = (pageNum - 1) * limitNum;
-
-    const [logs, total, dev] = await Promise.all([
-      KeyboardLog.find(query).sort({ timestamp: -1 }).skip(skip).limit(limitNum),
-      KeyboardLog.countDocuments(query),
+    const [pageRes, dev] = await Promise.all([
+      findWithCursorOrPage({
+        model: KeyboardLog,
+        query,
+        sortField: 'timestamp',
+        cursorRaw: cursor || before,
+        pageRaw: page,
+        limitRaw: limit,
+        maxLimit: 200,
+        defaultLimit: 100,
+        useReadReplica: false,
+      }),
       Device.findOne({ deviceId }).select('lastKeyboardSyncTime isOnline batteryLevel lastSeenAt'),
     ]);
+    const logs = pageRes.docs;
 
     const formattedLogs = await Promise.all(
       logs.map(async (doc) => {
@@ -4025,7 +4094,7 @@ export const getKeyboardHistory = async (req: AuthRequest, res: Response) => {
       data: formattedLogs,
       logs: formattedLogs,
       items: formattedLogs,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
       lastSyncTime: dev?.lastKeyboardSyncTime,
       isOnline: isDeviceFresh(dev), lastSeen: dev?.lastSeenAt,
       batteryLevel: dev?.batteryLevel ?? 100,

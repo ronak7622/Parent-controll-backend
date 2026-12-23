@@ -120,5 +120,7 @@ OrderSchema.index(
   }
 );
 OrderSchema.index({ parentUserId: 1, paymentProvider: 1, paymentStatus: 1, createdAt: -1 });
+OrderSchema.index({ status: 1, createdAt: 1 });
+OrderSchema.index({ paymentProvider: 1, paymentStatus: 1, createdAt: 1 });
 
 export const Order = mongoose.model<IOrder>('Order', OrderSchema);

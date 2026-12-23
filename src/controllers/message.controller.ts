@@ -265,7 +265,7 @@ export const getConversations = async (req: AuthRequest, res: Response) => {
 export const getMessagesForConversation = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { address, date, category } = req.query;
+    const { address, date, category, limit } = req.query;
     if (!address) {
       return res.status(400).json({ success: false, message: 'address is required' });
     }
@@ -280,7 +280,10 @@ export const getMessagesForConversation = async (req: AuthRequest, res: Response
       query.category = String(category).trim();
     }
 
-    const messages = await getReadQuery(ChildMessage).find(query).sort({ timestamp: 1 });
+    const threadLimit = Math.min(2000, Math.max(1, parseInt(String(limit || '1000'), 10) || 1000));
+    // Fetch most recent threadLimit messages cleanly, then reverse to preserve chronological order.
+    const rawDesc = await getReadQuery(ChildMessage).find(query).sort({ timestamp: -1 }).limit(threadLimit);
+    const messages = rawDesc.reverse();
 
     // Deduplicate in case existing database records have duplicate messages from millisecond timestamp mismatches
     const uniqueMessages: typeof messages = [];

@@ -31,30 +31,60 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
     };
     req.user = decoded;
 
-    // Single active session enforcement across all platforms
+    // Single active session enforcement across all platforms (fail-closed via DB fallback if Redis misses)
     if (decoded.sessionId) {
+      let activeSessionId: string | null = null;
       try {
-        const activeSessionId = await cacheService.get(`user_session_${decoded.userId}`);
-        if (activeSessionId && activeSessionId !== decoded.sessionId) {
-          const isRevoked = activeSessionId === 'revoked';
-          return res.status(401).json({
+        activeSessionId = await cacheService.get<string>(`user_session_${decoded.userId}`);
+      } catch (_) {}
+
+      if (activeSessionId === null && decoded.userId) {
+        try {
+          const dbUser: any = await User.findById(decoded.userId).select('currentSessionId').lean();
+          if (!dbUser) {
+            await cacheService.set(`user_session_${decoded.userId}`, 'revoked', 86400);
+            return res.status(401).json({
+              success: false,
+              code: 'SESSION_REVOKED',
+              sessionRevoked: true,
+              isRevoked: true,
+              message: 'Your account is no longer active. Please sign in again.',
+            });
+          }
+          if (dbUser.currentSessionId) {
+            activeSessionId = String(dbUser.currentSessionId);
+            await cacheService.set(`user_session_${decoded.userId}`, activeSessionId, 86400);
+          }
+          await cacheService.set(`user_exists_${decoded.userId}`, '1', 300);
+        } catch (dbErr) {
+          console.error('[AUTH-SESSION-CHECK-ERR]', (dbErr as any)?.message);
+          return res.status(503).json({
             success: false,
-            code: 'SESSION_REVOKED',
-            sessionRevoked: true,
-            isRevoked,
-            message: isRevoked
-              ? 'Session has been logged out. Please sign in again.'
-              : 'Your account was signed in on another device or browser. You have been logged out.',
+            message: 'Authentication verification temporarily unavailable. Please retry.',
           });
         }
-      } catch (_) {}
+      }
+
+      if (activeSessionId && activeSessionId !== decoded.sessionId) {
+        const isRevoked = activeSessionId === 'revoked';
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REVOKED',
+          sessionRevoked: true,
+          isRevoked,
+          message: isRevoked
+            ? 'Session has been logged out. Please sign in again.'
+            : 'Your account was signed in on another device or browser. You have been logged out.',
+        });
+      }
     }
 
     // 10M-scale Redis-cached User existence check (5-min TTL -> 0 DB hits for active users)
     if (decoded.userId) {
+      let cachedExists: string | null = null;
       try {
         const existsKey = `user_exists_${decoded.userId}`;
-        const cachedExists = await cacheService.get(existsKey);
+        cachedExists = await cacheService.get<string>(existsKey);
         if (cachedExists === null) {
           const exists = await User.exists({ _id: decoded.userId });
           if (!exists) {
@@ -69,7 +99,13 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
           }
           await cacheService.set(existsKey, '1', 300);
         }
-      } catch (_) {}
+      } catch (existsErr) {
+        console.error('[AUTH-EXISTS-CHECK-ERR]', (existsErr as any)?.message);
+        return res.status(503).json({
+          success: false,
+          message: 'Authentication check temporarily unavailable. Please retry.',
+        });
+      }
     }
 
     next();

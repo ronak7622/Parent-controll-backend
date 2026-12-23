@@ -17,7 +17,7 @@ export const connectDatabase = async (): Promise<void> => {
     const maskedUri = targetUri.replace(/:([^@]+)@/, ':****@');
     console.log(`[DATABASE] Connecting to MongoDB (${maskedUri})...`);
     await mongoose.connect(targetUri, {
-      autoIndex: true,
+      autoIndex: config.env !== 'production',
       serverSelectionTimeoutMS: 5000,
       connectTimeoutMS: 5000,
       socketTimeoutMS: 45000,

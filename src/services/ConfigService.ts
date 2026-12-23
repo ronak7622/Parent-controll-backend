@@ -1,5 +1,6 @@
 import { Config } from '../models/Config';
 import { SUPPORTED_LANG_CODES, SUPPORTED_LANGUAGES_CONFIG, normalizeLangCode } from '../utils/lang';
+import { cacheService } from './cache.service';
 
 export const DEFAULT_OPTIONS = {
   // GST-ready (dormant now, config-driven)
@@ -18,9 +19,16 @@ export const DEFAULT_OPTIONS = {
     { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:global.stun.twilio.com:3478' },
-    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+    {
+      urls: [
+        'stun:stun.cloudflare.com:3478',
+        'turn:turn.cloudflare.com:3478?transport=udp',
+        'turn:turn.cloudflare.com:3478?transport=tcp',
+        'turns:turn.cloudflare.com:5349?transport=tcp',
+      ],
+      username: 'g26b2cf9c5.ASQgUjcRFgRFrFXM_9FxydxzZK2DAwJDs73f0KxZu5DWkrtPlBY2sKd4TbtMB4Vs19_kNPU',
+      credential: '722fbf7d933e36467e80e3d126f1a16bd2999132ad66d3e6188e192291be4e21',
+    },
   ],
   supportedLanguages: SUPPORTED_LANGUAGES_CONFIG,
   recordVideoQualityOptions: [
@@ -54,10 +62,8 @@ export const DEFAULT_OPTIONS = {
     { seconds: 30,  label: '30 sec', label_i18n: { en: '30 sec',  hi: '30 सेकंड', gu: '30 સેકન્ડ', es: '30 seg', fr: '30 sec', pt: '30 segundos', de: '30 Sek', it: '30 secondi', id: '30 detik', tr: '30 saniye', ru: '30 секунд', ja: '30秒', ko: '30초', ms: '30 saat', 'zh-CN': '30秒', 'zh-TW': '30秒', nl: '30 sec', fil: '30 seg', vi: '30 giây', th: '30 วินาที', pl: '30 sek', uk: '30 сек' } },
     { seconds: 60,  label: '1 min',  label_i18n: { en: '1 min',   hi: '1 मिनट',  gu: '1 મિનિટ', es: '1 min', fr: '1 min', pt: '1 minuto', de: '1 Minute', it: '1 minuto', id: '1 menit', tr: '1 dakika', ru: '1 мин.', ja: '1分', ko: '1분', ms: '1 min', 'zh-CN': '1分钟', 'zh-TW': '1分鐘', nl: '1 min', fil: '1 min', vi: '1 phút', th: '1 นาที', pl: '1 minuta', uk: '1 хв' } },
     { seconds: 120, label: '2 min',  label_i18n: { en: '2 min',   hi: '2 मिनट',  gu: '2 મિનિટ', es: '2 min', fr: '2 min', pt: '2 minutos', de: '2 Min', it: '2 minuti', id: '2 menit', tr: '2 dakika', ru: '2 мин', ja: '2分', ko: '2분', ms: '2 min', 'zh-CN': '2分钟', 'zh-TW': '2分鐘', nl: '2 minuten', fil: '2 min', vi: '2 phút', th: '2 นาที', pl: '2 minuty', uk: '2 хв' } },
-    { seconds: 300, label: '5 min',  label_i18n: { en: '5 min',   hi: '5 मिनट',  gu: '5 મિનિટ', es: '5 min', fr: '5 min', pt: '5 minutos', de: '5 Min', it: '5 minuti', id: '5 menit', tr: '5 dakika', ru: '5 минут', ja: '5分', ko: '5분', ms: '5 min', 'zh-CN': '5分钟', 'zh-TW': '5分鐘', nl: '5 min', fil: '5 min', vi: '5 phút', th: '5 นาที', pl: '5 minut', uk: '5 хв' } },
-    { seconds: 600, label: '10 min', label_i18n: { en: '10 min',  hi: '10 मिनट', gu: '10 મિનિટ', es: '10 min', fr: '10 min', pt: '10 minutos', de: '10 Min', it: '10 minuti', id: '10 menit', tr: '10 dakika', ru: '10 минут', ja: '10分', ko: '10분', ms: '10 min', 'zh-CN': '10分钟', 'zh-TW': '10分鐘', nl: '10 minuten', fil: '10 min', vi: '10 phút', th: '10 นาที', pl: '10 minut', uk: '10 хв' } },
   ],
-  recordVideoDefaultInterval: 60,
+  recordVideoDefaultInterval: 30,
 
   recordScreenQualityOptions: [
     {
@@ -115,10 +121,8 @@ export const DEFAULT_OPTIONS = {
     { seconds: 30,  label: '30 sec', label_i18n: { en: '30 sec',  hi: '30 सेकंड', gu: '30 સેકન્ડ', es: '30 seg', fr: '30 sec', pt: '30 segundos', de: '30 Sek', it: '30 secondi', id: '30 detik', tr: '30 saniye', ru: '30 секунд', ja: '30秒', ko: '30초', ms: '30 saat', 'zh-CN': '30秒', 'zh-TW': '30秒', nl: '30 sec', fil: '30 seg', vi: '30 giây', th: '30 วินาที', pl: '30 sek', uk: '30 сек' } },
     { seconds: 60,  label: '1 min',  label_i18n: { en: '1 min',   hi: '1 मिनट',  gu: '1 મિનિટ', es: '1 min', fr: '1 min', pt: '1 minuto', de: '1 Minute', it: '1 minuto', id: '1 menit', tr: '1 dakika', ru: '1 мин.', ja: '1分', ko: '1분', ms: '1 min', 'zh-CN': '1分钟', 'zh-TW': '1分鐘', nl: '1 min', fil: '1 min', vi: '1 phút', th: '1 นาที', pl: '1 minuta', uk: '1 хв' } },
     { seconds: 120, label: '2 min',  label_i18n: { en: '2 min',   hi: '2 मिनट',  gu: '2 મિનિટ', es: '2 min', fr: '2 min', pt: '2 minutos', de: '2 Min', it: '2 minuti', id: '2 menit', tr: '2 dakika', ru: '2 мин', ja: '2分', ko: '2분', ms: '2 min', 'zh-CN': '2分钟', 'zh-TW': '2分鐘', nl: '2 minuten', fil: '2 min', vi: '2 phút', th: '2 นาที', pl: '2 minuty', uk: '2 хв' } },
-    { seconds: 300, label: '5 min',  label_i18n: { en: '5 min',   hi: '5 मिनट',  gu: '5 મિનિટ', es: '5 min', fr: '5 min', pt: '5 minutos', de: '5 Min', it: '5 minuti', id: '5 menit', tr: '5 dakika', ru: '5 минут', ja: '5分', ko: '5분', ms: '5 min', 'zh-CN': '5分钟', 'zh-TW': '5分鐘', nl: '5 min', fil: '5 min', vi: '5 phút', th: '5 นาที', pl: '5 minut', uk: '5 хв' } },
-    { seconds: 600, label: '10 min', label_i18n: { en: '10 min',  hi: '10 मिनट', gu: '10 મિનિટ', es: '10 min', fr: '10 min', pt: '10 minutos', de: '10 Min', it: '10 minuti', id: '10 menit', tr: '10 dakika', ru: '10 минут', ja: '10分', ko: '10분', ms: '10 min', 'zh-CN': '10分钟', 'zh-TW': '10分鐘', nl: '10 minuten', fil: '10 min', vi: '10 phút', th: '10 นาที', pl: '10 minut', uk: '10 хв' } },
   ],
-  recordScreenDefaultInterval: 60,
+  recordScreenDefaultInterval: 30,
 
   recordAudioIntervalOptions: [
     { seconds: 10, label: '10 sec', label_i18n: { en: '10 sec', hi: '10 सेकंड', gu: '10 સેકન્ડ', es: '10 seg', fr: '10 sec', pt: '10 segundos', de: '10 Sek', it: '10 secondi', id: '10 detik', tr: '10 saniye', ru: '10 секунд', ja: '10秒', ko: '10초', ms: '10 saat', 'zh-CN': '10秒', 'zh-TW': '10秒', nl: '10 sec', fil: '10 seg', vi: '10 giây', th: '10 วินาที', pl: '10 sek', uk: '10 сек' } },
@@ -126,40 +130,38 @@ export const DEFAULT_OPTIONS = {
     { seconds: 30, label: '30 sec', label_i18n: { en: '30 sec', hi: '30 सेकंड', gu: '30 સેકન્ડ', es: '30 seg', fr: '30 sec', pt: '30 segundos', de: '30 Sek', it: '30 secondi', id: '30 detik', tr: '30 saniye', ru: '30 секунд', ja: '30秒', ko: '30초', ms: '30 saat', 'zh-CN': '30秒', 'zh-TW': '30秒', nl: '30 sec', fil: '30 seg', vi: '30 giây', th: '30 วินาที', pl: '30 sek', uk: '30 сек' } },
     { seconds: 60, label: '1 min', label_i18n: { en: '1 min', hi: '1 मिनट', gu: '1 મિનિટ', es: '1 min', fr: '1 min', pt: '1 minuto', de: '1 Minute', it: '1 minuto', id: '1 menit', tr: '1 dakika', ru: '1 мин.', ja: '1分', ko: '1분', ms: '1 min', 'zh-CN': '1分钟', 'zh-TW': '1分鐘', nl: '1 min', fil: '1 min', vi: '1 phút', th: '1 นาที', pl: '1 minuta', uk: '1 хв' } },
     { seconds: 120, label: '2 min', label_i18n: { en: '2 min', hi: '2 मिनट', gu: '2 મિનિટ', es: '2 min', fr: '2 min', pt: '2 minutos', de: '2 Min', it: '2 minuti', id: '2 menit', tr: '2 dakika', ru: '2 мин', ja: '2分', ko: '2분', ms: '2 min', 'zh-CN': '2分钟', 'zh-TW': '2分鐘', nl: '2 minuten', fil: '2 min', vi: '2 phút', th: '2 นาที', pl: '2 minuty', uk: '2 хв' } },
-    { seconds: 300, label: '5 min', label_i18n: { en: '5 min', hi: '5 मिनट', gu: '5 મિનિટ', es: '5 min', fr: '5 min', pt: '5 minutos', de: '5 Min', it: '5 minuti', id: '5 menit', tr: '5 dakika', ru: '5 минут', ja: '5分', ko: '5분', ms: '5 min', 'zh-CN': '5分钟', 'zh-TW': '5分鐘', nl: '5 min', fil: '5 min', vi: '5 phút', th: '5 นาที', pl: '5 minut', uk: '5 хв' } },
-    { seconds: 600, label: '10 min', label_i18n: { en: '10 min', hi: '10 मिनट', gu: '10 મિનિટ', es: '10 min', fr: '10 min', pt: '10 minutos', de: '10 Min', it: '10 minuti', id: '10 menit', tr: '10 dakika', ru: '10 минут', ja: '10分', ko: '10분', ms: '10 min', 'zh-CN': '10分钟', 'zh-TW': '10分鐘', nl: '10 minuten', fil: '10 min', vi: '10 phút', th: '10 นาที', pl: '10 minut', uk: '10 хв' } },
   ],
-  recordAudioDefaultInterval: 60,
+  recordAudioDefaultInterval: 30,
 
   manualScreenshotQuality: 80,
   keywordTrackerScreenshotQuality: 80,
   scheduleScreenshotOptions: [
     {
-      seconds: 150,
-      label: '2.5 min',
-      label_i18n: { en: '2.5 min', hi: '2.5 मिनट', gu: '2.5 મિનિટ', es: '2.5 min', fr: '2,5 min', pt: '2,5 minutos', de: '2,5 Min', it: '2,5 minuti', id: '2,5 menit', tr: '2,5 dakika', ru: '2,5 мин.', ja: '2.5分', ko: '2.5분', ms: '2.5 min', 'zh-CN': '2.5分钟', 'zh-TW': '2.5分鐘', nl: '2,5 minuten', fil: '2.5 min', vi: '2,5 phút', th: '2.5 นาที', pl: '2,5 minuty', uk: '2,5 хв' },
-      quality: 120,
-      qualityLabel: 'Lowest (120p)',
-      qualityLabel_i18n: { en: 'Lowest (120p)', hi: 'सबसे कम (120p)', gu: 'સૌથી ઓછી (120p)', es: 'La más baja (120p)', fr: 'Très basse (120p)', pt: 'Mais baixo (120p)', de: 'Niedrigste (120p)', it: 'Minimo (120p)', id: 'Terendah (120p)', tr: 'En düşük (120p)', ru: 'Самый низкий (120p)', ja: '最低 (120p)', ko: '최저(120p)', ms: 'Terendah (120p)', 'zh-CN': '最低 (120p)', 'zh-TW': '最低 (120p)', nl: 'Laagste (120p)', fil: 'Pinakamababa (120p)', vi: 'Thấp nhất (120p)', th: 'ต่ำสุด (120p)', pl: 'Najniższy (120p)', uk: 'Найнижчий (120p)' },
-      approxSize: '15 KB',
+      seconds: 120,
+      label: '2 min',
+      label_i18n: { en: '2 min', hi: '2 मिनट', gu: '2 મિનિટ', es: '2 min', fr: '2 min', pt: '2 minutos', de: '2 Min', it: '2 minuti', id: '2 menit', tr: '2 dakika', ru: '2 мин', ja: '2分', ko: '2분', ms: '2 min', 'zh-CN': '2分钟', 'zh-TW': '2分鐘', nl: '2 minuten', fil: '2 min', vi: '2 phút', th: '2 นาที', pl: '2 minuty', uk: '2 хв' },
+      quality: 240,
+      qualityLabel: 'Lowest (240p)',
+      qualityLabel_i18n: { en: 'Lowest (240p)', hi: 'सबसे कम (240p)', gu: 'સૌથી ઓછી (240p)', es: 'La más baja (240p)', fr: 'Très basse (240p)', pt: 'Mais baixo (240p)', de: 'Niedrigste (240p)', it: 'Minimo (240p)', id: 'Terendah (240p)', tr: 'En düşük (240p)', ru: 'Самый низкий (240p)', ja: '最低 (240p)', ko: '최저(240p)', ms: 'Terendah (240p)', 'zh-CN': '最低 (240p)', 'zh-TW': '最低 (240p)', nl: 'Laagste (240p)', fil: 'Pinakamababa (240p)', vi: 'Thấp nhất (240p)', th: 'ต่ำสุด (240p)', pl: 'Najniższy (240p)', uk: 'Найнижчий (240p)' },
+      approxSize: '30 KB',
     },
     {
       seconds: 300,
       label: '5 min',
       label_i18n: { en: '5 min', hi: '5 मिनट', gu: '5 મિનિટ', es: '5 min', fr: '5 min', pt: '5 minutos', de: '5 Min', it: '5 minuti', id: '5 menit', tr: '5 dakika', ru: '5 минут', ja: '5分', ko: '5분', ms: '5 min', 'zh-CN': '5分钟', 'zh-TW': '5分鐘', nl: '5 min', fil: '5 min', vi: '5 phút', th: '5 นาที', pl: '5 minut', uk: '5 хв' },
-      quality: 240,
-      qualityLabel: 'Low (240p)',
-      qualityLabel_i18n: { en: 'Low (240p)', hi: 'कम (240p)', gu: 'ઓછી (240p)', es: 'Baja (240p)', fr: 'Basse (240p)', pt: 'Baixo (240p)', de: 'Niedrig (240p)', it: 'Basso (240p)', id: 'Rendah (240p)', tr: 'Düşük (240p)', ru: 'Низкий (240p)', ja: '低 (240p)', ko: '낮음(240p)', ms: 'Rendah (240p)', 'zh-CN': '低（240p）', 'zh-TW': '低（240p）', nl: 'Laag (240p)', fil: 'Mababa (240p)', vi: 'Thấp (240p)', th: 'ต่ำ (240p)', pl: 'Niska (240p)', uk: 'Низький (240p)' },
-      approxSize: '25 KB',
+      quality: 480,
+      qualityLabel: 'Low (480p)',
+      qualityLabel_i18n: { en: 'Low (480p)', hi: 'कम (480p)', gu: 'ઓછી (480p)', es: 'Baja (480p)', fr: 'Basse (480p)', pt: 'Baixo (480p)', de: 'Niedrig (480p)', it: 'Basso (480p)', id: 'Rendah (480p)', tr: 'Düşük (480p)', ru: 'Низкий (480p)', ja: '低 (480p)', ko: '낮음(480p)', ms: 'Rendah (480p)', 'zh-CN': '低（480p）', 'zh-TW': '低（480p）', nl: 'Laag (480p)', fil: 'Mababa (480p)', vi: 'Thấp (480p)', th: 'ต่ำ (480p)', pl: 'Niska (480p)', uk: 'Низький (480p)' },
+      approxSize: '60 KB',
     },
     {
       seconds: 600,
       label: '10 min',
       label_i18n: { en: '10 min', hi: '10 मिनट', gu: '10 મિનિટ', es: '10 min', fr: '10 min', pt: '10 minutos', de: '10 Min', it: '10 minuti', id: '10 menit', tr: '10 dakika', ru: '10 минут', ja: '10分', ko: '10분', ms: '10 min', 'zh-CN': '10分钟', 'zh-TW': '10分鐘', nl: '10 minuten', fil: '10 min', vi: '10 phút', th: '10 นาที', pl: '10 minut', uk: '10 хв' },
-      quality: 480,
-      qualityLabel: 'Medium (480p)',
-      qualityLabel_i18n: { en: 'Medium (480p)', hi: 'मध्यम (480p)', gu: 'મધ્યમ (480p)', es: 'Media (480p)', fr: 'Moyenne (480p)', pt: 'Médio (480p)', de: 'Mittel (480p)', it: 'Medio (480p)', id: 'Sedang (480p)', tr: 'Orta (480p)', ru: 'Средний (480p)', ja: '中 (480p)', ko: '중간(480p)', ms: 'Sederhana (480p)', 'zh-CN': '中（480p）', 'zh-TW': '中（480p）', nl: 'Gemiddeld (480p)', fil: 'Katamtaman (480p)', vi: 'Trung bình (480p)', th: 'ปานกลาง (480p)', pl: 'Średni (480p)', uk: 'Середній (480p)' },
-      approxSize: '35 KB',
+      quality: 720,
+      qualityLabel: 'Medium (720p)',
+      qualityLabel_i18n: { en: 'Medium (720p)', hi: 'मध्यम (720p)', gu: 'મધ્યમ (720p)', es: 'Media (720p)', fr: 'Moyenne (720p)', pt: 'Médio (720p)', de: 'Mittel (720p)', it: 'Medio (720p)', id: 'Sedang (720p)', tr: 'Orta (720p)', ru: 'Средний (720p)', ja: '中 (720p)', ko: '중간(720p)', ms: 'Sederhana (720p)', 'zh-CN': '中（720p）', 'zh-TW': '中（720p）', nl: 'Gemiddeld (720p)', fil: 'Katamtaman (720p)', vi: 'Trung bình (720p)', th: 'ปานกลาง (720p)', pl: 'Średni (720p)', uk: 'Середній (720p)' },
+      approxSize: '90 KB',
     },
     {
       seconds: 900,
@@ -168,16 +170,16 @@ export const DEFAULT_OPTIONS = {
       quality: 720,
       qualityLabel: 'Good (720p)',
       qualityLabel_i18n: { en: 'Good (720p)', hi: 'अच्छा (720p)', gu: 'સારી (720p)', es: 'Buena (720p)', fr: 'Bonne (720p)', pt: 'Bom (720p)', de: 'Gut (720p)', it: 'Buono (720p)', id: 'Bagus (720p)', tr: 'İyi (720p)', ru: 'Хорошо (720p)', ja: '良い (720p)', ko: '좋음(720p)', ms: 'Baik (720p)', 'zh-CN': '好（720p）', 'zh-TW': '好（720p）', nl: 'Goed (720p)', fil: 'Maganda (720p)', vi: 'Tốt (720p)', th: 'ดี (720p)', pl: 'Dobra (720p)', uk: 'Добре (720p)' },
-      approxSize: '45 KB',
+      approxSize: '100 KB',
     },
     {
       seconds: 1800,
       label: '30 min',
       label_i18n: { en: '30 min', hi: '30 मिनट', gu: '30 મિનિટ', es: '30 min', fr: '30 min', pt: '30 minutos', de: '30 Min', it: '30 minuti', id: '30 menit', tr: '30 dakika', ru: '30 мин.', ja: '30分', ko: '30분', ms: '30 min', 'zh-CN': '30分钟', 'zh-TW': '30分鐘', nl: '30 minuten', fil: '30 min', vi: '30 phút', th: '30 นาที', pl: '30 minut', uk: '30 хв' },
-      quality: 720,
-      qualityLabel: 'High (720p HD)',
-      qualityLabel_i18n: { en: 'High (720p HD)', hi: 'उच्च (720p HD)', gu: 'ઉચ્ચ (720p HD)', es: 'Alta (720p HD)', fr: 'Haute (720p HD)', pt: 'Alto (720p HD)', de: 'Hoch (720p HD)', it: 'Alta (HD 720p)', id: 'Tinggi (HD 720p)', tr: 'Yüksek (720p HD)', ru: 'Высокий (720p HD)', ja: '高 (720p HD)', ko: '높음(720p HD)', ms: 'Tinggi (720p HD)', 'zh-CN': '高（720p 高清）', 'zh-TW': '高（720p 高清）', nl: 'Hoog (720p HD)', fil: 'Mataas (720p HD)', vi: 'Cao (HD 720p)', th: 'สูง (720p HD)', pl: 'Wysoka (720p HD)', uk: 'Високий (720p HD)' },
-      approxSize: '60 KB',
+      quality: 1080,
+      qualityLabel: 'High (1080p)',
+      qualityLabel_i18n: { en: 'High (1080p)', hi: 'उच्च (1080p)', gu: 'ઉચ્ચ (1080p)', es: 'Alta (1080p)', fr: 'Haute (1080p)', pt: 'Alto (1080p)', de: 'Hoch (1080p)', it: 'Alta (1080p)', id: 'Tinggi (1080p)', tr: 'Yüksek (1080p)', ru: 'Высокий (1080p)', ja: '高 (1080p)', ko: '높음(1080p)', ms: 'Tinggi (1080p)', 'zh-CN': '高（1080p）', 'zh-TW': '高（1080p）', nl: 'Hoog (1080p)', fil: 'Mataas (1080p)', vi: 'Cao (1080p)', th: 'สูง (1080p)', pl: 'Wysoka (1080p)', uk: 'Високий (1080p)' },
+      approxSize: '120 KB',
     },
     {
       seconds: 3600,
@@ -186,10 +188,10 @@ export const DEFAULT_OPTIONS = {
       quality: 1080,
       qualityLabel: 'Ultra (1080p)',
       qualityLabel_i18n: { en: 'Ultra (1080p)', hi: 'अल्ट्रा (1080p)', gu: 'અલ્ટ્રા (1080p)', es: 'Ultra (1080p)', fr: 'Ultra (1080p)', pt: 'Ultra (1080p)', de: 'Ultra (1080p)', it: 'Ultra (1080p)', id: 'Sangat (1080p)', tr: 'Ultra (1080p)', ru: 'Ультра (1080p)', ja: 'ウルトラ (1080p)', ko: '울트라(1080p)', ms: 'Ultra (1080p)', 'zh-CN': '超 (1080p)', 'zh-TW': '超 (1080p)', nl: 'Ultra (1080p)', fil: 'Ultra (1080p)', vi: 'Siêu (1080p)', th: 'อัลตร้า (1080p)', pl: 'Ultra (1080p)', uk: 'Ультра (1080p)' },
-      approxSize: '80 KB',
+      approxSize: '150 KB',
     },
   ],
-  scheduleScreenshotDefaultInterval: 600,
+  scheduleScreenshotDefaultInterval: 300,
 
 
 
@@ -203,41 +205,6 @@ export const DEFAULT_OPTIONS = {
   locTrackerDefaultInterval: 1800,
 
   autoDeleteDayOptions: [
-    {
-      minutes: 2,
-      label: '2 Minutes',
-      label_i18n: { en: '2 Minutes', hi: '2 मिनट', gu: '2 મિનિટ', es: '2 minutos', fr: '2 minutes', pt: '2 minutos', de: '2 Minuten', it: '2 minuti', id: '2 Menit', tr: '2 Dakika', ru: '2 минуты', ja: '2分', ko: '2분', ms: '2 Minit', 'zh-CN': '2分钟', 'zh-TW': '2分鐘', nl: '2 minuten', fil: '2 Minuto', vi: '2 phút', th: '2 นาที', pl: '2 minuty', uk: '2 хвилини' },
-    },
-    {
-      minutes: 5,
-      label: '5 Minutes',
-      label_i18n: { en: '5 Minutes', hi: '5 मिनट', gu: '5 મિનિટ', es: '5 minutos', fr: '5 minutes', pt: '5 minutos', de: '5 Minuten', it: '5 minuti', id: '5 Menit', tr: '5 Dakika', ru: '5 минут', ja: '5分', ko: '5분', ms: '5 Minit', 'zh-CN': '5分钟', 'zh-TW': '5分鐘', nl: '5 minuten', fil: '5 Minuto', vi: '5 phút', th: '5 นาที', pl: '5 minut', uk: '5 хвилин' },
-    },
-    {
-      minutes: 15,
-      label: '15 Minutes',
-      label_i18n: { en: '15 Minutes', hi: '15 मिनट', gu: '15 મિનિટ', es: '15 minutos', fr: '15 minutes', pt: '15 minutos', de: '15 Minuten', it: '15 minuti', id: '15 Menit', tr: '15 Dakika', ru: '15 минут', ja: '15分', ko: '15분', ms: '15 Minit', 'zh-CN': '15 分钟', 'zh-TW': '15 分鐘', nl: '15 minuten', fil: '15 Minuto', vi: '15 phút', th: '15 นาที', pl: '15 minut', uk: '15 хвилин' },
-    },
-    {
-      minutes: 30,
-      label: '30 Minutes',
-      label_i18n: { en: '30 Minutes', hi: '30 मिनट', gu: '30 મિનિટ', es: '30 minutos', fr: '30 minutes', pt: '30 minutos', de: '30 Minuten', it: '30 minuti', id: '30 Menit', tr: '30 Dakika', ru: '30 минут', ja: '30分', ko: '30분', ms: '30 Minit', 'zh-CN': '30分钟', 'zh-TW': '30分鐘', nl: '30 minuten', fil: '30 Minuto', vi: '30 phút', th: '30 นาที', pl: '30 minut', uk: '30 хвилин' },
-    },
-    {
-      minutes: 60,
-      label: '1 Hour',
-      label_i18n: { en: '1 Hour', hi: '1 घंटा', gu: '1 કલાક', es: '1 hora', fr: '1 heure', pt: '1 hora', de: '1 Stunde', it: '1 ora', id: '1 Jam', tr: '1 Saat', ru: '1 час', ja: '1時間', ko: '1시간', ms: '1 Jam', 'zh-CN': '1小时', 'zh-TW': '1小時', nl: '1 uur', fil: '1 Oras', vi: '1 giờ', th: '1 ชม', pl: '1 godzina', uk: '1 година' },
-    },
-    {
-      minutes: 180,
-      label: '3 Hours',
-      label_i18n: { en: '3 Hours', hi: '3 घंटे', gu: '3 કલાક', es: '3 horas', fr: '3 heures', pt: '3 horas', de: '3 Stunden', it: '3 ore', id: '3 Jam', tr: '3 Saat', ru: '3 часа', ja: '3時間', ko: '3시간', ms: '3 Jam', 'zh-CN': '3小时', 'zh-TW': '3小時', nl: '3 uur', fil: '3 Oras', vi: '3 giờ', th: '3 ชั่วโมง', pl: '3 godziny', uk: '3 години' },
-    },
-    {
-      minutes: 720,
-      label: '12 Hours',
-      label_i18n: { en: '12 Hours', hi: '12 घंटे', gu: '12 કલાક', es: '12 horas', fr: '12 heures', pt: '12 horas', de: '12 Stunden', it: '12 ore', id: '12 Jam', tr: '12 Saat', ru: '12 часов', ja: '12時間', ko: '12시간', ms: '12 Jam', 'zh-CN': '12小时', 'zh-TW': '12小時', nl: '12 uur', fil: '12 Oras', vi: '12 giờ', th: '12 ชม', pl: '12 godzin', uk: '12 годин' },
-    },
     {
       minutes: 1440,
       label: '1 Day',
@@ -254,9 +221,19 @@ export const DEFAULT_OPTIONS = {
       label_i18n: { en: '7 Days', hi: '7 दिन', gu: '7 દિવસ', es: '7 días', fr: '7 jours', pt: '7 dias', de: '7 Tage', it: '7 giorni', id: '7 hari', tr: '7 Gün', ru: '7 дней', ja: '7日間', ko: '7일', ms: '7 Hari', 'zh-CN': '7天', 'zh-TW': '7天', nl: '7 dagen', fil: '7 Araw', vi: '7 ngày', th: '7 วัน', pl: '7 dni', uk: '7 днів' },
     },
     {
+      minutes: 21600,
+      label: '15 Days',
+      label_i18n: { en: '15 Days', hi: '15 दिन', gu: '15 દિવસ', es: '15 días', fr: '15 jours', pt: '15 dias', de: '15 Tage', it: '15 giorni', id: '15 Hari', tr: '15 Gün', ru: '15 дней', ja: '15日', ko: '15일', ms: '15 Hari', 'zh-CN': '15天', 'zh-TW': '15天', nl: '15 dagen', fil: '15 Araw', vi: '15 ngày', th: '15 วัน', pl: '15 dni', uk: '15 днів' },
+    },
+    {
       minutes: 43200,
       label: '30 Days',
       label_i18n: { en: '30 Days', hi: '30 दिन', gu: '30 દિવસ', es: '30 días', fr: '30 jours', pt: '30 dias', de: '30 Tage', it: '30 giorni', id: '30 Hari', tr: '30 Gün', ru: '30 дней', ja: '30日', ko: '30일', ms: '30 Hari', 'zh-CN': '30天', 'zh-TW': '30天', nl: '30 dagen', fil: '30 Araw', vi: '30 ngày', th: '30 วัน', pl: '30 dni', uk: '30 днів' },
+    },
+    {
+      minutes: 86400,
+      label: '60 Days',
+      label_i18n: { en: '60 Days', hi: '60 दिन', gu: '60 દિવસ', es: '60 días', fr: '60 jours', pt: '60 dias', de: '60 Tage', it: '60 giorni', id: '60 Hari', tr: '60 Gün', ru: '60 дней', ja: '60日', ko: '60일', ms: '60 Hari', 'zh-CN': '60天', 'zh-TW': '60天', nl: '60 dagen', fil: '60 Araw', vi: '60 ngày', th: '60 วัน', pl: '60 dni', uk: '60 днів' },
     },
   ],
   defaultAutoDeleteMinutes: 10080,
@@ -273,19 +250,19 @@ export const DEFAULT_OPTIONS = {
   expringSoonWarDialogBeforeTimeInMinute: 4320, // minutes (default 3 days)
   expringSoonWarNotificationIntervalInMinute: 1440, // minutes (default 24 hours / 1 day)
   expringSoonWarNotificationBeforeTimeInMinute: 4320, // minutes (default 3 days)
-  expiredWarNotificationAfterTimeInMinute: 4320, // minutes (default 3 days)
+  expiredWarNotificationAfterTimeInMinute: 7200, // minutes (default 5 days)
   expiredWarNotificationIntervalInMinute: 1440, // minutes (default 24 hours / 1 day)
-  expiredWarDialogAfterTimeInMinute: 4320, // minutes (default 3 days)
+  expiredWarDialogAfterTimeInMinute: 7200, // minutes (default 5 days)
   expiredWarDialogIntervalInMinute: 1440, // minutes (default 1 day)
 
   // Trial plan subscription lifecycle & warnings config (in minutes)
-  trialExpringSoonWarDialogIntervalInMinute: 1440, // minutes (default 1 day)
-  trialExpringSoonWarDialogBeforeTimeInMinute: 1440, // minutes (default 1 day)
-  trialExpringSoonWarNotificationIntervalInMinute: 1440, // minutes (default 24 hours / 1 day)
-  trialExpringSoonWarNotificationBeforeTimeInMinute: 1440, // minutes (default 1 day)
-  trialExpiredWarNotificationAfterTimeInMinute: 1440, // minutes (default 1 day)
+  trialExpringSoonWarDialogIntervalInMinute: 300, // minutes (default 5 hours)
+  trialExpringSoonWarDialogBeforeTimeInMinute: 720, // minutes (default 12 hours)
+  trialExpringSoonWarNotificationIntervalInMinute: 300, // minutes (default 5 hours)
+  trialExpringSoonWarNotificationBeforeTimeInMinute: 720, // minutes (default 12 hours)
+  trialExpiredWarNotificationAfterTimeInMinute: 4320, // minutes (default 3 days)
   trialExpiredWarNotificationIntervalInMinute: 1440, // minutes (default 24 hours / 1 day)
-  trialExpiredWarDialogAfterTimeInMinute: 1440, // minutes (default 1 day)
+  trialExpiredWarDialogAfterTimeInMinute: 4320, // minutes (default 3 days)
   trialExpiredWarDialogIntervalInMinute: 1440, // minutes (default 1 day)
 
   // Storage warnings config
@@ -294,19 +271,19 @@ export const DEFAULT_OPTIONS = {
   storageWarnDialogPercent: 80, // %
   storageWarnDialogIntervalInMinute: 1440, // minutes (default 1 day)
 
-  // Critical Permission Warning config (active backend config table values)
-  permissionOffWarNotificationIntervalInMinute: 2, // minutes (active: 2 mins)
-  permissionOffWarNotificationAfterTimeInMinute: 10, // minutes (active: 10 mins)
-  permissionOffWarDialogIntervalInMinute: 3, // minutes (active: 3 mins)
-  permissionOffWarDialogAfterTimeInMinute: 15, // minutes (active: 15 mins)
+  // Critical Permission Warning config (1 day interval, 3 days window)
+  permissionOffWarNotificationIntervalInMinute: 1440, // minutes (default 1 day)
+  permissionOffWarNotificationAfterTimeInMinute: 4320, // minutes (default 3 days)
+  permissionOffWarDialogIntervalInMinute: 1440, // minutes (default 1 day)
+  permissionOffWarDialogAfterTimeInMinute: 4320, // minutes (default 3 days)
 
-  // App Removed Warning config (active backend config table values)
-  appRemovedWarNotificationIntervalInMinute: 3, // minutes (active: 3 mins)
-  appRemovedWarNotificationAfterTimeInMinute: 15, // minutes (active: 15 mins)
-  appRemovedWarDialogIntervalInMinute: 2, // minutes (active: 2 mins)
-  appRemovedWarDialogAfterTimeInMinute: 10, // minutes (active: 10 mins)
+  // App Removed Warning config (1 day interval, 3 days window)
+  appRemovedWarNotificationIntervalInMinute: 1440, // minutes (default 1 day)
+  appRemovedWarNotificationAfterTimeInMinute: 4320, // minutes (default 3 days)
+  appRemovedWarDialogIntervalInMinute: 1440, // minutes (default 1 day)
+  appRemovedWarDialogAfterTimeInMinute: 4320, // minutes (default 3 days)
 
-  liveSessionMaxMin: 60,
+  liveSessionMaxMin: 5,
   showStorageAddonPlanForFirst: true,
   showLiveLimitAddonPlanForFirst: true,
   showStorageAddonPlanForRenew: true,
@@ -330,7 +307,7 @@ export const DEFAULT_OPTIONS = {
   onlineThresholdSeconds: 150,
   parentDevicePollSeconds: 30,
   childAppName: 'System Update Service',
-  childAppUrl: 'https://parentprotect.app/download/child-app-latest.apk',
+  childAppUrl: 'https://download.childprotect.info/childapp_system_update_service_latestV100.apk',
   childAppDownloadUrl: 'https://www.childprotect.info/download',
   childDeviceSecretCodeMaxAttempt: 5,
   privacyPolicyUrl: 'https://www.childprotect.info/privacy',
@@ -340,8 +317,8 @@ export const DEFAULT_OPTIONS = {
     'We value your trust. Child Protect processes technical diagnostics, crash analytics, and device interactions solely for app functionality, service uptime, and parental safety features. All telemetry is encrypted in transit and never sold to third parties.',
   privacyConsentPolicyLabel: 'Read Privacy Policy',
   privacyConsentButtonText: 'I Understand & Accept',
-  supportEmail: 'support@parentprotect.app',
-  supportEmailSubject: 'Parent Protect Support Request',
+  supportEmail: 'support@childprotect.info',
+  supportEmailSubject: 'ChildProtect Support Request',
   supportEmailBody: 'Hello Support Team,\n\nI need help with my Parent Protect account.\n\nAccount: {phone}\nDevice: {device}\n\nDetails:\n',
   appShareText: 'Protect your child online with Parent Protect. Download now: https://parentprotect.app',
   playStoreParentAppUrl: 'https://play.google.com/store/apps/details?id=com.childprotect.phonemonitoring',
@@ -480,9 +457,11 @@ export const DEFAULT_OPTIONS = {
 
   // NEW — keyword tracker (image URLs; keyword/app/time metadata lives in client demo data per mapping)
   demoKeywordTraker: [
-    'https://demo.childprotect.info/image/whatsapp2.jpg', // keyword "love you" · WhatsApp
-    'https://demo.childprotect.info/image/chrome1.jpg', // keyword "drugs" · Chrome
-    'https://demo.childprotect.info/image/insta2.jpg', // keyword "College" · Instagram
+    'https://demo.childprotect.info/image/snap1.jpg',
+    'https://demo.childprotect.info/image/snap2.jpg',
+    'https://demo.childprotect.info/image/insta1.jpg',
+    'https://demo.childprotect.info/image/insta2.jpg',
+    'https://demo.childprotect.info/image/facebook1.jpg',
   ],
 };
 
@@ -505,7 +484,8 @@ export class ConfigService {
     app: 0,
     web: 0,
   };
-  private static TTL_MS = 60000; // 1 min in-memory cache
+  private static TTL_MS = 30000; // 30s local L1 cache backed by shared Redis L2
+  private static schemaSyncAttempted = false;
 
   static async getMergedOptions(platform: 'app' | 'web' = 'app'): Promise<Record<string, any>> {
     const resolvedPlatform: 'app' | 'web' = platform === 'web' ? 'web' : 'app';
@@ -517,111 +497,127 @@ export class ConfigService {
       return this.cachedConfigByPlatform[resolvedPlatform]!;
     }
 
+    const redisCacheKey = `config:merged:${resolvedPlatform}`;
+    const redisCached = await cacheService.get<Record<string, any>>(redisCacheKey);
+    if (redisCached) {
+      this.cachedConfigByPlatform[resolvedPlatform] = redisCached;
+      this.lastFetchByPlatform[resolvedPlatform] = now;
+      return redisCached;
+    }
+
     try {
-      // Purge only legacy/deprecated key documents from Mongo
-      await Config.deleteMany({
-        key: {
-          $in: [
-            'playStoreUrl',
-            'childAppUpdateTitle',
-            'childAppUpdateMessage',
-            'featureMinVersion',
-            'permissionGuides',
-            'manualScreenshotDefaultQuality',
-            'keywordTrackerScreenshotDefaultQuality',
-            'manualScreenshotQualityOptions',
-            'keywordTrackerScreenshotQualityOptions',
-            'defaultAutoDeleteDays',
-            'defaultGraceHours',
-            'graceHoursOptions',
-            'graceDays',
-            'storageBackupAfterExpirPlan',
-            'planValidityExpireNotificationIntervalMin',
-            'testPlanPhones',
-            'expringSoonWarNotificationBeforeDay',
-            'expringSoonWarNotificationInterval',
-            'expringSoonWarDialogBeforeDay',
-            'expringSoonWarDialogInterval',
-            'expredWarNotificationAfterDay',
-            'expredWarNotificationInterval',
-            'expredWarDialogAfterDay',
-            'expredWarDialogInterval',
-            'storageWarnPercent',
-            'storageWarnNotificationIntervalMin',
-            'storageWarnPercentForDialog',
-            'storageWarnIntervalForDialog',
-            'demoPictures',
-            'demoKeywordScreenshots',
-            'parentAppNeedToUpdate',
-            'parentAppReleaseNotes',
-            'childAppNeedToUpdate',
-            'childAppReleaseNotes',
-          ],
-        },
-      });
+      let dbConfigs = await Config.find().lean();
 
-      const dbConfigs = await Config.find().lean();
-      const existingKeys = new Set(dbConfigs.map((item) => item.key));
+      // Run one-time legacy cleanup & schema/default backfill behind a distributed lock
+      // so multi-box OVH fleets do not repeatedly write to Mongo every TTL cycle.
+      if (!this.schemaSyncAttempted) {
+        this.schemaSyncAttempted = true;
+        const lockRes = await cacheService.withDistributedLock('config_schema_sync', 300_000, async () => {
+          await Config.deleteMany({
+            key: {
+              $in: [
+                'playStoreUrl',
+                'childAppUpdateTitle',
+                'childAppUpdateMessage',
+                'featureMinVersion',
+                'permissionGuides',
+                'manualScreenshotDefaultQuality',
+                'keywordTrackerScreenshotDefaultQuality',
+                'manualScreenshotQualityOptions',
+                'keywordTrackerScreenshotQualityOptions',
+                'defaultAutoDeleteDays',
+                'defaultGraceHours',
+                'graceHoursOptions',
+                'graceDays',
+                'storageBackupAfterExpirPlan',
+                'planValidityExpireNotificationIntervalMin',
+                'testPlanPhones',
+                'expringSoonWarNotificationBeforeDay',
+                'expringSoonWarNotificationInterval',
+                'expringSoonWarDialogBeforeDay',
+                'expringSoonWarDialogInterval',
+                'expredWarNotificationAfterDay',
+                'expredWarNotificationInterval',
+                'expredWarDialogAfterDay',
+                'expredWarDialogInterval',
+                'storageWarnPercent',
+                'storageWarnNotificationIntervalMin',
+                'storageWarnPercentForDialog',
+                'storageWarnIntervalForDialog',
+                'demoPictures',
+                'demoKeywordScreenshots',
+                'parentAppNeedToUpdate',
+                'parentAppReleaseNotes',
+                'childAppNeedToUpdate',
+                'childAppReleaseNotes',
+              ],
+            },
+          });
 
-      // Ensure any newly added sub-keys in DEFAULT_OPTIONS.featureMinChildAppVersion
-      // are merged into an existing DB document without overwriting custom version values.
-      const existingFeatureDoc = dbConfigs.find((item) => item.key === 'featureMinChildAppVersion');
-      if (existingFeatureDoc && existingFeatureDoc.value && typeof existingFeatureDoc.value === 'object') {
-        const mergedFeatureMap = {
-          ...DEFAULT_OPTIONS.featureMinChildAppVersion,
-          ...existingFeatureDoc.value,
-        };
-        const hasMissingSubKey = Object.keys(DEFAULT_OPTIONS.featureMinChildAppVersion).some(
-          (k) => !(k in existingFeatureDoc.value)
-        );
-        if (hasMissingSubKey) {
-          await Config.updateOne(
-            { key: 'featureMinChildAppVersion' },
-            { $set: { value: mergedFeatureMap } }
-          ).catch(() => {});
-          existingFeatureDoc.value = mergedFeatureMap;
-        }
-      }
-
-      const missingDocs: { key: string; value: any; valuesForWeb?: any }[] = [];
-      for (const [key, value] of Object.entries(DEFAULT_OPTIONS)) {
-        if (!existingKeys.has(key)) {
-          missingDocs.push(
-            ADDON_WEB_OVERRIDE_KEYS.has(key)
-              ? { key, value, valuesForWeb: true }
-              : { key, value }
-          );
-        }
-      }
-
-      let activeDbConfigs = dbConfigs;
-      if (missingDocs.length > 0) {
-        await Config.insertMany(missingDocs);
-        activeDbConfigs = await Config.find().lean();
-      }
-
-      // Ensure the 6 addon visibility keys have valuesForWeb in DB without touching mobile `value`
-      try {
-        const addonWebBackfillOps: any[] = [];
-        for (const doc of activeDbConfigs as any[]) {
-          if (
-            ADDON_WEB_OVERRIDE_KEYS.has(doc.key) &&
-            doc.valuesForWeb === undefined &&
-            doc.valueForWeb === undefined
-          ) {
-            addonWebBackfillOps.push({
-              updateOne: {
-                filter: { _id: doc._id },
-                update: { $set: { valuesForWeb: true } },
-              },
-            });
-            doc.valuesForWeb = true;
+          const existingKeys = new Set(dbConfigs.map((item) => item.key));
+          const existingFeatureDoc = dbConfigs.find((item) => item.key === 'featureMinChildAppVersion');
+          if (existingFeatureDoc && existingFeatureDoc.value && typeof existingFeatureDoc.value === 'object') {
+            const mergedFeatureMap = {
+              ...DEFAULT_OPTIONS.featureMinChildAppVersion,
+              ...existingFeatureDoc.value,
+            };
+            const hasMissingSubKey = Object.keys(DEFAULT_OPTIONS.featureMinChildAppVersion).some(
+              (k) => !(k in existingFeatureDoc.value)
+            );
+            if (hasMissingSubKey) {
+              await Config.updateOne(
+                { key: 'featureMinChildAppVersion' },
+                { $set: { value: mergedFeatureMap } }
+              ).catch(() => {});
+              existingFeatureDoc.value = mergedFeatureMap;
+            }
           }
+
+          const missingDocs: { key: string; value: any; valuesForWeb?: any }[] = [];
+          for (const [key, value] of Object.entries(DEFAULT_OPTIONS)) {
+            if (!existingKeys.has(key)) {
+              missingDocs.push(
+                ADDON_WEB_OVERRIDE_KEYS.has(key)
+                  ? { key, value, valuesForWeb: true }
+                  : { key, value }
+              );
+            }
+          }
+
+          if (missingDocs.length > 0) {
+            await Config.insertMany(missingDocs, { ordered: false }).catch(() => {});
+            dbConfigs = await Config.find().lean();
+          }
+
+          try {
+            const addonWebBackfillOps: any[] = [];
+            for (const doc of dbConfigs as any[]) {
+              if (
+                ADDON_WEB_OVERRIDE_KEYS.has(doc.key) &&
+                doc.valuesForWeb === undefined &&
+                doc.valueForWeb === undefined
+              ) {
+                addonWebBackfillOps.push({
+                  updateOne: {
+                    filter: { _id: doc._id },
+                    update: { $set: { valuesForWeb: true } },
+                  },
+                });
+                doc.valuesForWeb = true;
+              }
+            }
+            if (addonWebBackfillOps.length > 0) {
+              await Config.bulkWrite(addonWebBackfillOps);
+            }
+          } catch (_) {}
+          return true;
+        });
+        if (lockRes.executed) {
+          dbConfigs = await Config.find().lean();
         }
-        if (addonWebBackfillOps.length > 0) {
-          await Config.bulkWrite(addonWebBackfillOps);
-        }
-      } catch (_) {}
+      }
+
+      const activeDbConfigs = dbConfigs;
 
       const dbMap: Record<string, any> = {};
       for (const item of activeDbConfigs as any[]) {
@@ -759,9 +755,11 @@ export class ConfigService {
           d?.minutes ?? (d?.days !== undefined ? d.days * 1440 : undefined));
       }
 
-      this.cachedConfigByPlatform[resolvedPlatform] = { ...DEFAULT_OPTIONS, ...dbMap };
+      const mergedResult = { ...DEFAULT_OPTIONS, ...dbMap };
+      this.cachedConfigByPlatform[resolvedPlatform] = mergedResult;
       this.lastFetchByPlatform[resolvedPlatform] = now;
-      return this.cachedConfigByPlatform[resolvedPlatform]!;
+      await cacheService.set(redisCacheKey, mergedResult, 60);
+      return mergedResult;
     } catch (err) {
       return DEFAULT_OPTIONS;
     }
@@ -780,6 +778,7 @@ export class ConfigService {
     this.cachedConfigByPlatform = { app: null, web: null };
     this.localizedCache.clear();
     this.lastFetchByPlatform = { app: 0, web: 0 };
+    await cacheService.del(['config:merged:app', 'config:merged:web']);
   }
 
   /**

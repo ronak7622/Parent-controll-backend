@@ -29,7 +29,18 @@ import { bulkDeleteMediaFromR2 } from './r2.service';
 export class StorageAccountingService {
   private static CACHE_PREFIX = 'storage:usage:';
   private static CACHE_TTL_SEC = 30; // 30 seconds cache for real-time responsiveness
+  private static MAX_MEMORY_CACHE_ENTRIES = 5000;
   private static inMemoryCache = new Map<string, { data: any; expiresAt: number }>();
+
+  private static setMemoryCache(key: string, data: any, now: number): void {
+    if (this.inMemoryCache.has(key)) {
+      this.inMemoryCache.delete(key);
+    } else if (this.inMemoryCache.size >= this.MAX_MEMORY_CACHE_ENTRIES) {
+      const oldestKey = this.inMemoryCache.keys().next().value;
+      if (oldestKey) this.inMemoryCache.delete(oldestKey);
+    }
+    this.inMemoryCache.set(key, { data, expiresAt: now + 30000 });
+  }
 
   /**
    * Helper to resolve parentUserId for a given deviceId or parentUserId
@@ -746,7 +757,8 @@ export class StorageAccountingService {
   }
 
   /**
-   * Update storage and invalidate cache
+   * Update storage atomically by byteDelta when a StorageUsage doc exists,
+   * avoiding full 15-collection countDocuments recalculations on every ingest/delete at 10M scale.
    */
   static async updateStorage(
     parentUserId: string,
@@ -758,6 +770,52 @@ export class StorageAccountingService {
     try {
       this.inMemoryCache.delete(parentUserId);
       await cacheService.del(`${this.CACHE_PREFIX}${parentUserId}`);
+
+      const catField = `${category}Bytes`;
+      // Atomic aggregation-pipeline update prevents read-modify-write races across
+      // concurrent multi-box ingests/deletes for the same parent account.
+      const updateRes = await StorageUsage.updateOne(
+        { parentUserId, 'perDevice.deviceId': deviceId },
+        [
+          {
+            $set: {
+              totalBytes: { $max: [0, { $add: [{ $ifNull: ['$totalBytes', 0] }, byteDelta] }] },
+              [catField]: { $max: [0, { $add: [{ $ifNull: [`$${catField}`, 0] }, byteDelta] }] },
+              perDevice: {
+                $map: {
+                  input: '$perDevice',
+                  as: 'd',
+                  in: {
+                    $cond: [
+                      { $eq: ['$$d.deviceId', deviceId] },
+                      {
+                        $mergeObjects: [
+                          '$$d',
+                          {
+                            totalBytes: {
+                              $max: [0, { $add: [{ $ifNull: ['$$d.totalBytes', 0] }, byteDelta] }],
+                            },
+                            [catField]: {
+                              $max: [0, { $add: [{ $ifNull: [`$$d.${catField}`, 0] }, byteDelta] }],
+                            },
+                          },
+                        ],
+                      },
+                      '$$d',
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        ]
+      );
+
+      if (updateRes.matchedCount > 0) {
+        return;
+      }
+
+      // Fallback to full recalculation only when doc or perDevice entry does not yet exist
       await this.recalculateStorage(parentUserId);
     } catch (err: any) {
       console.error(`[STORAGE-ACCOUNTING-ERROR] Failed to update storage for ${parentUserId}: ${err?.message}`);
@@ -787,7 +845,7 @@ export class StorageAccountingService {
       // Tier 2: Redis cache
       const redisHit = await cacheService.get<any>(cacheKey);
       if (redisHit) {
-        this.inMemoryCache.set(parentUserId, { data: redisHit, expiresAt: now + 30000 });
+        this.setMemoryCache(parentUserId, redisHit, now);
         return redisHit;
       }
 
@@ -796,7 +854,7 @@ export class StorageAccountingService {
       if (existingDoc && existingDoc.updatedAt) {
         const docAgeMs = now - new Date(existingDoc.updatedAt).getTime();
         if (docAgeMs < 60000) {
-          this.inMemoryCache.set(parentUserId, { data: existingDoc, expiresAt: now + 30000 });
+          this.setMemoryCache(parentUserId, existingDoc, now);
           await cacheService.set(cacheKey, existingDoc, this.CACHE_TTL_SEC);
           return existingDoc;
         }
@@ -805,7 +863,7 @@ export class StorageAccountingService {
 
     const usageDoc = await this.recalculateStorage(parentUserId);
     if (usageDoc) {
-      this.inMemoryCache.set(parentUserId, { data: usageDoc, expiresAt: now + 30000 });
+      this.setMemoryCache(parentUserId, usageDoc, now);
       await cacheService.set(cacheKey, usageDoc, this.CACHE_TTL_SEC);
     }
     return usageDoc;

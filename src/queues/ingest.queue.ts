@@ -233,7 +233,10 @@ export const initIngestQueue = () => {
         console.log(`[BULLMQ-WORKER] Processing background job ${job.id} of type ${jobType}`);
         await processJobPayload(jobType, payload);
       },
-      { connection }
+      {
+        connection,
+        concurrency: Math.max(1, Number(process.env.BULLMQ_CONCURRENCY) || 15),
+      }
     );
 
     ingestWorker.on('error', (err) => {

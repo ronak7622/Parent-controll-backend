@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { WifiLog } from '../models/wifi-log.model';
-import { getReadQuery, parsePageParams, buildPaginationMeta } from '../dal/db.dal';
+import { getReadQuery, findWithCursorOrPage, buildCursorPaginationMeta } from '../dal/db.dal';
 import { checkQuotaBlocked } from './ingest.controller';
 import { encryptText, decryptText, encryptDeterministic, decryptDeterministic } from '../utils/crypto.utils';
 import { getDayBounds, resolveTzOffsetMinutes } from '../utils/date.utils';
@@ -200,8 +200,7 @@ export const ingestWifiLog = async (req: Request, res: Response) => {
 export const getWifiHistory = async (req: Request, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, page = 1, limit: limitQuery = 200 } = req.query;
-    const { pageNum, limitNum, skip } = parsePageParams(page, limitQuery, 500, 100);
+    const { date, page = 1, limit: limitQuery = 100, cursor, before } = req.query;
 
     // Filter out raw WIFI_ON / WIFI_OFF / WIFI_BLOCKED_ATTEMPT events
     const filter: any = {
@@ -216,13 +215,18 @@ export const getWifiHistory = async (req: Request, res: Response) => {
       }
     }
 
-    const [logs, total] = await Promise.all([
-      getReadQuery(WifiLog).find(filter)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      WifiLog.countDocuments(filter),
-    ]);
+    const pageRes = await findWithCursorOrPage({
+      model: WifiLog,
+      query: filter,
+      sortField: 'timestamp',
+      cursorRaw: cursor || before,
+      pageRaw: page,
+      limitRaw: limitQuery,
+      maxLimit: 200,
+      defaultLimit: 100,
+      useReadReplica: true,
+    });
+    const logs = pageRes.docs;
 
     // Compute live active duration for currently connected sessions & Time-of-Day breakup
     const now = new Date();
@@ -294,7 +298,7 @@ export const getWifiHistory = async (req: Request, res: Response) => {
         nightBytes,
       },
       data: formattedLogs,
-      ...buildPaginationMeta(pageNum, limitNum, total),
+      ...buildCursorPaginationMeta(pageRes),
     });
   } catch (error: any) {
     console.error('[WIFI-LOG] Retrieval error:', error);

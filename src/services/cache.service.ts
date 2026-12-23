@@ -36,7 +36,78 @@ export const getRedisClient = (): Redis | null => {
   return redisClient;
 };
 
+export const closeRedisClient = async (): Promise<void> => {
+  if (redisClient) {
+    try {
+      await redisClient.quit();
+    } catch {
+      try {
+        redisClient.disconnect();
+      } catch {}
+    }
+    redisClient = null;
+  }
+};
+
+const localCronLocks = new Set<string>();
+
 export const cacheService = {
+  /**
+   * Multi-instance distributed lock for background crons & singleton workers.
+   * - When Redis is ready: acquires atomic `SET PX NX`; if another box holds it, skips (`executed: false`).
+   * - When Redis is not configured/ready (single-box dev): uses process-local mutex Set.
+   */
+  async withDistributedLock<T>(
+    lockKey: string,
+    ttlMs: number,
+    fn: () => Promise<T>
+  ): Promise<{ executed: boolean; result?: T }> {
+    const redis = getRedisClient();
+    const fullKey = `cron:lock:${lockKey}`;
+    const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+
+    if (redis && redis.status === 'ready') {
+      let acquired = false;
+      try {
+        const res = await redis.set(fullKey, token, 'PX', ttlMs, 'NX');
+        if (res !== 'OK') {
+          return { executed: false };
+        }
+        acquired = true;
+      } catch {
+        // If Redis throws mid-check, do not run concurrently across nodes
+        return { executed: false };
+      }
+
+      try {
+        const result = await fn();
+        return { executed: true, result };
+      } finally {
+        if (acquired) {
+          try {
+            await redis.eval(
+              "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+              1,
+              fullKey,
+              token
+            );
+          } catch {}
+        }
+      }
+    }
+
+    if (localCronLocks.has(fullKey)) {
+      return { executed: false };
+    }
+    localCronLocks.add(fullKey);
+    try {
+      const result = await fn();
+      return { executed: true, result };
+    } finally {
+      localCronLocks.delete(fullKey);
+    }
+  },
+
   async get<T>(key: string): Promise<T | null> {
     const redis = getRedisClient();
     if (!redis) return null;

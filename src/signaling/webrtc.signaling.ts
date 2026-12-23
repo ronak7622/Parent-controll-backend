@@ -10,12 +10,46 @@ import { Device, enrichDeviceWithOnlineStatus } from '../models/Device';
 import { AppLimit } from '../models/AppLimit';
 import { AppBlockRule } from '../models/AppBlockRule';
 import { LiveUsageService } from '../services/LiveUsageService';
+import { getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { decryptDeterministic } from '../utils/crypto.utils';
 
 let signalingIo: any = null;
+let ackPubRedis: Redis | null = null;
 const pendingCommandAcks = new Map<string, (data: any) => void>();
 const pendingDevicePings = new Map<string, Set<(data: any) => void>>();
+
+const ACK_RELAY_CHANNEL = 'sig:ack_relay';
+const CHILD_ONLINE_PREFIX = 'sig:child_online:';
+
+const resolveLocalAck = (ackId?: string, deviceId?: string, data?: any) => {
+  if (ackId) {
+    const resolver = pendingCommandAcks.get(ackId);
+    if (resolver) {
+      pendingCommandAcks.delete(ackId);
+      resolver(data);
+      return true;
+    }
+  }
+  if (deviceId) {
+    const waiters = pendingDevicePings.get(deviceId);
+    if (waiters && waiters.size > 0) {
+      for (const resolvePing of Array.from(waiters)) {
+        resolvePing(data);
+      }
+      return true;
+    }
+  }
+  return false;
+};
+
+const isSocketAuthorizedForDevice = (socket: Socket, targetDeviceId?: string): boolean => {
+  if (!socket.data?.auth || !targetDeviceId) return false;
+  return (
+    socket.data.deviceId === targetDeviceId ||
+    socket.rooms.has(targetDeviceId)
+  );
+};
 
 export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => {
   const io = new SocketIOServer(httpServer, {
@@ -23,6 +57,8 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       origin: '*',
       methods: ['GET', 'POST'],
     },
+    pingInterval: 30000,
+    pingTimeout: 25000,
   });
 
   if (config.redisUri) {
@@ -36,7 +72,20 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       const subClient = pubClient.duplicate();
       subClient.on('error', (err) => console.warn('[SOCKET.IO-REDIS-SUB-WARN]', err.message));
       io.adapter(createAdapter(pubClient, subClient));
-      console.log('[SOCKET.IO-REDIS] Redis Adapter attached to Socket.io for horizontal scaling.');
+      ackPubRedis = pubClient;
+
+      // Cross-instance command/ping ACK subscriber (no extra box dependency beyond Redis)
+      const ackSubClient = pubClient.duplicate();
+      ackSubClient.on('error', (err) => console.warn('[SOCKET.IO-ACK-SUB-WARN]', err.message));
+      ackSubClient.subscribe(ACK_RELAY_CHANNEL).catch(() => {});
+      ackSubClient.on('message', (channel, message) => {
+        if (channel !== ACK_RELAY_CHANNEL) return;
+        try {
+          const parsed = JSON.parse(message);
+          resolveLocalAck(parsed?.ackId, parsed?.deviceId, parsed?.data);
+        } catch {}
+      });
+      console.log('[SOCKET.IO-REDIS] Redis Adapter & cross-box ACK relay attached.');
     } catch (err: any) {
       console.warn('[SOCKET.IO-REDIS-WARN] Could not attach Redis Adapter:', err.message);
     }
@@ -188,8 +237,12 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       }
 
       if (role === 'child') {
+        const redis = getRedisClient();
+        if (redis && redis.status === 'ready') {
+          redis.set(`${CHILD_ONLINE_PREFIX}${targetDeviceId}`, socket.id, 'EX', 120).catch(() => {});
+        }
         try {
-          const dev = await Device.findOne({ deviceId: targetDeviceId });
+          const dev = await Device.findOne({ deviceId: targetDeviceId }).lean();
           if (dev && dev.appRemoved === true) {
             console.log(`[WEBRTC-ROOM] Device ${targetDeviceId} joined signaling socket while marked appRemoved. Auto-restoring device monitoring!`);
             await Device.updateOne(
@@ -221,8 +274,8 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
             }
 
             const [appLimits, appBlockRules] = await Promise.all([
-              AppLimit.find({ deviceId: targetDeviceId, isEnabled: true }),
-              AppBlockRule.find({ deviceId: targetDeviceId, isBlocked: true }),
+              AppLimit.find({ deviceId: targetDeviceId, isEnabled: true }).lean(),
+              AppBlockRule.find({ deviceId: targetDeviceId, isBlocked: true }).lean(),
             ]);
             socket.emit('remote-command', {
               command: 'UPDATE_RULES',
@@ -241,8 +294,11 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     socket.on('register-device', handleJoinRoom);
 
     socket.on('device-app-removed', async (data: any) => {
-      const devId = data?.deviceId;
-      if (!devId) return;
+      const devId = data?.deviceId || socket.data.deviceId;
+      if (!devId || !isSocketAuthorizedForDevice(socket, devId)) {
+        console.warn(`[WEBRTC-APP-REMOVED] Unauthorized socket emit rejected for ${devId}`);
+        return;
+      }
       console.log(`[WEBRTC-APP-REMOVED] Received device-app-removed via socket for ${devId}`);
       try {
         const { reportAppRemoved } = require('../controllers/device.controller');
@@ -256,9 +312,8 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     });
 
     // Returns true if a socket with role 'child' is currently in the given room.
-    // Supports both single-node fast local in-memory lookup and multi-node Redis cluster adapter lookup.
+    // Checks fast local adapter first, O(1) Redis presence second, and fetchSockets() only if Redis is unavailable.
     const isChildInRoom = async (deviceId: string): Promise<boolean> => {
-      // 1. Fast local in-memory lookup
       const roomSockets = signalingNamespace.adapter.rooms.get(deviceId);
       if (roomSockets && roomSockets.size > 0) {
         for (const sId of roomSockets) {
@@ -266,10 +321,17 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
           if (s && s.data?.role === 'child') return true;
         }
       }
-      // 2. Multi-node cluster-wide lookup via Redis adapter
+      const redis = getRedisClient();
+      if (redis && redis.status === 'ready') {
+        try {
+          const onlineSid = await redis.get(`${CHILD_ONLINE_PREFIX}${deviceId}`);
+          if (onlineSid && onlineSid !== socket.id) return true;
+          if (!onlineSid) return false;
+        } catch {}
+      }
       try {
         const sockets = await signalingNamespace.in(deviceId).fetchSockets();
-        return sockets.some((s) => s.data?.role === 'child');
+        return sockets.some((s) => s.id !== socket.id && s.data?.role === 'child');
       } catch (_err) {
         return false;
       }
@@ -528,11 +590,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       }
 
       for (const room of targetRooms) {
-        socket.to(room).emit(eventName, payload);
         signalingNamespace.to(room).emit(eventName, payload);
-        try {
-          getSignalingIo()?.to(room).emit(eventName, payload);
-        } catch (_) {}
       }
     };
 
@@ -580,25 +638,23 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Remote Commands (Screenshot, Disconnect, etc.)
     socket.on('remote-command', (data: any) => {
       const deviceId = data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       console.log(`[WEBRTC-COMMAND] Relaying command for device: ${deviceId}, command: ${data?.command}`);
-      if (deviceId) {
-        socket.to(deviceId).emit('remote-command', data);
-      }
+      socket.to(deviceId).emit('remote-command', data);
     });
 
     socket.on('remote-command-ack', (data: any) => {
       const ackId = data?.ackId;
       if (!ackId) return;
-      const resolver = pendingCommandAcks.get(ackId);
-      if (resolver) {
-        pendingCommandAcks.delete(ackId);
-        resolver(data);
+      if (!resolveLocalAck(ackId, undefined, data) && ackPubRedis && ackPubRedis.status === 'ready') {
+        ackPubRedis.publish(ACK_RELAY_CHANNEL, JSON.stringify({ ackId, data })).catch(() => {});
       }
     });
 
     // Relay SDP Offer (from Child or Parent)
     socket.on('offer', (data: any) => {
       const deviceId = data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       LiveUsageService.markMediaConnected(data?.sessionId, deviceId, socket.id);
       const rawOffer = data?.offer || data?.sdp;
       const offerObj = typeof rawOffer === 'object' ? rawOffer : { type: 'offer', sdp: rawOffer };
@@ -626,6 +682,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Relay SDP Answer
     socket.on('answer', (data: any) => {
       const deviceId = data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       LiveUsageService.markMediaConnected(data?.sessionId, deviceId, socket.id);
       const rawAnswer = data?.answer || data?.sdp;
       const answerObj = typeof rawAnswer === 'object' ? rawAnswer : { type: 'answer', sdp: rawAnswer };
@@ -653,6 +710,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Relay ICE Candidates
     socket.on('ice-candidate', (data: any) => {
       const deviceId = data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       const cand = data?.candidate;
       const candObj = typeof cand === 'object' ? cand : { candidate: cand, sdpMid: data?.sdpMid || '0', sdpMLineIndex: data?.sdpMLineIndex || 0 };
 
@@ -676,6 +734,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Stop Stream Signal
     socket.on('stop-stream', async (data: any) => {
       const deviceId = typeof data === 'string' ? data : data?.deviceId;
+      if (deviceId && !isSocketAuthorizedForDevice(socket, deviceId)) return;
       const sessId = typeof data === 'object' ? data?.sessionId : undefined;
       console.log(`[WEBRTC-STOP] Stop stream requested for room: ${deviceId}, sessionId: ${sessId}`);
 
@@ -701,21 +760,22 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Camera Status Relay (e.g. CAMERA_IN_USE, CAMERA_RESUMED)
     socket.on('camera-status', (data: any) => {
       const deviceId = data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       console.log(`[WEBRTC-CAMERA-STATUS] Relaying status for room: ${deviceId}, status: ${data?.status}`);
-      if (deviceId) {
-        socket.to(deviceId).emit('camera-status', data);
-      }
+      socket.to(deviceId).emit('camera-status', data);
     });
 
     // Real-time Permission Status Updates (Child -> Parent during Pairing & Setup)
     socket.on('permission-status-update', async (data: any) => {
       const deviceId = data?.deviceId || socket.data.deviceId;
       if (deviceId) {
-        const waiters = pendingDevicePings.get(deviceId);
-        if (waiters && waiters.size > 0) {
-          for (const resolvePing of Array.from(waiters)) {
-            resolvePing(data);
-          }
+        if (!isSocketAuthorizedForDevice(socket, deviceId)) return;
+        const redis = getRedisClient();
+        if (redis && redis.status === 'ready' && socket.data?.role === 'child') {
+          redis.expire(`${CHILD_ONLINE_PREFIX}${deviceId}`, 120).catch(() => {});
+        }
+        if (!resolveLocalAck(undefined, deviceId, data) && ackPubRedis && ackPubRedis.status === 'ready') {
+          ackPubRedis.publish(ACK_RELAY_CHANNEL, JSON.stringify({ deviceId, data })).catch(() => {});
         }
       }
       console.log(`[PERMISSION-STATUS] Relaying live permission status update for device: ${deviceId}`);
@@ -796,12 +856,11 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     // Request Live Permission Status (Parent -> Child)
     socket.on('request-permission-status', (data: any) => {
       const deviceId = data?.deviceId || socket.data.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       console.log(`[REQUEST-PERMISSION-STATUS] Relaying request for device: ${deviceId}`);
-      if (deviceId) {
-        socket.to(deviceId).emit('request-permission-status', data);
-        if (socket.data.deviceId && socket.data.deviceId !== deviceId) {
-          socket.to(socket.data.deviceId).emit('request-permission-status', data);
-        }
+      socket.to(deviceId).emit('request-permission-status', data);
+      if (socket.data.deviceId && socket.data.deviceId !== deviceId) {
+        socket.to(socket.data.deviceId).emit('request-permission-status', data);
       }
     });
 
@@ -810,6 +869,15 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       await LiveUsageService.endSession(socket.id, 'SOCKET_DISCONNECT');
       if (socket.data?.role === 'child' && socket.data?.deviceId) {
         const devId = socket.data.deviceId;
+        const redis = getRedisClient();
+        if (redis && redis.status === 'ready') {
+          redis.eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            1,
+            `${CHILD_ONLINE_PREFIX}${devId}`,
+            socket.id
+          ).catch(() => {});
+        }
         const isStillPresent = await isChildInRoom(devId);
         if (!isStillPresent) {
           console.log(`[WEBRTC-DISCONNECT] Child socket disconnected and no other child sockets in room for device ${devId}. Marking device offline.`);
@@ -846,6 +914,7 @@ export const getSignalingIo = () => signalingIo;
 export const isChildOnline = async (deviceId?: string, alternateId?: string): Promise<boolean> => {
   const ns: any = signalingIo;
   if (!ns) return false;
+  const redis = getRedisClient();
   const ids = Array.from(new Set([deviceId, alternateId].filter((x): x is string => !!x)));
   for (const id of ids) {
     try {
@@ -857,7 +926,13 @@ export const isChildOnline = async (deviceId?: string, alternateId?: string): Pr
           if (s?.data?.role === 'child') return true;
         }
       }
-      // 2. Cluster / fetchSockets check
+      // 2. O(1) Redis presence check across cluster (avoids expensive fetchSockets broadcast)
+      if (redis && redis.status === 'ready') {
+        const exists = await redis.exists(`${CHILD_ONLINE_PREFIX}${id}`);
+        if (exists > 0) return true;
+        continue;
+      }
+      // 3. Fallback cluster fetchSockets only when Redis is unavailable
       const sockets = await ns.in(id).fetchSockets();
       if (sockets.some((s: any) => s?.data?.role === 'child')) return true;
     } catch (_) {}

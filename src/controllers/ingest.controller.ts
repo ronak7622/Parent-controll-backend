@@ -521,8 +521,14 @@ export const ingestBrowserHistory = async (req: Request, res: Response) => {
     }
 
     const allDocs = [...sessionDocs, ...plainDocs];
-    if (allDocs.length > 0) {
+    if (allDocs.length > 0 && sessionDocs.length === 0) {
       const enqueued = await enqueueIngestJob('browser_history', { docs: allDocs });
+      if (enqueued) {
+        return res.status(202).json({ success: true, count: allDocs.length, queued: true });
+      }
+    } else if (plainDocs.length > 0 && sessionDocs.length > 0) {
+      // Only enqueue remaining plainDocs so sessionDocs written above are never double-written
+      const enqueued = await enqueueIngestJob('browser_history', { docs: plainDocs });
       if (enqueued) {
         return res.status(202).json({ success: true, count: allDocs.length, queued: true });
       }

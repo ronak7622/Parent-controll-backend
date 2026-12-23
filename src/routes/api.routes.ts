@@ -292,11 +292,11 @@ router.put('/user/fcm-token', authenticateJwt, updateParentFcmToken);
 // 2. Device Pairing & Management Routes
 // ===================================
 router.post('/device/pair-code', authenticateJwt, generatePairingCode);
-router.get('/device/pair-status/:code', checkPairingStatus);
+router.get('/device/pair-status/:code', optionalAuthenticateJwt, pairingAttemptRateLimiter, checkPairingStatus);
 router.post('/parent/pair-device', authenticateJwt, pairingAttemptRateLimiter, pairDeviceWithCode);
 router.post('/device/pair', pairingAttemptRateLimiter, pairChildDevice);
-router.post('/device/complete-setup', completeChildSetup);
-router.get('/device/setup-status/:code', checkSetupStatus);
+router.post('/device/complete-setup', pairingAttemptRateLimiter, completeChildSetup);
+router.get('/device/setup-status/:code', optionalAuthenticateJwt, pairingAttemptRateLimiter, checkSetupStatus);
 router.get('/parent/devices', authenticateJwt, getParentDevices);
 router.get('/device/list', authenticateJwt, getParentDevices);
 router.get('/parent/device/:deviceId', authenticateJwt, verifyDeviceOwnership, getDeviceDetails);
@@ -312,19 +312,20 @@ router.post('/parent/device/:deviceId/request-screenshot', authenticateJwt, veri
 router.post('/device/:deviceId/request-screenshot', authenticateJwt, verifyDeviceOwnership, sendRemoteCommand);
 router.put('/parent/device/:deviceId/protection', authenticateJwt, verifyDeviceOwnership, updateDeviceProtection);
 router.post('/parent/device/:deviceId/protection', authenticateJwt, verifyDeviceOwnership, updateDeviceProtection);
-router.post('/device/verify-secret-code', verifyChildSecretCode);
+router.post('/device/verify-secret-code', pairingAttemptRateLimiter, authenticateDevice, verifyChildSecretCode);
 router.post('/parent/device/:deviceId/disconnect', authenticateJwt, verifyDeviceOwnership, disconnectDevice);
 router.post('/parent/device/:deviceId/clear-all-data', authenticateJwt, verifyDeviceOwnership, clearAllDeviceData);
 router.delete('/parent/device/:deviceId/clear-all-data', authenticateJwt, verifyDeviceOwnership, clearAllDeviceData);
 router.get('/parent/device/:deviceId/text-storage-breakdown', authenticateJwt, verifyDeviceOwnership, getTextStorageBreakdown);
 router.post('/parent/device/:deviceId/clear-text-category', authenticateJwt, verifyDeviceOwnership, clearTextCategoryData);
-router.post('/device/:deviceId/report-removed', reportAppRemoved);
-router.post('/device/report-removed', reportAppRemoved);
+router.post('/device/:deviceId/report-removed', authenticateDevice, reportAppRemoved);
+router.post('/device/report-removed', authenticateDevice, reportAppRemoved);
 router.post('/device/unpair', authenticateDevice, disconnectDevice);
 router.delete('/device/:deviceId', authenticateJwt, verifyDeviceOwnership, disconnectDevice);
 router.get('/parent/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, getScheduleConfig);
 router.post('/parent/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, updateScheduleConfig);
 router.put('/parent/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, updateScheduleConfig);
+router.get('/device/schedule-config', authenticateDevice, getScheduleConfig);
 router.get('/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, getScheduleConfig);
 router.post('/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, updateScheduleConfig);
 router.get('/parent/device/:deviceId/installed-apps', authenticateJwt, verifyDeviceOwnership, getInstalledApps);

@@ -72,28 +72,33 @@ export async function withRazorpayLock<T>(
   let acquiredRedis = false;
 
   try {
-    if (redis) {
-      for (let i = 0; i < 20; i++) {
+    if (redis && redis.status === 'ready') {
+      for (let i = 0; i < 50; i++) {
         try {
           const ok = await redis.set(redisKey, token, 'PX', ttlMs, 'NX');
           if (ok === 'OK') {
             acquiredRedis = true;
             break;
           }
-        } catch {
-          break;
+        } catch (redisErr) {
+          throw new Error('Payment lock service temporarily unavailable; please retry.');
         }
         await new Promise((r) => setTimeout(r, 100));
+      }
+      if (!acquiredRedis) {
+        throw new Error('Payment processing is busy; please retry momentarily.');
       }
     }
     return await fn();
   } finally {
     if (redis && acquiredRedis) {
       try {
-        const val = await redis.get(redisKey);
-        if (val === token) {
-          await redis.del(redisKey);
-        }
+        await redis.eval(
+          "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+          1,
+          redisKey,
+          token
+        );
       } catch {}
     }
     releaseLocal();

@@ -861,6 +861,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
 
     // Persistent MongoDB idempotency record (survives Redis restarts)
     let webhookDocId: string | undefined;
+    const fastKey = `rzp:webhook:evt:${eventId}`;
     try {
       const createdEvt = await WebhookEvent.create({
         provider: 'razorpay',
@@ -873,19 +874,35 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
       webhookDocId = String(createdEvt._id);
     } catch (dupErr: any) {
       if (dupErr?.code === 11000) {
-        return res.json({ success: true, received: true, duplicate: true });
+        const existingEvt = await WebhookEvent.findOne({ provider: 'razorpay', eventId }).select('status').lean();
+        if (existingEvt && existingEvt.status !== 'failed') {
+          return res.json({ success: true, received: true, duplicate: true });
+        }
+        webhookDocId = existingEvt ? String((existingEvt as any)._id) : undefined;
+      } else {
+        throw dupErr;
       }
-      throw dupErr;
     }
 
-    const mode = await enqueueOrProcessRazorpayWebhook({
-      webhookEventDocId: webhookDocId,
-      eventId,
-      event,
-      payload,
-    });
+    try {
+      const mode = await enqueueOrProcessRazorpayWebhook({
+        webhookEventDocId: webhookDocId,
+        eventId,
+        event,
+        payload,
+      });
 
-    return res.json({ success: true, received: true, mode });
+      return res.json({ success: true, received: true, mode });
+    } catch (procErr: any) {
+      // Clear idempotency gates if enqueue/processing failed before completion so Razorpay retry can recover
+      if (redis) {
+        await redis.del(fastKey).catch(() => {});
+      }
+      if (webhookDocId) {
+        await WebhookEvent.deleteOne({ _id: webhookDocId, status: { $ne: 'processed' } }).catch(() => {});
+      }
+      throw procErr;
+    }
   } catch (err: any) {
     console.error('[Razorpay Webhook] Error processing webhook:', err);
     return res.status(500).json({ success: false, message: err?.message || 'Webhook processing failed' });
@@ -1695,11 +1712,17 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
  * Handles VOIDED_PURCHASE notifications to mark orders refunded and revoke entitlements.
  */
 export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
+  const messageId = req.body?.message?.messageId;
+  const redis = getRedisClient();
+  let pubsubLockKey: string | null = null;
   try {
-    // 1. Optional Pub/Sub verification token check
+    // 1. Pub/Sub verification token check (constant-time)
     if (config.googlePlay.pubsubVerificationToken) {
-      const token = req.query.token || req.headers['x-goog-pubsub-token'];
-      if (token !== config.googlePlay.pubsubVerificationToken) {
+      const rawToken = String(req.query.token || req.headers['x-goog-pubsub-token'] || '');
+      const expected = String(config.googlePlay.pubsubVerificationToken);
+      const a = Buffer.from(rawToken, 'utf8');
+      const b = Buffer.from(expected, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
         return res.status(403).json({ success: false, message: 'Invalid Pub/Sub verification token' });
       }
     }
@@ -1709,16 +1732,15 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Invalid Pub/Sub payload: missing message.data' });
     }
 
-    const messageId = message.messageId;
-
     // 2. Idempotency check on Pub/Sub messageId
     if (messageId) {
-      const redis = getRedisClient();
-      if (redis) {
-        const isNew = await redis.set(`google:pubsub:${messageId}`, '1', 'EX', 86400, 'NX');
+      if (redis && redis.status === 'ready') {
+        const key = `google:pubsub:${messageId}`;
+        const isNew = await redis.set(key, '1', 'EX', 86400, 'NX');
         if (!isNew) {
           return res.status(200).json({ success: true, message: 'Duplicate messageId ignored' });
         }
+        pubsubLockKey = key;
       } else {
         if (processedPubsubMessages.has(messageId)) {
           return res.status(200).json({ success: true, message: 'Duplicate messageId ignored' });
@@ -1968,66 +1990,71 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       const { notificationType, purchaseToken } = notification.subscriptionNotification;
       console.log(`[GooglePlay Webhook] Subscription notificationType=${notificationType} (Manual renewal mode - auto-renew suppressed)`);
 
-      if (notificationType === 12) { // SUBSCRIPTION_REVOKED
-        const revokedOrders = await Order.find({ providerPurchaseToken: purchaseToken });
-        if (revokedOrders.length > 0) {
-          await revokeRazorpayOrderEntitlement(revokedOrders);
-        } else {
-          const revokedNow = new Date();
-          await Subscription.updateMany(
-            {
-              $or: [
-                { providerRef: purchaseToken },
-                { providerSubscriptionId: purchaseToken },
-              ],
-            },
+      if (notificationType === 12 && purchaseToken) { // SUBSCRIPTION_REVOKED
+        await withRazorpayLock(`gplay:${purchaseToken}`, 15000, async () => {
+          const revokedOrders = await Order.find({ providerPurchaseToken: purchaseToken });
+          if (revokedOrders.length > 0) {
+            await revokeRazorpayOrderEntitlement(revokedOrders);
+          } else {
+            const revokedNow = new Date();
+            await Subscription.updateMany(
+              {
+                $or: [
+                  { providerRef: purchaseToken },
+                  { providerSubscriptionId: purchaseToken },
+                ],
+              },
+              {
+                $set: {
+                  status: 'expired',
+                  expireAt: revokedNow,
+                  graceEndsAt: revokedNow,
+                  autoRenew: false,
+                  addonStorageBytes: 0,
+                  addonLiveMinutesPool: 0,
+                  addonLiveSecondsPool: 0,
+                  lastPaymentSyncAt: revokedNow,
+                },
+              }
+            );
+          }
+          const nowSubRev = new Date();
+          await Order.updateMany(
+            { providerPurchaseToken: purchaseToken },
             {
               $set: {
-                status: 'expired',
-                expireAt: revokedNow,
-                graceEndsAt: revokedNow,
-                autoRenew: false,
-                addonStorageBytes: 0,
-                addonLiveMinutesPool: 0,
-                addonLiveSecondsPool: 0,
-                lastPaymentSyncAt: revokedNow,
+                status: 'refunded',
+                paymentStatus: 'refunded',
+                planStatus: 'in_active',
+                refundInfo: {
+                  at: nowSubRev,
+                  startedAt: nowSubRev,
+                  expectedBy: new Date(nowSubRev.getTime() + 7 * 24 * 60 * 60 * 1000),
+                  status: 'created',
+                  reason: 'Google Play refund/void',
+                },
               },
             }
           );
-        }
-        const nowSubRev = new Date();
-        await Order.updateMany(
-          { providerPurchaseToken: purchaseToken },
-          {
-            $set: {
-              status: 'refunded',
-              paymentStatus: 'refunded',
-              planStatus: 'in_active',
-              refundInfo: {
-                at: nowSubRev,
-                startedAt: nowSubRev,
-                expectedBy: new Date(nowSubRev.getTime() + 7 * 24 * 60 * 60 * 1000),
-                status: 'created',
-                reason: 'Google Play refund/void',
-              },
-            },
+          if (revokedOrders.length > 0) {
+            await sendNotificationFromOrders({
+              orders: revokedOrders,
+              event: 'refund_started',
+              eventDate: nowSubRev,
+              emitSocket: true,
+              socketEvent: 'PLAN_REVOKED_REFUNDED',
+            });
           }
-        );
-        if (revokedOrders.length > 0) {
-          await sendNotificationFromOrders({
-            orders: revokedOrders,
-            event: 'refund_started',
-            eventDate: nowSubRev,
-            emitSocket: true,
-            socketEvent: 'PLAN_REVOKED_REFUNDED',
-          });
-        }
+        });
       }
     }
 
     return res.status(200).json({ success: true, processed: true });
   } catch (err: any) {
     console.error('[GooglePlay Webhook] Error:', err);
-    return res.status(200).json({ success: false, message: err?.message || 'Webhook processing failed' });
+    if (redis && pubsubLockKey) {
+      await redis.del(pubsubLockKey).catch(() => {});
+    }
+    return res.status(500).json({ success: false, message: err?.message || 'Webhook processing failed' });
   }
 };

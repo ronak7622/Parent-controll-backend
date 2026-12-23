@@ -321,6 +321,9 @@ const DeviceSchema = new Schema<IDevice>(
 // Pairing lookups do findOne({ pairingCode }) / $or:[{pairingCode},{deviceId}] on every
 // pair/reconnect. Sparse because most devices have no pairingCode once paired -> smaller index.
 DeviceSchema.index({ pairingCode: 1 }, { sparse: true });
+DeviceSchema.index({ autoDeleteIsEnabled: 1, parentUserId: 1 });
+DeviceSchema.index({ parentUserId: 1, isPaired: 1, isSetupComplete: 1 });
+DeviceSchema.index({ appRemoved: 1, isPaired: 1, isSetupComplete: 1, lastSeenAt: 1 });
 
 export const Device = mongoose.model<IDevice>('Device', DeviceSchema);
 

@@ -2353,7 +2353,11 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
       };
     }
 
-    const allGrouped = [...planOrders, ...standaloneAddons];
+    const allGrouped = [...planOrders, ...standaloneAddons].sort((a: any, b: any) => {
+      const ta = a?.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const tb = b?.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return tb - ta;
+    });
 
     // Summary counts across all grouped orders (used by Web filter pills)
     const counts = {
@@ -2437,9 +2441,14 @@ export const getPurchaseHistory = async (req: Request, res: Response) => {
       };
     }
 
+    // When paginated, return only the orders belonging to the requested page (never dump 500 raw orders)
+    const pagedOrdersFlat = hasPaginationParam
+      ? pagedGrouped.flatMap((g: any) => (Array.isArray(g?.addons) && g.addons.length > 0 ? [g, ...g.addons] : [g]))
+      : rawOrders;
+
     return res.json({
       success: true,
-      orders: rawOrders,
+      orders: pagedOrdersFlat,
       groupedOrders: pagedGrouped,
       counts,
       ...(pagination ? { pagination } : {}),

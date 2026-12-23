@@ -128,9 +128,13 @@ export const generatePairingCode = async (req: any, res: Response) => {
 export const checkPairingStatus = async (req: any, res: Response) => {
   try {
     const { code } = req.params;
+    const isAuthenticatedParent = Boolean(req.user?.userId);
     const encCode = encryptDeterministic(code, 'system_pairing');
     const devices = await Device.find({
-      $or: [{ pairingCode: { $in: [code, encCode] } }, { deviceId: code }],
+      $or: [
+        { pairingCode: { $in: [code, encCode] } },
+        ...(isAuthenticatedParent ? [{ deviceId: code }] : []),
+      ],
       isPaired: true,
     }).sort({ updatedAt: -1 });
 
@@ -162,18 +166,22 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         ? Boolean(gp.SECURE_OUR_APP)
         : (typeof gp.secureOurChildApp !== 'undefined' ? Boolean(gp.secureOurChildApp) : (targetDevice.secureOurChildApp ?? true));
 
-      const deviceToken = jwt.sign(
-        { deviceId: targetDevice.deviceId, kind: 'device' },
-        config.jwtSecret,
-        { expiresIn: '3650d' }
-      );
+      // Only issue deviceToken while setup is incomplete/pending reconnect (prevents post-setup token minting)
+      const canIssueDeviceToken = !targetDevice.isSetupComplete || Boolean(targetDevice.reconnectSetupPending);
+      const deviceToken = canIssueDeviceToken
+        ? jwt.sign(
+            { deviceId: targetDevice.deviceId, kind: 'device' },
+            config.jwtSecret,
+            { expiresIn: '3650d' }
+          )
+        : undefined;
 
       return res.json({
         success: true,
         isPaired: true,
         isSetupComplete: !!targetDevice.isSetupComplete,
         deviceId: targetDevice.deviceId,
-        deviceToken,
+        ...(deviceToken ? { deviceToken } : {}),
         deviceName: devName,
         deviceBrand: brand,
         deviceModel: model,
@@ -213,6 +221,26 @@ export const completeChildSetup = async (req: any, res: Response) => {
 
     if (!initialDevice) {
       return res.status(404).json({ success: false, message: 'Device not found' });
+    }
+
+    // Security gate: require matching Bearer token when setup is already complete (allows initial/reconnect setup seamlessly)
+    let isAuthorizedSetupCaller = false;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = jwt.verify(authHeader.split(' ')[1], config.jwtSecret) as any;
+        if (decoded?.kind === 'device' && decoded?.deviceId === initialDevice.deviceId) {
+          isAuthorizedSetupCaller = true;
+        } else if (decoded?.userId && initialDevice.parentUserId && String(initialDevice.parentUserId) === String(decoded.userId)) {
+          isAuthorizedSetupCaller = true;
+        }
+      } catch {
+        return res.status(401).json({ success: false, message: 'Invalid setup authorization token' });
+      }
+    }
+    const isInitialOrReconnectPending = !initialDevice.isSetupComplete || Boolean(initialDevice.reconnectSetupPending);
+    if (!isAuthorizedSetupCaller && !isInitialOrReconnectPending) {
+      return res.status(401).json({ success: false, message: 'Device authorization required after initial setup' });
     }
 
     const queryFilters: any[] = [{ deviceId: targetId }, { pairingCode: targetId }];
@@ -329,7 +357,7 @@ export const checkSetupStatus = async (req: any, res: Response) => {
 
       if (parentUserId) {
         for (const dev of devices) {
-          if (!dev.parentUserId || dev.parentUserId.toString() !== parentUserId.toString()) {
+          if (!dev.parentUserId) {
             dev.parentUserId = parentUserId as any;
             await dev.save();
           }
@@ -1509,6 +1537,9 @@ export const verifyChildSecretCode = async (req: any, res: Response) => {
       ]
     });
     if (!device) return res.status(404).json({ success: false, message: 'Device not found' });
+    if (req.device && device._id.toString() !== req.device._id.toString()) {
+      return res.status(403).json({ success: false, message: 'Device mismatch' });
+    }
 
     const now = new Date();
     // Check 24-hr lockout
@@ -1800,8 +1831,9 @@ const lastFcmPresenceCheckMs = new Map<string, number>();
  * - If Device Admin is disabled and silent for >= 90s, confirm app removal.
  */
 export const processPendingAppRemovals = async () => {
-  try {
-    const now = Date.now();
+  await cacheService.withDistributedLock('pending_app_removals', 55_000, async () => {
+    try {
+      const now = Date.now();
     const twoMinutesAgo = new Date(now - 2 * 60 * 1000);
 
     if (lastFcmPresenceCheckMs.size > 10000) {
@@ -1879,7 +1911,8 @@ export const processPendingAppRemovals = async () => {
       // messaging/registration-token-not-registered. If phone is just off/offline, returns false.
       let fcmConfirmedInstalled = Boolean(dev.fcmToken);
       if (dev.fcmToken) {
-        const lastChecked = lastFcmPresenceCheckMs.get(dev.deviceId) || 0;
+        const redis = getRedisClient();
+        const fcmCheckKey = `fcm:presence_check:${dev.deviceId}`;
         // 10M+ scalable exponential backoff: 2m -> 10m -> 30m -> 2h -> 6h
         const checkIntervalMs = isAdminDisabled
           ? 60_000
@@ -1890,8 +1923,18 @@ export const processPendingAppRemovals = async () => {
               : silenceDurationSec < 7200
                 ? 5_400_000 // ~30m -> ~2h
                 : 21_600_000; // >=2h -> every 6h
-        if (now - lastChecked >= checkIntervalMs) {
-          lastFcmPresenceCheckMs.set(dev.deviceId, now);
+
+        let shouldRunFcmCheck = false;
+        if (redis && redis.status === 'ready') {
+          const setOk = await redis.set(fcmCheckKey, '1', 'PX', checkIntervalMs, 'NX').catch(() => null);
+          shouldRunFcmCheck = setOk === 'OK';
+        } else {
+          const lastChecked = lastFcmPresenceCheckMs.get(dev.deviceId) || 0;
+          shouldRunFcmCheck = now - lastChecked >= checkIntervalMs;
+          if (shouldRunFcmCheck) lastFcmPresenceCheckMs.set(dev.deviceId, now);
+        }
+
+        if (shouldRunFcmCheck) {
           try {
             const rawFcmToken = decryptText(dev.fcmToken, dev.deviceId);
             if (!rawFcmToken || rawFcmToken.trim().length < 20) {
@@ -1936,9 +1979,10 @@ export const processPendingAppRemovals = async () => {
         await Device.updateOne({ _id: dev._id }, { $set: { fcmUnregisteredAt: null } }).catch(() => {});
       }
     }
-  } catch (err: any) {
-    console.error('[PROCESS-PENDING-REMOVALS-ERROR]', err?.message);
-  }
+    } catch (err: any) {
+      console.error('[PROCESS-PENDING-REMOVALS-ERROR]', err?.message);
+    }
+  });
 };
 
 export const reportAppRemoved = async (req: any, res: Response) => {

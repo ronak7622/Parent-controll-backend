@@ -1,7 +1,7 @@
 import { LiveUsage } from '../models/LiveUsage';
 import { Subscription } from '../models/Subscription';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
-import { getRedisClient } from './cache.service';
+import { getRedisClient, cacheService } from './cache.service';
 import { ConfigService } from './ConfigService';
 import { sendLocalizedFcmTopicNotification } from './fcm.service';
 import { DEFAULT_TZ_OFFSET_MINUTES, getDateStringInTimeZone, getDayBounds } from '../utils/date.utils';
@@ -162,36 +162,38 @@ export class LiveUsageService {
     if (this.sweepTimer) return;
     this.sweepTimer = setInterval(async () => {
       const redis = getRedisClient();
-      if (!redis) return;
-      try {
-        const ids = await redis.smembers(this.REDIS_ACTIVE_SET);
-        if (!ids || ids.length === 0) return;
-        const nowMs = Date.now();
-        for (const id of ids) {
-          const raw = await redis.get(`${this.REDIS_SESS_PREFIX}${id}`);
-          if (!raw) {
-            await redis.srem(this.REDIS_ACTIVE_SET, id);
-            continue;
-          }
-          const s = this.deserializeSession(raw);
-          if (!s || s.isEnded) {
-            await redis.srem(this.REDIS_ACTIVE_SET, id);
-            continue;
-          }
-          if (s.mediaStartedAt) {
-            const allowedMs = (s.allowedSeconds > 0 ? s.allowedSeconds : s.allowedMinutes * 60) * 1000;
-            const cutoffAt = s.mediaStartedAt.getTime() + allowedMs;
-            if (nowMs >= cutoffAt) {
-              if (!this.activeSessions.has(s.sessionId)) {
-                this.activeSessions.set(s.sessionId, s);
-              }
-              await this.cutoffSession(s.sessionId);
+      if (!redis || redis.status !== 'ready') return;
+      await cacheService.withDistributedLock('live_usage_sweep', 14_000, async () => {
+        try {
+          const ids = await redis.smembers(this.REDIS_ACTIVE_SET);
+          if (!ids || ids.length === 0) return;
+          const nowMs = Date.now();
+          for (const id of ids) {
+            const raw = await redis.get(`${this.REDIS_SESS_PREFIX}${id}`);
+            if (!raw) {
+              await redis.srem(this.REDIS_ACTIVE_SET, id);
+              continue;
             }
-          } else if (nowMs - s.startedAt.getTime() > 90_000) {
-            await this.cancelSession(s.sessionId, s.deviceId, s.parentSocketId);
+            const s = this.deserializeSession(raw);
+            if (!s || s.isEnded) {
+              await redis.srem(this.REDIS_ACTIVE_SET, id);
+              continue;
+            }
+            if (s.mediaStartedAt) {
+              const allowedMs = (s.allowedSeconds > 0 ? s.allowedSeconds : s.allowedMinutes * 60) * 1000;
+              const cutoffAt = s.mediaStartedAt.getTime() + allowedMs;
+              if (nowMs >= cutoffAt) {
+                if (!this.activeSessions.has(s.sessionId)) {
+                  this.activeSessions.set(s.sessionId, s);
+                }
+                await this.cutoffSession(s.sessionId);
+              }
+            } else if (nowMs - s.startedAt.getTime() > 90_000) {
+              await this.cancelSession(s.sessionId, s.deviceId, s.parentSocketId);
+            }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      });
     }, 15_000);
     if (this.sweepTimer.unref) this.sweepTimer.unref();
   }
@@ -554,8 +556,17 @@ export class LiveUsageService {
       this.findSessionFromRedis(key).then((remote) => {
         if (remote && !remote.mediaStartedAt && !remote.isEnded) {
           remote.mediaStartedAt = new Date();
-          if (childSocketId) remote.childSocketId = childSocketId;
+          if (childSocketId) {
+            remote.childSocketId = childSocketId;
+            this.socketToSession.set(childSocketId, remote.sessionId);
+          }
+          if (remote.cutoffTimer) clearTimeout(remote.cutoffTimer);
+          const cutoffDurationMs = (remote.allowedSeconds > 0 ? remote.allowedSeconds : remote.allowedMinutes * 60) * 1000;
+          remote.cutoffTimer = setTimeout(async () => {
+            await LiveUsageService.cutoffSession(remote.sessionId);
+          }, cutoffDurationMs);
           this.activeSessions.set(remote.sessionId, remote);
+          this.deviceToSession.set(remote.deviceId, remote.sessionId);
           this.persistSessionToRedis(remote).catch(() => {});
         }
       }).catch(() => {});

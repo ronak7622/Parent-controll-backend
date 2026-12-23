@@ -8,7 +8,7 @@ import { activateQueuedPlanTransition, applyEntitlement } from '../services/enti
 import { syncRazorpayOrderPaymentStatus } from '../services/razorpayEntitlement.service';
 import { fetchRazorpayPaymentRefunds, fetchRazorpayRefund, isRazorpayConfigured } from '../services/razorpay.service';
 import { processVerifiedRazorpayWebhookEvent } from '../queues/razorpayWebhook.queue';
-import { getRedisClient } from '../services/cache.service';
+import { getRedisClient, cacheService } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { StorageDeleteService } from '../services/StorageDeleteService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
@@ -22,6 +22,7 @@ export class SubscriptionJob {
    * Run Subscription Expiry, Queued Plan Activation & Grace State Machine (Paginating 10M safe scan)
    */
   static async processSubscriptionLifecycle(): Promise<void> {
+    await cacheService.withDistributedLock('subscription_lifecycle', 55_000, async () => {
     const now = new Date();
     try {
       const getGraceMs = (sub: any) => {
@@ -106,13 +107,20 @@ export class SubscriptionJob {
       }).limit(500);
 
       // Also reconcile any parents whose StorageUsage has totalBytes > 0 but their subscription is not active
-      const dirtyUsages = await StorageUsage.find({ totalBytes: { $gt: 0 } }).limit(200);
+      // Stream via cursor and skip active subscriptions so active users never starve expired/orphan cleanup
       const postGraceParentIds = new Set<string>(postGraceSubs.map((s) => s.parentUserId));
+      const dirtyCursor = StorageUsage.find({ totalBytes: { $gt: 0 } })
+        .select('parentUserId')
+        .lean()
+        .cursor({ batchSize: 200 });
 
-      for (const du of dirtyUsages) {
+      let checkedExpiredCount = 0;
+      for await (const du of dirtyCursor as AsyncIterable<any>) {
+        if (checkedExpiredCount >= 200) break;
         if (!postGraceParentIds.has(du.parentUserId)) {
           const sub = await Subscription.findOne({ parentUserId: du.parentUserId });
           if (!sub || sub.status === 'expired' || (sub.status === 'grace' && sub.graceEndsAt && sub.graceEndsAt.getTime() <= now.getTime())) {
+            checkedExpiredCount++;
             if (sub) {
               postGraceSubs.push(sub);
               postGraceParentIds.add(sub.parentUserId);
@@ -262,6 +270,7 @@ export class SubscriptionJob {
     } catch (err: any) {
       console.error(`[SUBSCRIPTION-JOB-ERROR] ${err?.message}`);
     }
+    });
   }
 
   /**
@@ -493,6 +502,7 @@ export class SubscriptionJob {
    * Run Auto-Delete Cron for parents who enabled Auto-Delete
    */
   static async processAutoDeleteSettings(): Promise<void> {
+    await cacheService.withDistributedLock('auto_delete_settings', 55_000, async () => {
     try {
       const activeDevParentIds = await Device.distinct('parentUserId', { autoDeleteIsEnabled: true });
       const activeAutoDeleteUsers = await User.find({
@@ -514,5 +524,6 @@ export class SubscriptionJob {
     } catch (err: any) {
       console.error(`[AUTO-DELETE-JOB-ERROR] ${err?.message}`);
     }
+    });
   }
 }

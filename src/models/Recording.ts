@@ -44,5 +44,6 @@ const RecordingSchema = new Schema<IRecording>(
 // Index for fast query by device, type, status, and date
 RecordingSchema.index({ deviceId: 1, recordingType: 1, timestamp: -1 });
 RecordingSchema.index({ deviceId: 1, status: 1 });
+RecordingSchema.index({ deviceId: 1, recordingType: 1, status: 1, timestamp: -1 });
 
 export const Recording = mongoose.model<IRecording>('Recording', RecordingSchema);
