@@ -6,12 +6,7 @@ import { getRedisClient } from '../services/cache.service';
 
 const isDevPrivateBypass = (req: any): boolean => {
   if (process.env.NODE_ENV === 'production') return false;
-  if (process.env.NODE_ENV === 'development') return true;
-  const ip = req.ip || '';
-  return (
-    typeof ip === 'string' &&
-    (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))
-  );
+  return process.env.NODE_ENV === 'development';
 };
 
 const extractVerifiedBearerKey = (req: any): string | null => {
@@ -21,7 +16,7 @@ const extractVerifiedBearerKey = (req: any): string | null => {
   const auth = req.headers?.authorization;
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
     try {
-      const dec = jwt.verify(auth.slice(7), config.jwtSecret) as any;
+      const dec = jwt.verify(auth.slice(7), config.jwtSecret, { algorithms: ['HS256'] }) as any;
       if (dec?.userId || dec?.id || dec?._id) return `user_${dec.userId || dec.id || dec._id}`;
       if (dec?.kind === 'device' && dec?.deviceId) return `device_${dec.deviceId}`;
     } catch {}
@@ -59,14 +54,6 @@ export const apiRateLimiter = rateLimit({
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return authKey;
-
-    const deviceId =
-      req.headers['x-device-id'] ||
-      req.params?.deviceId ||
-      req.query?.deviceId ||
-      req.body?.deviceId;
-    if (deviceId) return `device_${deviceId}`;
-
     return req.ip || 'unknown_ip';
   },
   message: {
@@ -100,9 +87,6 @@ export const mediaRateLimiter = rateLimit({
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return authKey;
-    const deviceId =
-      req.headers['x-device-id'] || req.params?.deviceId || req.query?.deviceId || req.body?.deviceId;
-    if (deviceId) return `device_${deviceId}`;
     return req.ip || 'unknown_ip';
   },
   message: {
@@ -133,9 +117,6 @@ export const ingestRateLimiter = rateLimit({
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return `ingest_${authKey}`;
-    const deviceId =
-      req.headers['x-device-id'] || req.params?.deviceId || req.query?.deviceId || req.body?.deviceId;
-    if (deviceId) return `ingest_device_${deviceId}`;
     return req.ip || 'unknown_ip';
   },
   message: {

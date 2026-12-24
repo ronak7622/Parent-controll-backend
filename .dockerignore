@@ -4,9 +4,15 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+server.env
+server.env.*
+*.env.txt
 .git
 .gitignore
 docker-compose.yml
 .dockerignore
 public/uploads/*
+clear_all_db.js
+reset_inflated_usage.js
+scratch_inspect.js
 *.md

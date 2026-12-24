@@ -223,10 +223,16 @@ export async function resolveAndGrantRazorpayOrderGroup(
 
     const expectedRzpAmount = Number((primaryOrder.metadata as any)?.rzpAmount || 0);
     const expectedRzpCurrency = primaryOrder.currency === '₹' ? 'INR' : 'USD';
+    if (expectedRzpAmount > 0 && typeof verifiedPayAmt !== 'number') {
+      throw new PaymentMismatchError('Unable to verify paid amount from payment gateway. Please retry shortly.');
+    }
     if (expectedRzpAmount > 0 && typeof verifiedPayAmt === 'number' && verifiedPayAmt !== expectedRzpAmount) {
       throw new PaymentMismatchError(
         `Paid amount (${verifiedPayAmt}) does not match expected order amount (${expectedRzpAmount}).`
       );
+    }
+    if (verifyPaymentViaGateway && paymentId && !verifiedPayCurr) {
+      throw new PaymentMismatchError('Unable to verify paid currency from payment gateway. Please retry shortly.');
     }
     if (verifiedPayCurr && String(verifiedPayCurr).toUpperCase() !== expectedRzpCurrency) {
       throw new PaymentMismatchError(

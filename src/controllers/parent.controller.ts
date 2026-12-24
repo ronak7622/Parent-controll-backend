@@ -32,6 +32,9 @@ import {
   buildPaginationMeta,
   findWithCursorOrPage,
   buildCursorPaginationMeta,
+  decodeTimeCursor,
+  encodeTimeCursor,
+  applyTimeCursorFilter,
 } from '../dal/db.dal';
 import { cacheService } from '../services/cache.service';
 import { StorageAccountingService } from '../services/StorageAccountingService';
@@ -199,8 +202,22 @@ export const getBrowserHistory = async (req: AuthRequest, res: Response) => {
  */
 export const deleteBrowserHistory = async (req: AuthRequest, res: Response) => {
   try {
+    const parentUserId = req.user?.userId;
+    if (!parentUserId) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
     const { id } = req.params;
-    await BrowserHistory.deleteMany({ $or: [{ _id: id }, { id }] });
+    const ownedDevices = await Device.find({ parentUserId }).select('deviceId').lean();
+    const ownedDeviceIds = ownedDevices.map((d: any) => d.deviceId).filter(Boolean);
+    if (ownedDeviceIds.length === 0) {
+      return res.status(403).json({ success: false, message: 'No owned devices found' });
+    }
+    const idOrFilters: any[] = [{ id }];
+    if (mongoose.isValidObjectId(id)) idOrFilters.push({ _id: id });
+    await BrowserHistory.deleteMany({
+      deviceId: { $in: ownedDeviceIds },
+      $or: idOrFilters,
+    });
     return res.json({ success: true, message: 'Browser history record deleted' });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -218,14 +235,24 @@ export const deleteBrowserHistoryBatch = async (req: AuthRequest, res: Response)
     }
     const { ids } = req.body;
     if (Array.isArray(ids) && ids.length > 0) {
+      const cleanIds = ids
+        .slice(0, 500)
+        .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x: string) => x.trim());
+      if (cleanIds.length === 0) {
+        return res.status(400).json({ success: false, message: 'No valid IDs provided' });
+      }
+      const objectIds = cleanIds.filter((x: string) => mongoose.isValidObjectId(x));
       const ownedDevices = await Device.find({ parentUserId }).select('deviceId').lean();
       const ownedDeviceIds = ownedDevices.map((d: any) => d.deviceId).filter(Boolean);
       if (ownedDeviceIds.length === 0) {
         return res.status(403).json({ success: false, message: 'No owned devices found' });
       }
+      const idOrFilters: any[] = [{ id: { $in: cleanIds } }];
+      if (objectIds.length > 0) idOrFilters.push({ _id: { $in: objectIds } });
       await BrowserHistory.deleteMany({
         deviceId: { $in: ownedDeviceIds },
-        $or: [{ _id: { $in: ids } }, { id: { $in: ids } }],
+        $or: idOrFilters,
       });
     }
     return res.json({ success: true, message: 'Batch browser history records deleted' });
@@ -1061,51 +1088,90 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
     }
 
     // Filter by specific phone number (for contact detail view)
-    if (phoneNumber) {
-      const cleanTarget = (phoneNumber as string).replace(/[^0-9]/g, '');
-      const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
-      const flexRegex = lastDigits.split('').join('[^0-9]*');
-      const encTarget = encryptDeterministic(String(phoneNumber).trim(), targetDeviceId);
-      query.$or = [
-        { phoneNumber: phoneNumber },
-        { phoneNumber: encTarget },
-        ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : [])
-      ];
+    if (phoneNumber && String(phoneNumber).trim().length > 0) {
+      query.$or = buildPhoneMatchClauses(String(phoneNumber), targetDeviceId);
     }
 
-    // Search query (matches contact name or phone number)
-    if (search) {
-      const searchStr = (search as string).trim();
-      const searchRegex = new RegExp(searchStr, 'i');
-      if (query.$or) {
-        query.$and = [
-          { $or: query.$or },
-          { $or: [{ contactName: searchRegex }, { phoneNumber: searchRegex }] }
-        ];
-        delete query.$or;
-      } else {
-        query.$or = [
-          { contactName: searchRegex },
-          { phoneNumber: searchRegex }
-        ];
-      }
-    }
-
+    // Encrypted contactName/phoneNumber cannot be matched via Mongo $regex; handle ?search= after decrypting.
+    const searchStr = typeof search === 'string' ? search.trim() : '';
+    const hasSearchFilter = searchStr.length > 0;
     const hasPageOrLimit = page !== undefined || limit !== undefined;
-    const [pageRes, recordings] = await Promise.all([
-      findWithCursorOrPage({
-        model: CallLog,
-        query,
-        sortField: 'timestamp',
-        cursorRaw: cursor || before,
-        pageRaw: page,
-        limitRaw: limit,
-        maxLimit: 200,
-        defaultLimit: hasPageOrLimit ? 50 : 200,
-        useReadReplica: false,
-      }),
-      CallRecording.find({ deviceId: { $in: [deviceId, targetDeviceId] } }).sort({ timestamp: -1 }).limit(100),
-    ]);
+
+    let pageRes: {
+      docs: any[];
+      pageNum: number;
+      limitNum: number;
+      hasMore: boolean;
+      nextCursor: string | null;
+      total?: number;
+      totalPages?: number;
+    };
+
+    const recordingsPromise = CallRecording.find({ deviceId: { $in: [deviceId, targetDeviceId] } })
+      .sort({ timestamp: -1 })
+      .limit(100);
+
+    if (hasSearchFilter) {
+      const { pageNum, limitNum, skip } = parsePageParams(page, limit, 200, hasPageOrLimit ? 50 : 200);
+      const cursorDate = decodeTimeCursor(cursor || before);
+      const effectiveQuery = cursorDate ? applyTimeCursorFilter(query, cursorDate, 'timestamp') : query;
+
+      const [candidateLogs, recordingsList] = await Promise.all([
+        CallLog.find(effectiveQuery).sort({ timestamp: -1 }).limit(3000).lean(),
+        recordingsPromise,
+      ]);
+
+      const searchLower = searchStr.toLowerCase();
+      const searchDigits = searchStr.replace(/[^0-9]/g, '');
+      const matchedLogs: any[] = [];
+      for (const l of candidateLogs as any[]) {
+        const decPhone = decryptDeterministic(l.phoneNumber, targetDeviceId);
+        const decName = decryptText(l.contactName, targetDeviceId);
+        const phoneMatch =
+          decPhone.toLowerCase().includes(searchLower) ||
+          (searchDigits.length >= 2 && decPhone.replace(/[^0-9]/g, '').includes(searchDigits));
+        const nameMatch = decName.toLowerCase().includes(searchLower);
+        if (phoneMatch || nameMatch) {
+          matchedLogs.push({ ...l, _decPhone: decPhone, _decName: decName });
+        }
+      }
+
+      const startIdx = cursorDate ? 0 : skip;
+      const sliced = matchedLogs.slice(startIdx, startIdx + limitNum);
+      const hasMore = matchedLogs.length > startIdx + limitNum;
+      const nextCursor = hasMore && sliced.length > 0 ? encodeTimeCursor(sliced[sliced.length - 1], 'timestamp') : null;
+      pageRes = {
+        docs: sliced,
+        pageNum,
+        limitNum,
+        hasMore,
+        nextCursor,
+        ...(!cursorDate && pageNum === 1
+          ? {
+              total: matchedLogs.length,
+              totalPages: limitNum > 0 ? Math.max(1, Math.ceil(matchedLogs.length / limitNum)) : 1,
+            }
+          : {}),
+      };
+      var recordings = recordingsList;
+    } else {
+      const [paginated, recordingsList] = await Promise.all([
+        findWithCursorOrPage({
+          model: CallLog,
+          query,
+          sortField: 'timestamp',
+          cursorRaw: cursor || before,
+          pageRaw: page,
+          limitRaw: limit,
+          maxLimit: 200,
+          defaultLimit: hasPageOrLimit ? 50 : 200,
+          useReadReplica: false,
+        }),
+        recordingsPromise,
+      ]);
+      pageRes = paginated;
+      var recordings = recordingsList;
+    }
     const logs = pageRes.docs;
 
     const targetDev = await Device.findOne({ deviceId: { $in: [deviceId, targetDeviceId] } });
@@ -1153,8 +1219,10 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
     const sanitizedLogs = await Promise.all(
       logs.map(async (l: any) => {
         const obj = l.toObject ? l.toObject() : l;
-        const decPhone = decryptDeterministic(obj.phoneNumber, targetDeviceId);
-        const decName = decryptText(obj.contactName, targetDeviceId);
+        const decPhone = obj._decPhone !== undefined ? obj._decPhone : decryptDeterministic(obj.phoneNumber, targetDeviceId);
+        const decName = obj._decName !== undefined ? obj._decName : decryptText(obj.contactName, targetDeviceId);
+        delete obj._decPhone;
+        delete obj._decName;
         const clean = (decPhone || '').replace(/[^0-9]/g, '');
         const last10 = clean.length >= 7 ? clean.slice(-10) : clean;
         const isTrulyBlocked = obj.isBlocked === true ||
@@ -1207,13 +1275,16 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
  * Block a Phone Number for a Device
  */
 /**
- * Build deterministic + legacy plaintext phone matching clauses for Contact / CallLog queries.
+ * Build deterministic + legacy plaintext phone matching clauses for Contact / CallLog / CallRecording queries.
  */
 function buildPhoneMatchClauses(phoneNumber: string, targetDeviceId: string): Record<string, any>[] {
-  const trimmed = String(phoneNumber || '').trim();
-  const cleanNum = trimmed.replace(/[^0-9]/g, '');
+  const raw = String(phoneNumber || '').trim();
+  const decoded = cleanPhone(raw);
+  const cleanNum = (decoded || raw).replace(/[^0-9]/g, '');
   const last10 = cleanNum.length >= 10 ? cleanNum.slice(-10) : cleanNum;
-  const candidatePlain = new Set<string>([trimmed]);
+  const candidatePlain = new Set<string>();
+  if (raw) candidatePlain.add(raw);
+  if (decoded) candidatePlain.add(decoded);
   if (last10.length >= 7) {
     candidatePlain.add(last10);
     candidatePlain.add(`+91${last10}`);
@@ -1225,9 +1296,10 @@ function buildPhoneMatchClauses(phoneNumber: string, targetDeviceId: string): Re
     exactValues.add(encryptDeterministic(val, targetDeviceId));
   }
   const clauses: Record<string, any>[] = [{ phoneNumber: { $in: Array.from(exactValues) } }];
-  if (cleanNum.length >= 7) {
+  if (cleanNum.length >= 5) {
+    const flexRegex = last10.split('').join('[^0-9]*');
     // Fallback strictly for legacy unencrypted historical records
-    clauses.push({ phoneNumber: { $not: /^enc:/, $regex: last10 } });
+    clauses.push({ phoneNumber: { $not: /^enc:/, $regex: flexRegex, $options: 'i' } });
   }
   return clauses;
 }
@@ -2161,21 +2233,8 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
       deviceId: { $in: [deviceId, targetDeviceId] },
     };
 
-    if (phoneNumber) {
-      const rawPhone = String(phoneNumber).trim();
-      const decodedPhone = cleanPhone(rawPhone);
-      const cleanTarget = decodedPhone.replace(/[^0-9]/g, '');
-      const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
-      const flexRegex = lastDigits.split('').join('[^0-9]*');
-      const encDecoded = encryptDeterministic(decodedPhone, targetDeviceId);
-      const encRaw = encryptDeterministic(rawPhone, targetDeviceId);
-      query.$or = [
-        { phoneNumber: rawPhone },
-        { phoneNumber: decodedPhone },
-        { phoneNumber: encDecoded },
-        ...(encRaw !== encDecoded ? [{ phoneNumber: encRaw }] : []),
-        ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : []),
-      ];
+    if (phoneNumber && String(phoneNumber).trim().length > 0) {
+      query.$or = buildPhoneMatchClauses(String(phoneNumber), targetDeviceId);
     }
 
     if (date) {
@@ -2376,14 +2435,8 @@ export const deleteCallRecordingsForDay = async (req: AuthRequest, res: Response
       timestamp: { $gte: bounds.start, $lte: bounds.end },
     };
 
-    if (phoneNumber) {
-      const cleanTarget = (phoneNumber as string).replace(/[^0-9]/g, '');
-      const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
-      const flexRegex = lastDigits.split('').join('[^0-9]*');
-      query.$or = [
-        { phoneNumber: phoneNumber },
-        ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : []),
-      ];
+    if (phoneNumber && String(phoneNumber).trim().length > 0) {
+      query.$or = buildPhoneMatchClauses(String(phoneNumber), targetDeviceId);
     }
 
     const docs = await CallRecording.find(query).select('_id mediaUrl audioUrl fileSizeBytes deviceId');
@@ -2435,14 +2488,8 @@ export const deleteAllCallRecordings = async (req: AuthRequest, res: Response) =
       deviceId: { $in: [deviceId, targetDeviceId] },
     };
 
-    if (phoneNumber) {
-      const cleanTarget = (phoneNumber as string).replace(/[^0-9]/g, '');
-      const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
-      const flexRegex = lastDigits.split('').join('[^0-9]*');
-      query.$or = [
-        { phoneNumber: phoneNumber },
-        ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : []),
-      ];
+    if (phoneNumber && String(phoneNumber).trim().length > 0) {
+      query.$or = buildPhoneMatchClauses(String(phoneNumber), targetDeviceId);
     }
 
     const docs = await CallRecording.find(query).select('_id mediaUrl audioUrl fileSizeBytes deviceId');
@@ -2988,18 +3035,8 @@ export const deleteAppLimit = async (req: AuthRequest, res: Response) => {
   }
 };
 
-const buildPhoneNumberMatchOr = (phoneNumber: string, targetDeviceId: string) => {
-  const trimmed = String(phoneNumber).trim();
-  const cleanTarget = trimmed.replace(/[^0-9]/g, '');
-  const lastDigits = cleanTarget.length >= 10 ? cleanTarget.slice(-10) : cleanTarget;
-  const flexRegex = lastDigits.split('').join('[^0-9]*');
-  const encTarget = encryptDeterministic(trimmed, targetDeviceId);
-  return [
-    { phoneNumber },
-    { phoneNumber: encTarget },
-    ...(lastDigits.length >= 5 ? [{ phoneNumber: { $regex: flexRegex, $options: 'i' } }] : []),
-  ];
-};
+const buildPhoneNumberMatchOr = (phoneNumber: string, targetDeviceId: string) =>
+  buildPhoneMatchClauses(phoneNumber, targetDeviceId);
 
 /**
  * Delete Call Logs for a specific date (Parent App / Database only)

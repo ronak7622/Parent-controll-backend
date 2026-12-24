@@ -22,14 +22,18 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
 
   const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, config.jwtSecret) as {
-      userId: string;
+    const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as {
+      userId?: string;
+      kind?: string;
       sessionId?: string;
       phoneNumber?: string;
       email?: string;
       firebaseUid?: string;
     };
-    req.user = decoded;
+    if (decoded.kind === 'device' || !decoded.userId) {
+      return res.status(401).json({ success: false, message: 'Invalid parent authentication token' });
+    }
+    req.user = { ...decoded, userId: decoded.userId };
 
     // Single active session enforcement across all platforms (fail-closed via DB fallback if Redis misses)
     if (decoded.sessionId) {
@@ -136,7 +140,7 @@ export const authenticateDevice = async (req: DeviceAuthRequest, res: Response, 
 
   const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, config.jwtSecret) as { deviceId: string; kind: string };
+    const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as { deviceId: string; kind: string };
     if (decoded.kind !== 'device' || !decoded.deviceId) {
       return res.status(401).json({ success: false, message: 'Invalid device authentication token' });
     }
@@ -235,8 +239,10 @@ export const optionalAuthenticateJwt = (req: AuthRequest, res: Response, next: N
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
     try {
-      const decoded = jwt.verify(token, config.jwtSecret) as { userId: string; phoneNumber: string };
-      req.user = decoded;
+      const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as { userId?: string; kind?: string; phoneNumber?: string };
+      if (decoded.kind !== 'device' && decoded.userId) {
+        req.user = { userId: decoded.userId, phoneNumber: decoded.phoneNumber };
+      }
     } catch (_: any) {}
   }
   next();
@@ -245,7 +251,7 @@ export const optionalAuthenticateJwt = (req: AuthRequest, res: Response, next: N
 export const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction) => {
   authenticateJwt(req, res, async () => {
     try {
-      const rawAdmins = process.env.ADMIN_EMAILS || 'ronakvora47@gmail.com';
+      const rawAdmins = process.env.ADMIN_EMAILS || '';
       const adminSet = new Set(
         rawAdmins
           .split(',')

@@ -64,7 +64,8 @@ export const generatePairingCode = async (req: any, res: Response) => {
       return res.status(401).json({ success: false, message: 'Parent authentication required' });
     }
 
-    const code = customCode || crypto.randomInt(100000, 1000000).toString();
+    // Always generate cryptographically secure pairing code server-side (ignore client-supplied code)
+    const code = crypto.randomInt(100000, 1000000).toString();
     const encCode = encryptDeterministic(code, 'system_pairing');
     const pairingCodeExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const isObjId = mongoose.isValidObjectId(deviceId);
@@ -93,6 +94,19 @@ export const generatePairingCode = async (req: any, res: Response) => {
         return res.status(403).json({ success: false, message: 'Unauthorized or device not found' });
       }
     } else {
+      // Prevent takeover of another parent's active pairing code session
+      const existingConflict = await Device.findOne({
+        pairingCode: { $in: [code, encCode] },
+        parentUserId: { $ne: parentUserId },
+        pairingCodeExpiresAt: { $gt: new Date() },
+      }).select('_id').lean();
+      if (existingConflict) {
+        return res.status(409).json({
+          success: false,
+          message: 'This pairing code is currently in use. Please generate a new code.',
+        });
+      }
+
       if (parentUserId) {
         await Device.deleteMany({
           parentUserId,
@@ -102,7 +116,14 @@ export const generatePairingCode = async (req: any, res: Response) => {
       }
       const targetDeviceId = `session_${code}`;
       await Device.findOneAndUpdate(
-        { pairingCode: { $in: [code, encCode] } },
+        {
+          pairingCode: { $in: [code, encCode] },
+          $or: [
+            { parentUserId },
+            { parentUserId: null },
+            { pairingCodeExpiresAt: { $lte: new Date() } },
+          ],
+        },
         {
           deviceId: targetDeviceId,
           deviceName: deviceName || 'Child Device',
@@ -168,10 +189,6 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         ? targetDevice.deviceName
         : (modelName.length > 0 ? modelName : 'Child Device');
 
-      const plainSecret = targetDevice.secretCode
-        ? (decryptDeterministic(targetDevice.secretCode, targetDevice.deviceId) || targetDevice.secretCode)
-        : '';
-      const cleanSecret = plainSecret.startsWith('scrypt:') ? '' : plainSecret;
       const gp = targetDevice.grantedPermissions || {};
       const isAppHiddenVal = typeof gp.HIDE_APP !== 'undefined'
         ? Boolean(gp.HIDE_APP)
@@ -244,7 +261,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       try {
-        const decoded = jwt.verify(authHeader.split(' ')[1], config.jwtSecret) as any;
+        const decoded = jwt.verify(authHeader.split(' ')[1], config.jwtSecret, { algorithms: ['HS256'] }) as any;
         if (decoded?.kind === 'device' && decoded?.deviceId === initialDevice.deviceId) {
           isAuthorizedSetupCaller = true;
         } else if (decoded?.userId && initialDevice.parentUserId && String(initialDevice.parentUserId) === String(decoded.userId)) {
@@ -473,28 +490,47 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
     const newParentUserId = parentUserId ? parentUserId.toString() : null;
 
     if (previousParentUserId && newParentUserId && previousParentUserId !== newParentUserId) {
-      console.log(`[PAIRING-CODE-OWNERSHIP-TRANSFER] Device ${device.deviceId} transferred from parent ${previousParentUserId} to parent ${newParentUserId}. Archiving historical records for prior parent.`);
+      console.log(`[PAIRING-CODE-OWNERSHIP-TRANSFER] Device hash=${hashId(device.deviceId)} transferred from parent hash=${hashId(previousParentUserId)} to parent hash=${hashId(newParentUserId)}. Archiving historical records for prior parent.`);
       await archiveDeviceDataForPreviousParent(device.deviceId, previousParentUserId);
     }
 
-    device.parentUserId = parentUserId as any;
-    device.isPaired = true;
-    device.isOnline = true;
-    device.lastSeenAt = new Date();
-    device.appRemoved = false;
-    device.appRemovedAt = null;
-    device.appRemovedNotifiedAt = null;
-    device.adminDisabledPendingRemoval = false;
-    device.adminDisabledAt = null;
+    const updateFields: Record<string, any> = {
+      parentUserId: parentUserId as any,
+      isPaired: true,
+      isOnline: true,
+      lastSeenAt: new Date(),
+      appRemoved: false,
+      appRemovedAt: null,
+      appRemovedNotifiedAt: null,
+      adminDisabledPendingRemoval: false,
+      adminDisabledAt: null,
+    };
     if (!device.secretCode || device.secretCode.trim().length === 0 || device.secretCode.startsWith('scrypt:')) {
       const fallbackPin = code || (device.pairingCode ? (decryptDeterministic(device.pairingCode, 'system_pairing') || device.pairingCode) : '000000');
-      device.secretCode = encryptDeterministic(fallbackPin, device.deviceId);
+      updateFields.secretCode = encryptDeterministic(fallbackPin, device.deviceId);
     }
-    await device.save();
 
-    console.log(`[PAIRING-SUCCESS] Parent hash=${hashId(parentUserId)} paired with device hash=${hashId(device.deviceId)}`);
+    // Atomic claim prevents concurrent requests from claiming the same pairing code
+    const claimedDevice = await Device.findOneAndUpdate(
+      {
+        _id: device._id,
+        pairingCode: device.pairingCode,
+        $or: [
+          { isPaired: { $ne: true } },
+          { isSetupComplete: { $ne: true } },
+          { reconnectSetupPending: true },
+        ],
+      },
+      { $set: updateFields },
+      { new: true }
+    );
+    if (!claimedDevice) {
+      return res.status(400).json({ success: false, message: 'This pairing code has already been used.' });
+    }
 
-    const deviceData = device.toObject();
+    console.log(`[PAIRING-SUCCESS] Parent hash=${hashId(parentUserId)} paired with device hash=${hashId(claimedDevice.deviceId)}`);
+
+    const deviceData = claimedDevice.toObject();
     delete deviceData.installedApps;
 
     return res.json({
@@ -543,7 +579,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
       const authHeader = req.headers?.authorization;
       if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
         try {
-          const dec = jwt.verify(authHeader.slice(7), config.jwtSecret) as any;
+          const dec = jwt.verify(authHeader.slice(7), config.jwtSecret, { algorithms: ['HS256'] }) as any;
           if (dec?.kind === 'device' && dec?.deviceId === deviceId) {
             authorizedNoCode = true;
           } else if (dec?.userId) {
@@ -619,7 +655,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
     const newParentUserId = targetParentUserId ? targetParentUserId.toString() : null;
 
     if (previousParentUserId && newParentUserId && previousParentUserId !== newParentUserId) {
-      console.log(`[PAIRING-OWNERSHIP-TRANSFER] Device ${deviceId} transferred from parent ${previousParentUserId} to parent ${newParentUserId}. Archiving historical records for prior parent.`);
+      console.log(`[PAIRING-OWNERSHIP-TRANSFER] Device hash=${hashId(deviceId)} transferred from parent hash=${hashId(previousParentUserId)} to parent hash=${hashId(newParentUserId)}. Archiving historical records for prior parent.`);
       await archiveDeviceDataForPreviousParent(deviceId, previousParentUserId);
     }
 
@@ -1038,7 +1074,13 @@ export const disconnectDevice = async (req: any, res: Response) => {
     if (isParentCall && device && device.isSetupComplete && device.secretCode && device.secretCode.trim().length > 0) {
       const trimmedSecret = secretCode ? String(secretCode).trim() : '';
       const decryptedExpected = decryptDeterministic(device.secretCode, targetId) || device.secretCode;
-      const isValid = (trimmedSecret.length > 0 && decryptedExpected === trimmedSecret)
+      const bufProvided = Buffer.from(trimmedSecret, 'utf8');
+      const bufExpected = Buffer.from(decryptedExpected, 'utf8');
+      const isPlainMatch =
+        bufProvided.length > 0 &&
+        bufProvided.length === bufExpected.length &&
+        crypto.timingSafeEqual(bufProvided, bufExpected);
+      const isValid = isPlainMatch
         || (device.secretCode.startsWith('scrypt:') && verifySecret(trimmedSecret, device.secretCode));
       if (!isValid) {
         return res.status(400).json({
@@ -1663,7 +1705,13 @@ export const verifyChildSecretCode = async (req: any, res: Response) => {
 
     const trimmedInput = String(secretCode).trim();
     const decryptedExpected = decryptDeterministic(device.secretCode || '', device.deviceId) || (device.secretCode || '');
-    const isMatch = (trimmedInput.length > 0 && decryptedExpected === trimmedInput)
+    const safePinMatch = (() => {
+      if (trimmedInput.length === 0 || decryptedExpected.length === 0) return false;
+      const a = Buffer.from(trimmedInput, 'utf8');
+      const b = Buffer.from(decryptedExpected, 'utf8');
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    })();
+    const isMatch = safePinMatch
       || (device.secretCode && device.secretCode.startsWith('scrypt:') && verifySecret(trimmedInput, device.secretCode));
 
     if (isMatch) {
@@ -1757,9 +1805,9 @@ export const archiveDeviceDataForPreviousParent = async (deviceId: string, previ
         return Promise.resolve();
       })
     );
-    console.log(`[DATA-ISOLATION] Archived historical records of device ${deviceId} for previous parent ${previousParentUserId}.`);
+    console.log(`[DATA-ISOLATION] Archived historical records of device hash=${hashId(deviceId)} for previous parent hash=${hashId(previousParentUserId)}.`);
   } catch (err: any) {
-    console.error(`[DATA-ISOLATION-ERROR] Failed archiving data for previous parent ${previousParentUserId}:`, err?.message);
+    console.error(`[DATA-ISOLATION-ERROR] Failed archiving data for previous parent hash=${hashId(previousParentUserId)}:`, err?.message);
   }
 };
 

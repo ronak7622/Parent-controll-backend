@@ -16,13 +16,17 @@ export const connectDatabase = async (): Promise<void> => {
     const targetUri = config.mongoUri.replace('localhost', '127.0.0.1');
     const maskedUri = targetUri.replace(/:([^@]+)@/, ':****@');
     console.log(`[DATABASE] Connecting to MongoDB (${maskedUri})...`);
+    const parsedMaxPool = Number(process.env.DB_MAX_POOL_SIZE);
+    const maxPoolSize = Number.isFinite(parsedMaxPool) && parsedMaxPool >= 5 ? Math.floor(parsedMaxPool) : 100;
+    const parsedMinPool = Number(process.env.DB_MIN_POOL_SIZE);
+    const minPoolSize = Number.isFinite(parsedMinPool) && parsedMinPool >= 1 ? Math.floor(parsedMinPool) : 10;
     await mongoose.connect(targetUri, {
       autoIndex: config.env !== 'production',
       serverSelectionTimeoutMS: 5000,
       connectTimeoutMS: 5000,
       socketTimeoutMS: 45000,
-      maxPoolSize: 100,
-      minPoolSize: 10,
+      maxPoolSize,
+      minPoolSize,
     });
     console.log('[DATABASE] Connected to MongoDB successfully.');
   } catch (error) {

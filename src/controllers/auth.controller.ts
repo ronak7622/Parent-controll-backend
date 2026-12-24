@@ -120,7 +120,7 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
     const email = rawEmail ? rawEmail.toLowerCase() : undefined;
     const normEmail = email ? normalizeEmail(email) : undefined;
     const name = decoded.name || (email ? email.split('@')[0] : 'Parent User');
-    const provider = normalizeProvider(decoded.firebase?.sign_in_provider || clientProvider);
+    const provider = normalizeProvider(decoded.firebase?.sign_in_provider);
 
     // Google accounts are auto-verified by Google; password accounts require email verification
     const emailVerified = provider === 'google' ? true : Boolean(decoded.email_verified);

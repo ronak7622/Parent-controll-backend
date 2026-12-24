@@ -363,6 +363,12 @@ export class StorageAccountingService {
   static async getTextStorageBreakdown(deviceId: string, dateStr?: string, tzOffsetMinutes: number = DEFAULT_TZ_OFFSET_MINUTES) {
     if (!deviceId) return { deviceId, date: dateStr || 'all', categories: [], totalBytes: 0, totalCount: 0 };
 
+    const breakdownCacheKey = `text_breakdown:${deviceId}:${dateStr || 'all'}:${tzOffsetMinutes}`;
+    try {
+      const cached = await cacheService.get<any>(breakdownCacheKey);
+      if (cached) return cached;
+    } catch {}
+
     const filter = () => {
       const f: any = { deviceId };
       if (dateStr && dateStr !== 'all' && dateStr.trim() !== '') {
@@ -530,13 +536,17 @@ export class StorageAccountingService {
     const totalBytes = categories.reduce((sum, c) => sum + c.bytes, 0);
     const totalCount = categories.reduce((sum, c) => sum + c.count, 0);
 
-    return {
+    const result = {
       deviceId,
       date: dateStr || 'all',
       categories,
       totalBytes,
       totalCount,
     };
+    try {
+      await cacheService.set(breakdownCacheKey, result, 60);
+    } catch {}
+    return result;
   }
 
   /**

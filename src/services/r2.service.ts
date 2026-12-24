@@ -76,6 +76,9 @@ export const uploadMediaToR2 = async (
   mimeType: string = 'image/webp'
 ): Promise<string> => {
   if (isDummyKey()) {
+    if (config.env === 'production') {
+      throw new Error('[R2-CONFIG-ERROR] Cloudflare R2 credentials are missing in production. Local disk fallback is disabled.');
+    }
     console.log(`[MEDIA-STORAGE] Dev mode (no R2 keys): storing locally (${buffer.length} bytes): ${folder}`);
     return saveToLocalDisk(buffer, folder, extension);
   }
@@ -107,6 +110,9 @@ export const uploadDirectBuffer = async (
 ): Promise<string> => {
   const cleanKey = key.replace(/^\/+/, '');
   if (isDummyKey()) {
+    if (config.env === 'production') {
+      throw new Error('[R2-CONFIG-ERROR] Cloudflare R2 credentials are missing in production. Local disk fallback is disabled.');
+    }
     const targetPath = path.join(__dirname, '../../public/uploads', cleanKey);
     const targetDir = path.dirname(targetPath);
     if (!fs.existsSync(targetDir)) {
@@ -262,9 +268,12 @@ export const deleteMediaFromR2 = async (mediaUrlOrKey: string): Promise<boolean>
     } catch (_e) {}
   }
 
-  // Handle local disk file
-  const localDiskPath = path.join(__dirname, '../../public/uploads', key);
-  if (fs.existsSync(localDiskPath)) {
+  // Handle local disk file (with strict path-traversal containment guard)
+  const uploadsRoot = path.resolve(__dirname, '../../public/uploads');
+  const localDiskPath = path.resolve(uploadsRoot, key);
+  const isInsideUploads =
+    localDiskPath.startsWith(uploadsRoot + path.sep) && !key.includes('\0') && !key.includes('..');
+  if (isInsideUploads && fs.existsSync(localDiskPath)) {
     try {
       fs.unlinkSync(localDiskPath);
       console.log(`[STORAGE-DELETE] Deleted local file: ${localDiskPath}`);

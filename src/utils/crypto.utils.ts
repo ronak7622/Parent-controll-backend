@@ -85,14 +85,19 @@ export const getDeviceDek = (deviceId?: string): Buffer => {
   if (!cleanId) return MASTER_KEY;
 
   let dek = dekCache.get(cleanId);
-  if (!dek) {
-    const rawDek = crypto.hkdfSync('sha256', MASTER_KEY, Buffer.from(cleanId, 'utf8'), Buffer.from('device-dek-v1', 'utf8'), 32);
-    dek = Buffer.from(rawDek);
-    if (dekCache.size > 5000) {
-      dekCache.clear();
-    }
+  if (dek) {
+    // Refresh recency for true O(1) LRU behavior
+    dekCache.delete(cleanId);
     dekCache.set(cleanId, dek);
+    return dek;
   }
+  const rawDek = crypto.hkdfSync('sha256', MASTER_KEY, Buffer.from(cleanId, 'utf8'), Buffer.from('device-dek-v1', 'utf8'), 32);
+  dek = Buffer.from(rawDek);
+  if (dekCache.size >= 5000) {
+    const oldestKey = dekCache.keys().next().value;
+    if (oldestKey !== undefined) dekCache.delete(oldestKey);
+  }
+  dekCache.set(cleanId, dek);
   return dek;
 };
 
@@ -110,7 +115,8 @@ export const encryptText = (text?: string | null, deviceId?: string): string => 
     const tag = cipher.getAuthTag();
     return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
   } catch (error) {
-    return text;
+    console.error('[CRYPTO-ERROR] encryptText failed:', (error as Error)?.message || error);
+    throw error;
   }
 };
 
@@ -150,7 +156,8 @@ export const encryptDeterministic = (val?: string | null, deviceId?: string): st
     const enc = Buffer.concat([cipher.update(val, 'utf8'), cipher.final()]);
     return `enc:det:${iv.toString('hex')}:${enc.toString('hex')}`;
   } catch (error) {
-    return val;
+    console.error('[CRYPTO-ERROR] encryptDeterministic failed:', (error as Error)?.message || error);
+    throw error;
   }
 };
 
@@ -208,7 +215,9 @@ export const verifySecret = (secret: string, stored: string): boolean => {
   if (!secret || !stored) return false;
   const trimmed = secret.trim();
   if (!stored.startsWith('scrypt:')) {
-    return trimmed === stored.trim();
+    const a = Buffer.from(trimmed, 'utf8');
+    const b = Buffer.from(stored.trim(), 'utf8');
+    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
   }
   try {
     const parts = stored.split(':');

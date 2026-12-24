@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { Plan } from '../models/Plan';
 import { AddonPlan } from '../models/AddonPlan';
 import { Order } from '../models/Order';
@@ -470,6 +471,13 @@ export const verifyRazorpayPayment = async (req: Request, res: Response) => {
 
     // Strict client-to-order binding check (prevents paying low-value order and passing high-value internalOrderId)
     if (internalOrderId) {
+      if (!mongoose.isValidObjectId(internalOrderId)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_ORDER_ID',
+          message: 'Invalid order ID format.',
+        });
+      }
       const clientOrder = await Order.findOne({ _id: internalOrderId, parentUserId }).lean();
       if (!clientOrder) {
         return res.status(404).json({
@@ -643,8 +651,14 @@ export const cancelRazorpayPayment = async (req: Request, res: Response) => {
     }
 
     const query: any = { parentUserId };
-    if (internalOrderId) query._id = internalOrderId;
-    else if (providerOrderId) query.providerOrderId = providerOrderId;
+    if (internalOrderId) {
+      if (!mongoose.isValidObjectId(internalOrderId)) {
+        return res.status(400).json({ success: false, code: 'INVALID_ORDER_ID', message: 'Invalid order ID format.' });
+      }
+      query._id = internalOrderId;
+    } else if (providerOrderId) {
+      query.providerOrderId = providerOrderId;
+    }
 
     const primaryOrder = await Order.findOne(query);
     if (!primaryOrder) {

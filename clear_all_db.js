@@ -2,6 +2,10 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 
 async function clearAllDb() {
+  if (process.env.NODE_ENV === 'production') {
+    console.error('REFUSED: clear_all_db.js cannot be run when NODE_ENV=production.');
+    process.exit(1);
+  }
   const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017/child_protect_db';
   console.log('Connecting to MongoDB:', uri);
   await mongoose.connect(uri);

@@ -45,6 +45,40 @@ if (!fs.existsSync(uploadsDir)) {
 
 // Trust reverse proxy hops (Cloudflare + OVH LB) for accurate req.ip without allowing arbitrary XFF spoofing
 app.set('trust proxy', 2);
+app.disable('x-powered-by');
+
+// Core HTTP security headers (equivalent to helmet defaults, zero extra dependency)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  if (config.env === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  }
+  next();
+});
+
+// Production-only safety net: never leak internal error.message/stack on HTTP 500 JSON responses
+if (config.env === 'production') {
+  app.use((_req, res, next) => {
+    const originalJson = res.json.bind(res);
+    res.json = (body: any) => {
+      if (res.statusCode >= 500 && body && typeof body === 'object') {
+        const sanitized = { ...body };
+        if (typeof sanitized.message === 'string') {
+          sanitized.message = 'Internal Server Error';
+        }
+        if (typeof sanitized.error === 'string') {
+          sanitized.error = 'Internal Server Error';
+        }
+        return originalJson(sanitized);
+      }
+      return originalJson(body);
+    };
+    next();
+  });
+}
 
 // Enable Gzip Compression, CORS and scoped JSON Body Parsers
 app.use(compression());
@@ -52,14 +86,24 @@ const allowedOriginsEnv = (process.env.CORS_ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+const defaultProdOrigins = [
+  'https://childprotect.info',
+  'https://www.childprotect.info',
+  'https://api.childprotect.info',
+];
 app.use(
   cors({
-    origin: allowedOriginsEnv.length > 0 ? allowedOriginsEnv : '*',
+    origin:
+      allowedOriginsEnv.length > 0
+        ? allowedOriginsEnv
+        : config.env === 'production'
+          ? defaultProdOrigins
+          : '*',
   })
 );
-const largeJsonParser = express.json({ limit: '50mb' });
+const largeJsonParser = express.json({ limit: '15mb' });
 const defaultJsonParser = express.json({
-  limit: '5mb',
+  limit: '2mb',
   verify: (req: any, _res, buf) => {
     // Preserve rawBody ONLY for Razorpay webhook HMAC verification
     if (req.originalUrl && req.originalUrl.includes('/payment/razorpay/webhook')) {
@@ -75,9 +119,11 @@ app.use(express.urlencoded({ limit: '10mb', extended: true }));
 // Apply rate limiting to API routes
 app.use('/api', apiRateLimiter);
 
-// Serve static uploads with HTTP 206 Partial Content (Range) streaming support
-app.use('/uploads', express.static(uploadsDir));
-app.use('/api/uploads', express.static(uploadsDir));
+// Serve static uploads ONLY outside production (production uses authenticated/signed R2 CDN URLs)
+if (config.env !== 'production') {
+  app.use('/uploads', express.static(uploadsDir));
+  app.use('/api/uploads', express.static(uploadsDir));
+}
 
 // Metrics & Health Checks (restrict /metrics in production via METRICS_SECRET or loopback)
 app.get('/metrics', (req, res, next) => {
@@ -137,9 +183,11 @@ app.set('signalingIo', io.of('/webrtc-signaling'));
 // Global Express Error Handling Middleware
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   console.error('[EXPRESS-GLOBAL-ERROR]', err?.stack || err?.message || err);
-  res.status(err.status || 500).json({
+  const status = typeof err?.status === 'number' ? err.status : 500;
+  const isProd500 = config.env === 'production' && status >= 500;
+  res.status(status).json({
     success: false,
-    message: err.message || 'Internal Server Error',
+    message: isProd500 ? 'Internal Server Error' : (err?.message || 'Internal Server Error'),
   });
 });
 
@@ -149,13 +197,22 @@ process.on('unhandledRejection', (reason: any) => {
 });
 
 process.on('uncaughtException', (error: Error) => {
-  console.error('[UNCAUGHT-EXCEPTION] Suppressed uncaught exception:', error?.stack || error?.message || error);
+  console.error('[UNCAUGHT-EXCEPTION] Fatal uncaught exception:', error?.stack || error?.message || error);
+  if (config.env === 'production') {
+    // Allow container orchestrator / PM2 to restart from a clean state
+    setTimeout(() => process.exit(1), 500).unref();
+  }
 });
 
 // Start Server
 const startServer = async () => {
-  if (config.env === 'production' && config.jwtSecret === 'super_secret_jwt_key_child_protect_2026') {
-    const msg = '[SECURITY-CRITICAL] Default fallback JWT_SECRET is active in production! Set JWT_SECRET in .env immediately.';
+  if (
+    config.env === 'production' &&
+    (!config.jwtSecret ||
+      config.jwtSecret === 'super_secret_jwt_key_child_protect_2026' ||
+      config.jwtSecret.length < 32)
+  ) {
+    const msg = '[SECURITY-CRITICAL] JWT_SECRET is missing, default, or shorter than 32 chars in production! Set a strong JWT_SECRET in .env immediately.';
     console.error(msg);
     throw new Error(msg);
   }
@@ -207,58 +264,70 @@ const startServer = async () => {
     await YouTubeSession.syncIndexes().catch((e: any) => console.warn('[YouTubeSession-Index-Sync]', e?.message));
     await WifiLog.syncIndexes().catch((e: any) => console.warn('[WifiLog-Index-Sync]', e?.message));
     await InternetLog.syncIndexes().catch((e: any) => console.warn('[InternetLog-Index-Sync]', e?.message));
+    // Run i18n migration for plans and addons under the distributed startup lock
+    await runPlanI18nMigration();
   });
   initIngestQueue();
   await initSubscriptionQueue();
   await initRazorpayWebhookQueue();
 
+  const backgroundTimers: NodeJS.Timeout[] = [];
+
   // Run continuous storage auto-delete check every 60 seconds (1 min)
-  setInterval(async () => {
+  backgroundTimers.push(setInterval(async () => {
     try {
-      await SubscriptionJob.processAutoDeleteSettings();
+      await cacheService.withDistributedLock('cron_auto_delete_settings', 55_000, async () => {
+        await SubscriptionJob.processAutoDeleteSettings();
+      });
     } catch (err: any) {
       console.error('[AUTO-DELETE-INTERVAL-ERROR]', err?.message);
     }
-  }, 60000);
+  }, 60000));
 
   // Run payment reconciliation for stuck 'processing' Razorpay orders every 2 minutes
-  setInterval(async () => {
+  backgroundTimers.push(setInterval(async () => {
     try {
-      await SubscriptionJob.processPaymentReconciliation();
+      await cacheService.withDistributedLock('cron_payment_reconcile', 110_000, async () => {
+        await SubscriptionJob.processPaymentReconciliation();
+      });
     } catch (err: any) {
       console.error('[PAYMENT-RECONCILE-INTERVAL-ERROR]', err?.message);
     }
-  }, 120000);
+  }, 120000));
 
   // Fallback reconciliation for multi-day pending Razorpay refunds (if refund.processed/failed webhook was missed) every 15 minutes
-  setInterval(async () => {
+  backgroundTimers.push(setInterval(async () => {
     try {
-      await SubscriptionJob.processPendingRefundReconciliation();
+      await cacheService.withDistributedLock('cron_refund_reconcile', 120_000, async () => {
+        await SubscriptionJob.processPendingRefundReconciliation();
+      });
     } catch (err: any) {
       console.error('[REFUND-RECONCILE-INTERVAL-ERROR]', err?.message);
     }
-  }, 900000);
+  }, 900000));
 
   // Run verification for devices with admin disabled (confirms true uninstallation vs permission toggle) every 60 seconds
-  setInterval(async () => {
+  backgroundTimers.push(setInterval(async () => {
     try {
-      const { processPendingAppRemovals } = require('./controllers/device.controller');
-      await processPendingAppRemovals();
+      await cacheService.withDistributedLock('cron_pending_app_removals', 55_000, async () => {
+        const { processPendingAppRemovals } = require('./controllers/device.controller');
+        await processPendingAppRemovals();
+      });
     } catch (err: any) {
       console.error('[PROCESS-PENDING-REMOVALS-INTERVAL-ERROR]', err?.message);
     }
-  }, 60000);
+  }, 60000));
 
   // Retry failed R2 deletions every 5 minutes (10M-scale safety net; 0 DB overhead when no failures)
-  setInterval(async () => {
+  backgroundTimers.push(setInterval(async () => {
     try {
-      await processPendingR2Deletes();
+      await cacheService.withDistributedLock('cron_r2_pending_deletes', 120_000, async () => {
+        await processPendingR2Deletes();
+      });
     } catch (err: any) {
       console.error('[R2-RETRY-INTERVAL-ERROR]', err?.message);
     }
-  }, 300000);
-  // Run i18n migration for plans and addons
-  await runPlanI18nMigration();
+  }, 300000));
 
   server.listen(config.port, '0.0.0.0', () => {
     console.log(`=======================================================`);
@@ -275,6 +344,9 @@ const startServer = async () => {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`[SHUTDOWN] Received ${signal}. Draining connections cleanly...`);
+    for (const t of backgroundTimers) {
+      clearInterval(t);
+    }
     const forceTimer = setTimeout(() => process.exit(1), 15000);
     forceTimer.unref();
     try {

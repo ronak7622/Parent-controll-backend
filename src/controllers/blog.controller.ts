@@ -86,6 +86,7 @@ export const getPublicBlogSlugs = async (_req: Request, res: Response) => {
     const docs = await Blog.find({ status: 'published' })
       .select('slug updatedAt publishedAt')
       .sort({ publishedAt: -1 })
+      .limit(5000)
       .lean();
 
     const slugs = docs.map((d: any) => ({
@@ -159,6 +160,7 @@ export const getAdminBlogs = async (_req: Request, res: Response) => {
   try {
     const docs = await Blog.find({})
       .sort({ updatedAt: -1, createdAt: -1 })
+      .limit(500)
       .lean();
     const blogs = docs.map((d: any) => ({
       ...d,

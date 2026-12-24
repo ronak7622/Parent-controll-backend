@@ -99,9 +99,19 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
+  const defaultProdOrigins = [
+    'https://childprotect.info',
+    'https://www.childprotect.info',
+    'https://api.childprotect.info',
+  ];
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: allowedCorsOrigins.length > 0 ? allowedCorsOrigins : '*',
+      origin:
+        allowedCorsOrigins.length > 0
+          ? allowedCorsOrigins
+          : config.env === 'production'
+            ? defaultProdOrigins
+            : '*',
       methods: ['GET', 'POST'],
     },
     pingInterval: 30000,
@@ -149,7 +159,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       }
 
       if (token) {
-        const decoded: any = jwt.verify(token, config.jwtSecret);
+        const decoded: any = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
         const active = await verifySocketAuthActive(decoded);
         if (!active) {
           return next(new Error('SESSION_REVOKED'));
@@ -182,10 +192,23 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         const payloadToken = data.token || data.jwt || data.parentToken || data.deviceToken;
         if (payloadToken) {
           try {
-            auth = jwt.verify(payloadToken, config.jwtSecret);
-            socket.data.auth = auth;
+            const verified = jwt.verify(payloadToken, config.jwtSecret, { algorithms: ['HS256'] });
+            if (await verifySocketAuthActive(verified)) {
+              auth = verified;
+              socket.data.auth = auth;
+            } else {
+              socket.emit('error', { message: 'Session revoked or device unpaired' });
+              socket.disconnect(true);
+              return;
+            }
           } catch (_) {}
         }
+      }
+
+      if (auth && !(await verifySocketAuthActive(auth))) {
+        socket.emit('error', { message: 'Session revoked or device unpaired' });
+        socket.disconnect(true);
+        return;
       }
 
       if (auth && (auth.userId || auth.id || auth._id)) {
@@ -199,12 +222,6 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       if (!auth) {
         console.warn(`[WEBRTC-ROOM] Unauthenticated join attempt for socket ${socket.id}`);
         socket.emit('error', { message: 'Unauthorized room join: Missing token' });
-        return;
-      }
-
-      if (!(await verifySocketAuthActive(auth))) {
-        socket.emit('error', { message: 'Session revoked or device unpaired' });
-        socket.disconnect(true);
         return;
       }
 
@@ -717,8 +734,10 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     });
 
     socket.on('remote-command-ack', (data: any) => {
+      if (!socket.data.auth) return;
       const ackId = data?.ackId;
       if (!ackId) return;
+      if (data?.deviceId && !isSocketAuthorizedForDevice(socket, data.deviceId)) return;
       if (!resolveLocalAck(ackId, undefined, data) && ackPubRedis && ackPubRedis.status === 'ready') {
         ackPubRedis.publish(ACK_RELAY_CHANNEL, JSON.stringify({ ackId, data })).catch(() => {});
       }

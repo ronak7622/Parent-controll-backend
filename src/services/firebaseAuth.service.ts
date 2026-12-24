@@ -81,8 +81,8 @@ export async function deleteFirebaseUser(uid: string): Promise<void> {
     await admin.auth().deleteUser(uid);
     console.log('[FirebaseAuth] Firebase user DELETED. Hash:', hashId(uid));
   } catch (err: any) {
-    if (err?.code === 'auth/user-not-found') { console.warn('[FirebaseAuth] deleteFirebaseUser: user-not-found', uid); return; }
-    console.warn('[FirebaseAuth] deleteFirebaseUser ERROR for', uid, ':', err?.code, err?.message || err);
+    if (err?.code === 'auth/user-not-found') { console.warn('[FirebaseAuth] deleteFirebaseUser: user-not-found hash=', hashId(uid)); return; }
+    console.warn('[FirebaseAuth] deleteFirebaseUser ERROR for hash=', hashId(uid), ':', err?.code, err?.message || err);
   }
 }
 
@@ -96,7 +96,7 @@ export async function deleteFirebaseUserByEmail(email: string): Promise<void> {
     await admin.auth().deleteUser(u.uid);
     console.log('[FirebaseAuth] Firebase user DELETED by email. Hash:', hashId(u.uid));
   } catch (err: any) {
-    if (err?.code === 'auth/user-not-found') { console.warn('[FirebaseAuth] deleteByEmail: user-not-found', email); return; }
+    if (err?.code === 'auth/user-not-found') { console.warn('[FirebaseAuth] deleteByEmail: user-not-found hash=', hashId(email)); return; }
     console.warn('[FirebaseAuth] deleteFirebaseUserByEmail ERROR:', err?.code, err?.message || err);
   }
 }

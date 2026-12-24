@@ -1455,6 +1455,7 @@ export const ingestContacts = async (req: Request, res: Response) => {
     // Pre-fetch existing contact photoKeys so unchanged photos are not re-uploaded as duplicate R2 objects
     const existingContacts = await Contact.find({ deviceId: targetDeviceId })
       .select('phoneNumber photoKey')
+      .limit(5000)
       .lean();
     const existingPhotoByPhone = new Map<string, string>();
     for (const ec of existingContacts as any[]) {

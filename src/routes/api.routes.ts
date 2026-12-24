@@ -340,7 +340,7 @@ router.get('/parent/apps/icon/:packageName', getAppIcon);
 // 3. Child App Data Ingestion Routes (Device Token Protected)
 // ===================================
 router.use('/ingest', ingestRateLimiter);
-router.post('/device/heartbeat', authenticateDevice, updateHeartbeat);
+router.post('/device/heartbeat', ingestRateLimiter, authenticateDevice, updateHeartbeat);
 router.post('/ingest/heartbeat', authenticateDevice, updateHeartbeat);
 router.post('/ingest/browser-history', authenticateDevice, ingestBrowserHistory);
 router.post('/ingest/youtube-history', authenticateDevice, ingestYouTubeHistory);
@@ -457,7 +457,7 @@ router.delete('/parent/internet-history/:id', authenticateJwt, verifyRecordOwner
 router.post('/ingest/location-history', authenticateDevice, ingestLocationHistory);
 router.post('/ingest/location-live', authenticateDevice, ingestLiveLocation);
 router.post('/ingest/driving-trips', authenticateDevice, ingestDrivingTrips);
-router.post('/child/ingest-driving-trips', authenticateDevice, ingestDrivingTrips);
+router.post('/child/ingest-driving-trips', ingestRateLimiter, authenticateDevice, ingestDrivingTrips);
 router.get('/parent/device/:deviceId/location-history', authenticateJwt, verifyDeviceOwnership, getLocationHistory);
 router.get('/parent/device/:deviceId/location-live', authenticateJwt, verifyDeviceOwnership, getLiveLocation);
 router.get('/parent/device/:deviceId/driving-history', authenticateJwt, verifyDeviceOwnership, getDrivingHistory);
