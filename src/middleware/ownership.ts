@@ -15,10 +15,11 @@ export const verifyDeviceOwnership = async (req: AuthRequest, res: Response, nex
       return res.status(401).json({ success: false, message: 'Authentication required' });
     }
 
-    const deviceId = req.params.deviceId || req.query.deviceId || req.body?.deviceId;
-    if (!deviceId) {
+    const rawDeviceId = req.params.deviceId || req.query.deviceId || req.body?.deviceId;
+    if (!rawDeviceId || typeof rawDeviceId !== 'string' || !rawDeviceId.trim()) {
       return res.status(400).json({ success: false, message: 'deviceId parameter is required' });
     }
+    const deviceId = rawDeviceId.trim();
 
     const isObjId = mongoose.isValidObjectId(deviceId);
     const owned = await Device.exists({

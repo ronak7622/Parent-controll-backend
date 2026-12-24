@@ -61,14 +61,17 @@ export function getAmountInSmallestUnit(price: number, region: string): { amount
  * generated_signature = hmac_sha256(order_id + "|" + razorpay_payment_id, secret)
  */
 export function verifyRazorpayPaymentSignature(orderId: string, paymentId: string, signature: string): boolean {
-  if (!config.razorpay.keySecret) return false;
+  if (!config.razorpay.keySecret || typeof signature !== 'string' || !signature) return false;
   try {
     const body = `${orderId}|${paymentId}`;
     const expectedSignature = crypto
       .createHmac('sha256', config.razorpay.keySecret)
       .update(body.toString())
       .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(signature));
+    const expectedBuf = Buffer.from(expectedSignature);
+    const actualBuf = Buffer.from(signature);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
   } catch (err) {
     return false;
   }
@@ -79,14 +82,17 @@ export function verifyRazorpayPaymentSignature(orderId: string, paymentId: strin
  * generated_signature = hmac_sha256(razorpay_payment_id + "|" + subscription_id, secret)
  */
 export function verifyRazorpaySubscriptionSignature(subscriptionId: string, paymentId: string, signature: string): boolean {
-  if (!config.razorpay.keySecret) return false;
+  if (!config.razorpay.keySecret || typeof signature !== 'string' || !signature) return false;
   try {
     const body = `${paymentId}|${subscriptionId}`;
     const expectedSignature = crypto
       .createHmac('sha256', config.razorpay.keySecret)
       .update(body.toString())
       .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(signature));
+    const expectedBuf = Buffer.from(expectedSignature);
+    const actualBuf = Buffer.from(signature);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
   } catch (err) {
     return false;
   }
@@ -98,7 +104,7 @@ export function verifyRazorpaySubscriptionSignature(subscriptionId: string, paym
  * Fails closed if rawBody is not a valid Buffer or non-empty string.
  */
 export function verifyRazorpayWebhookSignature(rawBody: Buffer | string | undefined, signature: string): boolean {
-  if (!config.razorpay.webhookSecret || !rawBody) return false;
+  if (!config.razorpay.webhookSecret || !rawBody || typeof signature !== 'string' || !signature) return false;
   try {
     const payload = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody);
     if (payload.length === 0) return false;
@@ -107,7 +113,10 @@ export function verifyRazorpayWebhookSignature(rawBody: Buffer | string | undefi
       .createHmac('sha256', config.razorpay.webhookSecret)
       .update(payload)
       .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(signature));
+    const expectedBuf = Buffer.from(expectedSignature);
+    const actualBuf = Buffer.from(signature);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
   } catch (err) {
     return false;
   }

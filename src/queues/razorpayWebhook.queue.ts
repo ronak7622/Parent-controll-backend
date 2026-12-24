@@ -24,7 +24,6 @@ let webhookWorker: Worker<RazorpayWebhookJobData> | null = null;
 const connection = {
   url: config.redisUri,
   maxRetriesPerRequest: null,
-  enableOfflineQueue: false,
 };
 
 const buildPaymentOrderFilter = (paymentId?: string, orderId?: string) => {

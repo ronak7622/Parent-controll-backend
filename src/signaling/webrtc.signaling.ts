@@ -144,6 +144,8 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     } catch (err: any) {
       console.warn('[SOCKET.IO-REDIS-WARN] Could not attach Redis Adapter:', err.message);
     }
+  } else if (config.env === 'production') {
+    console.error('[SOCKET.IO-REDIS-CRITICAL] REDIS_URI is missing in production! Socket.IO is running in single-node in-memory mode — cross-box signaling will NOT work when scaling horizontally.');
   }
 
   const signalingNamespace = io.of('/webrtc-signaling');
@@ -168,8 +170,8 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       }
       return next();
     } catch (err: any) {
-      console.warn(`[WEBRTC-AUTH-WARN] Handshake token verification deferred: ${err.message}`);
-      return next();
+      console.warn(`[WEBRTC-AUTH-WARN] Handshake token rejected: ${err.message}`);
+      return next(new Error('INVALID_TOKEN'));
     }
   });
 
@@ -179,12 +181,20 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     if (initialUserId) {
       socket.join(`user_${initialUserId}`);
       socket.join(`parent_${initialUserId}`);
+    } else if (!socket.data.auth) {
+      // Prevent unauthenticated idle sockets from holding memory indefinitely
+      const unauthTimer = setTimeout(() => {
+        if (!socket.data.auth && socket.connected) {
+          socket.disconnect(true);
+        }
+      }, 15_000);
+      unauthTimer.unref?.();
+      socket.once('disconnect', () => clearTimeout(unauthTimer));
     }
 
     // Join room identified by deviceId (Handles both 'join-room' and 'register-device')
     const handleJoinRoom = async (data: any) => {
       const rawDeviceId = typeof data === 'string' ? data : (data?.deviceId || data);
-      const role = typeof data === 'object' && data?.role ? data.role : 'unknown';
 
       // Extract auth from socket handshake or event payload fallback
       let auth = socket.data.auth;
@@ -263,6 +273,9 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         socket.emit('error', { message: 'Unauthorized room join' });
         return;
       }
+
+      // Derive authoritative role from verified JWT (never trust client-supplied data.role)
+      const role: 'child' | 'parent' = auth.kind === 'device' ? 'child' : 'parent';
 
       // ── ONE CHILD = ONE SOCKET ──────────────────────────────────────────────
       // Before this child joins, evict any STALE/ghost child socket already in this

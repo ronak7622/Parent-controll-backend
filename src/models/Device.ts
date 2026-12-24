@@ -321,6 +321,14 @@ const DeviceSchema = new Schema<IDevice>(
 // Pairing lookups do findOne({ pairingCode }) / $or:[{pairingCode},{deviceId}] on every
 // pair/reconnect. Sparse because most devices have no pairingCode once paired -> smaller index.
 DeviceSchema.index({ pairingCode: 1 }, { sparse: true });
+// Auto-clean abandoned unpaired session docs 24h after pairingCodeExpiresAt (never touches paired devices)
+DeviceSchema.index(
+  { pairingCodeExpiresAt: 1 },
+  {
+    expireAfterSeconds: 86400,
+    partialFilterExpression: { isPaired: false, isSetupComplete: false, pairingCodeExpiresAt: { $type: 'date' } },
+  }
+);
 DeviceSchema.index({ autoDeleteIsEnabled: 1, parentUserId: 1 });
 DeviceSchema.index({ parentUserId: 1, isPaired: 1, isSetupComplete: 1 });
 DeviceSchema.index({ appRemoved: 1, isPaired: 1, isSetupComplete: 1, lastSeenAt: 1 });

@@ -992,6 +992,52 @@ export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
 };
 
 /**
+ * Security helpers for R2 direct-upload allowlisting & cross-tenant ownership checks
+ */
+const ALLOWED_CAPTURE_TYPES = new Set(['screenshot', 'front_photo', 'back_photo']);
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['webp', 'jpg', 'jpeg', 'png']);
+const ALLOWED_IMAGE_MIMES = new Set(['image/webp', 'image/jpeg', 'image/jpg', 'image/png']);
+
+const extractNormalizedR2Key = (urlOrKey: string): string | null => {
+  if (!urlOrKey || typeof urlOrKey !== 'string') return null;
+  let key = urlOrKey.trim();
+  if (!key) return null;
+
+  if (key.includes('/uploads/')) {
+    key = key.substring(key.indexOf('/uploads/') + '/uploads/'.length);
+  } else if (key.startsWith('http://') || key.startsWith('https://')) {
+    try {
+      const parsed = new URL(key);
+      key = parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    key = decodeURIComponent(key);
+  } catch {
+    return null;
+  }
+
+  key = key.replace(/^\/+/, '');
+  if (!key || key.includes('\0') || key.includes('\\') || key.includes('..')) {
+    return null;
+  }
+  return key;
+};
+
+const isOwnedDeviceR2Object = (
+  urlOrKey: string,
+  deviceId: string,
+  allowedPrefixes: string[]
+): boolean => {
+  const key = extractNormalizedR2Key(urlOrKey);
+  if (!key || !deviceId) return false;
+  return allowedPrefixes.some((prefix) => key.startsWith(`${prefix}${deviceId}/`));
+};
+
+/**
  * Pre-Signed URL Generator for Direct Storage Upload (Bypasses backend server bandwidth & RAM)
  */
 export const getPresignedUploadUrl = async (req: Request, res: Response) => {
@@ -1009,6 +1055,20 @@ export const getPresignedUploadUrl = async (req: Request, res: Response) => {
     } = req.body;
     if (!deviceId) return res.status(400).json({ success: false, message: 'deviceId is required' });
 
+    const safeType = String(type).trim().toLowerCase();
+    const safeExtension = String(extension).trim().toLowerCase().replace(/^\./, '');
+    const safeFileType = String(fileType).trim().toLowerCase();
+
+    if (!ALLOWED_CAPTURE_TYPES.has(safeType)) {
+      return res.status(400).json({ success: false, message: 'Invalid capture type' });
+    }
+    if (!ALLOWED_IMAGE_EXTENSIONS.has(safeExtension)) {
+      return res.status(400).json({ success: false, message: 'Invalid file extension' });
+    }
+    if (!ALLOWED_IMAGE_MIMES.has(safeFileType)) {
+      return res.status(400).json({ success: false, message: 'Invalid fileType MIME type' });
+    }
+
     if (await checkQuotaBlocked(deviceId)) {
       return res.status(403).json({
         success: false,
@@ -1018,11 +1078,12 @@ export const getPresignedUploadUrl = async (req: Request, res: Response) => {
       });
     }
 
+    const effectiveDeviceId = String((req as any).deviceId || deviceId);
     const rawId = idempotencyKey || reqId || clientCaptureId || (timestamp ? String(timestamp) : '');
     const safeId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
     const fileId = safeId || uuidv4();
-    const key = `captures/${type}/${deviceId}/${fileId}.${extension}`;
-    const presigned = await generatePresignedPutUrl(key, fileType, 900);
+    const key = `captures/${safeType}/${effectiveDeviceId}/${fileId}.${safeExtension}`;
+    const presigned = await generatePresignedPutUrl(key, safeFileType, 900);
 
     return res.json({
       success: true,
@@ -1060,7 +1121,14 @@ export const registerMediaMetadata = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'deviceId and objectKey/mediaUrl are required' });
     }
 
-    if (await checkQuotaBlocked(deviceId)) {
+    const effectiveDeviceId = String((req as any).deviceId || deviceId);
+    const allowedCapturePrefixes = [
+      'captures/screenshot/',
+      'captures/front_photo/',
+      'captures/back_photo/',
+    ];
+
+    if (await checkQuotaBlocked(effectiveDeviceId)) {
       return res.status(403).json({
         success: false,
         code: 'SUBSCRIPTION_INACTIVE',
@@ -1071,6 +1139,13 @@ export const registerMediaMetadata = async (req: Request, res: Response) => {
 
     const finalMediaUrl = mediaUrl || (config.cdnPublicDomain ? `${config.cdnPublicDomain}/${objectKey}` : objectKey);
     const finalThumbUrl = thumbnailUrl || finalMediaUrl;
+
+    if (!isOwnedDeviceR2Object(finalMediaUrl, effectiveDeviceId, allowedCapturePrefixes)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: invalid media object ownership or key' });
+    }
+    if (finalThumbUrl && finalThumbUrl !== finalMediaUrl && !isOwnedDeviceR2Object(finalThumbUrl, effectiveDeviceId, allowedCapturePrefixes)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: invalid thumbnail object ownership or key' });
+    }
 
     // Authoritative size from R2 (direct presigned upload => client size can be
     // wrong/0). HEAD the object so stored size == real R2 bytes; add thumbnail.
@@ -1864,7 +1939,8 @@ export const completeCallRecordingUpload = async (req: Request, res: Response) =
       return res.status(400).json({ success: false, message: 'deviceId, phoneNumber and audioUrl/key are required' });
     }
 
-    if (await checkQuotaBlocked(deviceId)) {
+    const effectiveDeviceId = String((req as any).deviceId || deviceId);
+    if (await checkQuotaBlocked(effectiveDeviceId)) {
       return res.status(403).json({
         success: false,
         code: 'SUBSCRIPTION_INACTIVE',
@@ -1874,6 +1950,9 @@ export const completeCallRecordingUpload = async (req: Request, res: Response) =
     }
 
     const finalAudioUrl = audioUrl || key;
+    if (!isOwnedDeviceR2Object(finalAudioUrl, effectiveDeviceId, ['recordings/call_recording/'])) {
+      return res.status(403).json({ success: false, message: 'Forbidden: invalid call recording object ownership or key' });
+    }
     let resolvedSizeBytes = Number(fileSizeBytes) || 0;
     const r2Size = finalAudioUrl ? await headObjectSizeR2(finalAudioUrl) : 0;
     if (isR2Configured() && r2Size <= 0) {

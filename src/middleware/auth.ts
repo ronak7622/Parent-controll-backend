@@ -30,12 +30,13 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
       email?: string;
       firebaseUid?: string;
     };
-    if (decoded.kind === 'device' || !decoded.userId) {
+    if (decoded.kind === 'device' || !decoded.userId || !decoded.sessionId) {
       return res.status(401).json({ success: false, message: 'Invalid parent authentication token' });
     }
     req.user = { ...decoded, userId: decoded.userId };
 
     // Single active session enforcement across all platforms (fail-closed via DB fallback if Redis misses)
+    let userVerifiedInDb = false;
     if (decoded.sessionId) {
       let activeSessionId: string | null = null;
       try {
@@ -55,6 +56,7 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
               message: 'Your account is no longer active. Please sign in again.',
             });
           }
+          userVerifiedInDb = true;
           if (dbUser.currentSessionId) {
             activeSessionId = String(dbUser.currentSessionId);
             await cacheService.set(`user_session_${decoded.userId}`, activeSessionId, 86400);
@@ -87,7 +89,7 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
     }
 
     // 10M-scale Redis-cached User existence check (5-min TTL -> 0 DB hits for active users)
-    if (decoded.userId) {
+    if (decoded.userId && !userVerifiedInDb) {
       let cachedExists: string | null = null;
       try {
         const existsKey = `user_exists_${decoded.userId}`;

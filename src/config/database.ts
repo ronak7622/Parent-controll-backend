@@ -9,7 +9,7 @@ try {
   }
 } catch (_) {}
 
-export const connectDatabase = async (): Promise<void> => {
+export const connectDatabase = async (throwOnError = false): Promise<void> => {
   if (mongoose.connection.readyState === 1) return;
 
   try {
@@ -31,6 +31,7 @@ export const connectDatabase = async (): Promise<void> => {
     console.log('[DATABASE] Connected to MongoDB successfully.');
   } catch (error) {
     console.error('[DATABASE] CRITICAL: MongoDB Connection Failed:', error);
+    if (throwOnError) throw error;
   }
 };
 

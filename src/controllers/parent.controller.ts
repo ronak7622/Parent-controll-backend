@@ -1089,7 +1089,14 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
 
     // Filter by specific phone number (for contact detail view)
     if (phoneNumber && String(phoneNumber).trim().length > 0) {
-      query.$or = buildPhoneMatchClauses(String(phoneNumber), targetDeviceId);
+      const phoneClauses = buildPhoneMatchClauses(String(phoneNumber), targetDeviceId);
+      if (query.$or) {
+        const existingOr = query.$or;
+        delete query.$or;
+        query.$and = [...(query.$and || []), { $or: existingOr }, { $or: phoneClauses }];
+      } else {
+        query.$or = phoneClauses;
+      }
     }
 
     // Encrypted contactName/phoneNumber cannot be matched via Mongo $regex; handle ?search= after decrypting.
@@ -2611,23 +2618,29 @@ export const getAppUsage = async (req: AuthRequest, res: Response) => {
     const { deviceId } = req.params;
     const { date, startDate, endDate, packageName, limit = 1000 } = req.query;
 
+    const parsedLimit = Number(limit);
+    const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(Math.floor(parsedLimit), 5000) : 1000;
+
     const query: any = { deviceId };
 
-    if (packageName) {
-      query.packageName = packageName;
+    if (typeof packageName === 'string' && packageName.trim().length > 0) {
+      query.packageName = packageName.trim();
     }
 
-    if (date) {
-      query.date = date;
-    } else if (startDate || endDate) {
+    if (typeof date === 'string' && date.trim().length > 0) {
+      query.date = date.trim();
+    } else if (
+      (typeof startDate === 'string' && startDate.trim().length > 0) ||
+      (typeof endDate === 'string' && endDate.trim().length > 0)
+    ) {
       query.date = {};
-      if (startDate) query.date.$gte = startDate;
-      if (endDate) query.date.$lte = endDate;
+      if (typeof startDate === 'string' && startDate.trim().length > 0) query.date.$gte = startDate.trim();
+      if (typeof endDate === 'string' && endDate.trim().length > 0) query.date.$lte = endDate.trim();
     }
 
     const rawItems = await AppUsage.find(query)
       .sort({ date: -1, usageDurationSeconds: -1 })
-      .limit(Number(limit));
+      .limit(safeLimit);
 
     // Deduplicate by packageName (for single date) or (packageName + date) for date ranges
     const dedupMap = new Map<string, any>();
@@ -4734,7 +4747,7 @@ export const getAppIcon = async (req: any, res: Response) => {
     res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
     return res.send(buf);
   } catch (err: any) {
-    return res.status(500).send(err.message);
+    return res.status(500).send('Internal server error');
   }
 };
 

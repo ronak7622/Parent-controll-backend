@@ -132,8 +132,9 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
       });
     }
 
-    // Reject unverified/disposable emails on password auth (Google accounts & Play reviewer account exempt)
-    if (normEmail && provider === 'password' && normEmail !== 'reviewer@test.com') {
+    // Reject unverified/disposable emails on password auth (Google accounts exempt; reviewer account only via explicit env flag)
+    const allowReviewerBypass = process.env.ALLOW_REVIEWER_BYPASS === 'true' && normEmail === 'reviewer@test.com';
+    if (normEmail && provider === 'password' && !allowReviewerBypass) {
       const emailCheck = await validateEmailDomainStrict(normEmail || email || '');
       if (!emailCheck.valid) {
         return res.status(400).json({
@@ -437,40 +438,11 @@ export const validateEmailAddress = async (req: Request, res: Response) => {
     }
 
     if (forReset === true) {
-      const cleanEmail = email.trim().toLowerCase();
-      const normEmail = normalizeEmail(cleanEmail);
-      let isRegistered = false;
-
-      const existingUser = await User.findOne({
-        $or: [
-          { email: cleanEmail },
-          ...(normEmail ? [{ normalizedEmail: normEmail }] : []),
-        ],
-      })
-        .select('_id')
-        .lean();
-
-      if (existingUser) {
-        isRegistered = true;
-      } else if (ensureFirebaseAdminInitialized() && admin.apps.length > 0) {
-        try {
-          await admin.auth().getUserByEmail(cleanEmail);
-          isRegistered = true;
-        } catch (fbErr: any) {
-          if (fbErr?.code !== 'auth/user-not-found') {
-            console.warn('[ValidateEmail] Firebase lookup error:', fbErr?.message);
-          }
-        }
-      }
-
-      if (!isRegistered) {
-        return res.status(404).json({
-          valid: false,
-          registered: false,
-          message: 'No account found with this email address. Please sign up first.',
-        });
-      }
-      return res.json({ valid: true, registered: true });
+      // Anti-enumeration & constant-time response: do not perform DB/Firebase existence lookups here.
+      return res.json({
+        valid: true,
+        message: 'If an account exists with this email address, a password reset link will be sent.',
+      });
     }
 
     return res.json({ valid: true });

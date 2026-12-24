@@ -79,4 +79,6 @@ const UserSchema = new Schema<IUser>(
   { timestamps: true }
 );
 
+UserSchema.index({ autoDeleteIsEnabled: 1, lastAutoDeletePurgeAt: 1 });
+
 export const User = mongoose.model<IUser>('User', UserSchema);

@@ -113,8 +113,13 @@ export class SubscriptionJob {
       const orphanSweepRecentlyDone = await cacheService.get<boolean>('sub_orphan_storage_sweep_done');
       if (!orphanSweepRecentlyDone) {
         await cacheService.set('sub_orphan_storage_sweep_done', true, 3600).catch(() => {});
-        const dirtyCursor = StorageUsage.find({ totalBytes: { $gt: 0 } })
+        const lastOrphanStorageId = await cacheService.get<string>('cursor:sub_orphan_storage_id');
+        const dirtyCursor = StorageUsage.find({
+          totalBytes: { $gt: 0 },
+          ...(lastOrphanStorageId ? { _id: { $gt: lastOrphanStorageId } } : {}),
+        })
           .select('parentUserId')
+          .sort({ _id: 1 })
           .limit(2000)
           .lean()
           .cursor({ batchSize: 200 });
@@ -167,7 +172,11 @@ export class SubscriptionJob {
           }
         };
 
+        let orphanScannedCount = 0;
+        let lastOrphanProcessedId: string | null = null;
         for await (const du of dirtyCursor as AsyncIterable<any>) {
+          orphanScannedCount++;
+          lastOrphanProcessedId = String(du._id);
           if (checkedExpiredCount >= 200) break;
           if (!postGraceParentIds.has(du.parentUserId)) {
             pendingBatchIds.push(String(du.parentUserId));
@@ -177,6 +186,11 @@ export class SubscriptionJob {
           }
         }
         await flushOrphanBatch();
+        if (orphanScannedCount >= 2000 && lastOrphanProcessedId) {
+          await cacheService.set('cursor:sub_orphan_storage_id', lastOrphanProcessedId, 7200).catch(() => {});
+        } else if (lastOrphanStorageId) {
+          await cacheService.del('cursor:sub_orphan_storage_id').catch(() => {});
+        }
       }
 
       for (const sub of postGraceSubs) {
@@ -485,10 +499,21 @@ export class SubscriptionJob {
   static async processAutoDeleteSettings(): Promise<void> {
     await cacheService.withDistributedLock('auto_delete_settings', 55_000, async () => {
     try {
-      const autoDelDevices = await Device.find({ autoDeleteIsEnabled: true })
+      const lastAutoDelDevId = await cacheService.get<string>('cursor:auto_del_dev_id');
+      const autoDelDevices = await Device.find({
+        autoDeleteIsEnabled: true,
+        ...(lastAutoDelDevId ? { _id: { $gt: lastAutoDelDevId } } : {}),
+      })
         .select('parentUserId')
+        .sort({ _id: 1 })
         .limit(2000)
         .lean();
+      if (autoDelDevices.length >= 2000) {
+        const lastId = String((autoDelDevices[autoDelDevices.length - 1] as any)._id);
+        await cacheService.set('cursor:auto_del_dev_id', lastId, 3600).catch(() => {});
+      } else if (lastAutoDelDevId) {
+        await cacheService.del('cursor:auto_del_dev_id').catch(() => {});
+      }
       const activeDevParentIds = autoDelDevices.map((d: any) => d.parentUserId).filter(Boolean);
       const activeAutoDeleteUsers = await User.find({
         $or: [

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { mediaRateLimiter, ingestRateLimiter, pairingAttemptRateLimiter } from '../middleware/rateLimiter';
+import { mediaRateLimiter, ingestRateLimiter, pairingAttemptRateLimiter, failedOrderRateLimiter } from '../middleware/rateLimiter';
 import { getPublicReviews, createReview, getPublicFaqs } from '../controllers/public.controller';
 import {
   getPublicBlogs,
@@ -252,7 +252,7 @@ router.post('/payment/razorpay/check-pending', authenticateJwt, checkPendingRazo
 router.post('/payment/razorpay/webhook', handleRazorpayWebhook);
 router.post('/payment/google/verify', authenticateJwt, verifyGooglePayment);
 router.post('/payment/google/pending', authenticateJwt, recordGooglePendingPurchase);
-router.post('/payment/google/failed', authenticateJwt, recordGoogleFailedPurchase);
+router.post('/payment/google/failed', authenticateJwt, failedOrderRateLimiter, recordGoogleFailedPurchase);
 router.post('/payment/google/webhook', handleGooglePlayWebhook);
 
 // Subscription, Plans, Add-ons & Auto-Delete Routes

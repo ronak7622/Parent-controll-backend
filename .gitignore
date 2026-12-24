@@ -12,3 +12,7 @@ scratch_inspect.js
 
 server.env
 *.env
+*service-account*.json
+*firebase-adminsdk*.json
+*.pem
+*.key

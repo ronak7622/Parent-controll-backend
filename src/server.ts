@@ -44,8 +44,31 @@ if (!fs.existsSync(uploadsDir)) {
 }
 
 // Trust reverse proxy hops (Cloudflare + OVH LB) for accurate req.ip without allowing arbitrary XFF spoofing
-app.set('trust proxy', 2);
+const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS || '2', 10);
+app.set('trust proxy', Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 2);
 app.disable('x-powered-by');
+
+// Lightweight NoSQL operator sanitizer: strips keys starting with '$' or containing '.' from req.body/req.query
+const stripMongoOperators = (obj: any): any => {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) obj[i] = stripMongoOperators(obj[i]);
+    return obj;
+  }
+  for (const key of Object.keys(obj)) {
+    if (key.startsWith('$') || key.includes('.')) {
+      delete obj[key];
+    } else {
+      obj[key] = stripMongoOperators(obj[key]);
+    }
+  }
+  return obj;
+};
+app.use((req, _res, next) => {
+  if (req.query && typeof req.query === 'object') stripMongoOperators(req.query);
+  if (req.body && typeof req.body === 'object') stripMongoOperators(req.body);
+  next();
+});
 
 // Core HTTP security headers (equivalent to helmet defaults, zero extra dependency)
 app.use((_req, res, next) => {
@@ -114,7 +137,28 @@ const defaultJsonParser = express.json({
 app.use('/api/ingest', largeJsonParser);
 app.use('/api/child', largeJsonParser);
 app.use(defaultJsonParser);
-app.use(express.urlencoded({ limit: '10mb', extended: true }));
+app.use(express.urlencoded({ limit: '2mb', extended: true }));
+
+// Health & Readiness Checks BEFORE apiRateLimiter so LB/orchestrator probes never get 429'd
+app.get(['/health', '/api/health'], (req, res) => {
+  const dbConnected = mongoose.connection.readyState === 1;
+  const r2 = getR2HealthMetrics();
+  res.status(dbConnected ? 200 : 503).json({
+    status: dbConnected && r2.status === 'healthy' ? 'online' : 'degraded',
+    system: 'Child Protect Backend API Engine (10M+ Scalable)',
+    dbConnected,
+    r2,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get(['/ready', '/api/ready'], (req, res) => {
+  const isReady = mongoose.connection.readyState === 1;
+  res.status(isReady ? 200 : 503).json({
+    ready: isReady,
+    status: isReady ? 'READY' : 'NOT_READY',
+  });
+});
 
 // Apply rate limiting to API routes
 app.use('/api', apiRateLimiter);
@@ -149,26 +193,6 @@ app.get(['/', '/api'], (req, res) => {
     ...(config.env !== 'production' ? { localUrl: 'http://192.168.1.12:5000/api' } : {}),
     health: '/health',
     timestamp: new Date().toISOString(),
-  });
-});
-
-app.get(['/health', '/api/health'], (req, res) => {
-  const dbConnected = mongoose.connection.readyState === 1;
-  const r2 = getR2HealthMetrics();
-  res.status(dbConnected ? 200 : 503).json({
-    status: dbConnected && r2.status === 'healthy' ? 'online' : 'degraded',
-    system: 'Child Protect Backend API Engine (10M+ Scalable)',
-    dbConnected,
-    r2,
-    timestamp: new Date().toISOString(),
-  });
-});
-
-app.get(['/ready', '/api/ready'], (req, res) => {
-  const isReady = mongoose.connection.readyState === 1;
-  res.status(isReady ? 200 : 503).json({
-    ready: isReady,
-    status: isReady ? 'READY' : 'NOT_READY',
   });
 });
 
@@ -216,7 +240,7 @@ const startServer = async () => {
     console.error(msg);
     throw new Error(msg);
   }
-  await connectDatabase();
+  await connectDatabase(config.env === 'production');
   await cacheService.withDistributedLock('startup_migrations', 120_000, async () => {
     await migrateYoutubeAppBlockToAppRule();
     await backfillTrialLedgerNormalizedEmail();

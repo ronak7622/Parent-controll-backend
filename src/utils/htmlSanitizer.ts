@@ -26,10 +26,15 @@ export function sanitizeBlogHtml(rawHtml: string): string {
   // Strip style="..." attributes to prevent CSS expression/url() injection
   html = html.replace(/\s+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
 
-  // Neutralize javascript:, vbscript:, and data:text/html URLs in href/src/xlink:href
+  // Neutralize javascript:, vbscript:, and data:text/html URLs in href/src/xlink:href (quoted or unquoted)
   html = html.replace(
-    /(\s(?:href|src|xlink:href)\s*=\s*["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:[^"']*(["'])/gi,
-    '$1#$2'
+    /(\s(?:href|src|xlink:href)\s*=\s*(?:"|')?)\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:[^\s>"']*/gi,
+    '$1#'
+  );
+  // Strip entity-encoded schemes in href/src/xlink:href (e.g. &#106;avascript:)
+  html = html.replace(
+    /(\s(?:href|src|xlink:href)\s*=\s*(?:"|')?)\s*&#[^>\s"']*/gi,
+    '$1#'
   );
 
   // For <img> tags, allow https: sources only (strip any non-https <img>)

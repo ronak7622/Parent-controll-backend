@@ -16,7 +16,6 @@ let subscriptionWorker: Worker | null = null;
 const connection = {
   url: config.redisUri,
   maxRetriesPerRequest: null,
-  enableOfflineQueue: false,
 };
 
 const processSubscriptionJobs = async () => {
@@ -50,16 +49,24 @@ const processSubscriptionJobs = async () => {
     const windowMinDate = new Date(now.getTime() - maxAfterMs - 60 * 60 * 1000);
     const windowMaxDate = new Date(now.getTime() + maxBeforeMs + 60 * 60 * 1000);
 
-    const subCursor = Subscription.find({
+    const lastSubNotifId = await cacheService.get<string>('cursor:sub_notif_scan_id');
+    const subFilter: any = {
       status: { $in: ['active', 'trial', 'grace', 'expired'] },
       'queuedPlan.planSnapshot': { $exists: false },
       expireAt: { $gte: windowMinDate, $lte: windowMaxDate },
-    })
+      ...(lastSubNotifId ? { _id: { $gt: lastSubNotifId } } : {}),
+    };
+    const subCursor = Subscription.find(subFilter)
+      .sort({ _id: 1 })
       .limit(2000)
       .lean()
       .cursor({ batchSize: 200 });
 
+    let subScannedCount = 0;
+    let lastProcessedSubId: string | null = null;
     for await (const sub of subCursor as AsyncIterable<any>) {
+     subScannedCount++;
+     lastProcessedSubId = String(sub._id);
      try {
       const parentUserId = sub.parentUserId;
       const hasQueuedPlan = Boolean(sub.queuedPlan && sub.queuedPlan.planSnapshot);
@@ -166,6 +173,11 @@ const processSubscriptionJobs = async () => {
        console.error(`[SUBSCRIPTION-NOTIF-SUB-ERROR] parent ${sub.parentUserId}: ${subErr?.message}`);
      }
     }
+    if (subScannedCount >= 2000 && lastProcessedSubId) {
+      await cacheService.set('cursor:sub_notif_scan_id', lastProcessedSubId, 3600).catch(() => {});
+    } else if (lastSubNotifId) {
+      await cacheService.del('cursor:sub_notif_scan_id').catch(() => {});
+    }
 
     // ─── B. STORAGE USAGE FCM NOTIFICATION (10-min cooldown + active-storage scan) ───
     const storageNotifRecentlyRun = await cacheService.get<boolean>('sub_storage_notif_sweep_done');
@@ -175,12 +187,19 @@ const processSubscriptionJobs = async () => {
       const warnPercentDefault = options.storageWarnNotificationPercent || options.storageWarnPercent || 80;
       const storageIntervalMin = options.storageWarnNotificationIntervalInMinute || options.storageWarnNotificationIntervalMin || 120;
 
-      const storageCursor = StorageUsage.find({ totalBytes: { $gt: 0 } })
+      const lastStorageId = await cacheService.get<string>('cursor:sub_storage_notif_id');
+      const storageCursor = StorageUsage.find({
+        totalBytes: { $gt: 0 },
+        ...(lastStorageId ? { _id: { $gt: lastStorageId } } : {}),
+      })
         .select('parentUserId totalBytes')
+        .sort({ _id: 1 })
         .limit(2000)
         .lean()
         .cursor({ batchSize: 200 });
 
+      let storageScannedCount = 0;
+      let lastProcessedStorageId: string | null = null;
       const batchUsage: any[] = [];
       const processStorageBatch = async () => {
         if (batchUsage.length === 0) return;
@@ -236,12 +255,19 @@ const processSubscriptionJobs = async () => {
       };
 
       for await (const u of storageCursor as AsyncIterable<any>) {
+        storageScannedCount++;
+        lastProcessedStorageId = String(u._id);
         batchUsage.push(u);
         if (batchUsage.length >= 200) {
           await processStorageBatch();
         }
       }
       await processStorageBatch();
+      if (storageScannedCount >= 2000 && lastProcessedStorageId) {
+        await cacheService.set('cursor:sub_storage_notif_id', lastProcessedStorageId, 7200).catch(() => {});
+      } else if (lastStorageId) {
+        await cacheService.del('cursor:sub_storage_notif_id').catch(() => {});
+      }
     }
   } catch (err: any) {
     console.error(`[SUBSCRIPTION-NOTIF-SCAN-ERROR] ${err?.message}`);
@@ -252,6 +278,7 @@ const processSubscriptionJobs = async () => {
   // Periodic FCM push notifications grouped per parent user so multiple affected devices produce ONE combined alert
   // -----------------------------------------------------------------
   try {
+    const lastDevWarnId = await cacheService.get<string>('cursor:dev_warn_scan_id');
     const devCursor = Device.find({
       $or: [
         { appRemoved: true },
@@ -262,22 +289,43 @@ const processSubscriptionJobs = async () => {
       parentUserId: { $exists: true, $ne: null },
       isPaired: { $ne: false },
       isSetupComplete: true,
+      ...(lastDevWarnId ? { _id: { $gt: lastDevWarnId } } : {}),
     })
+      .sort({ _id: 1 })
       .limit(2000)
       .lean()
       .cursor({ batchSize: 200 });
 
     // Group devices by parentUserId in bounded memory chunks
+    let devWarnScannedCount = 0;
+    let lastProcessedDevWarnId: string | null = null;
     const devicesByParent = new Map<string, any[]>();
     for await (const dev of devCursor as AsyncIterable<any>) {
+      devWarnScannedCount++;
+      lastProcessedDevWarnId = String(dev._id);
       const pId = String(dev.parentUserId);
       if (!devicesByParent.has(pId)) devicesByParent.set(pId, []);
       devicesByParent.get(pId)!.push(dev);
     }
+    if (devWarnScannedCount >= 2000 && lastProcessedDevWarnId) {
+      await cacheService.set('cursor:dev_warn_scan_id', lastProcessedDevWarnId, 3600).catch(() => {});
+    } else if (lastDevWarnId) {
+      await cacheService.del('cursor:dev_warn_scan_id').catch(() => {});
+    }
+
+    // Batch-fetch all parent users once to avoid N+1 User.findById calls
+    const parentIds = Array.from(devicesByParent.keys());
+    const parentUsers = parentIds.length > 0
+      ? await User.find({ _id: { $in: parentIds } }).select('languageCode timezone timeZone fcmToken').lean()
+      : [];
+    const parentUserMap = new Map<string, any>();
+    for (const pu of parentUsers) {
+      parentUserMap.set(String(pu._id), pu);
+    }
 
     for (const [parentUserId, pDevs] of devicesByParent.entries()) {
       try {
-        const parentUser = await User.findById(parentUserId).select('languageCode timezone timeZone fcmToken').lean();
+        const parentUser = parentUserMap.get(parentUserId);
         const lang = parentUser?.languageCode || 'en';
         const parentTz = (parentUser as any)?.timezone || (parentUser as any)?.timeZone || 'Asia/Kolkata';
         const parentTopic = `parent_${parentUserId}`;

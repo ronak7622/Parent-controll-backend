@@ -1756,6 +1756,7 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
   const messageId = req.body?.message?.messageId;
   const redis = getRedisClient();
   let pubsubLockKey: string | null = null;
+  let webhookDocId: string | null = null;
   try {
     // 1. Pub/Sub verification token check (constant-time, fail-closed in production)
     if (config.env === 'production' && !config.googlePlay.pubsubVerificationToken) {
@@ -1777,7 +1778,7 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Invalid Pub/Sub payload: missing message.data' });
     }
 
-    // 2. Idempotency check on Pub/Sub messageId
+    // 2. Persistent MongoDB + Redis idempotency check on Pub/Sub messageId (survives restarts & multi-box)
     if (messageId) {
       if (redis && redis.status === 'ready') {
         const key = `google:pubsub:${messageId}`;
@@ -1786,14 +1787,38 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           return res.status(200).json({ success: true, message: 'Duplicate messageId ignored' });
         }
         pubsubLockKey = key;
-      } else {
-        if (processedPubsubMessages.has(messageId)) {
-          return res.status(200).json({ success: true, message: 'Duplicate messageId ignored' });
-        }
-        processedPubsubMessages.add(messageId);
-        if (processedPubsubMessages.size > 5000) {
-          const firstKey = processedPubsubMessages.values().next().value;
-          if (firstKey) processedPubsubMessages.delete(firstKey);
+      }
+      try {
+        const createdEvt = await WebhookEvent.create({
+          provider: 'google_play',
+          eventId: messageId,
+          eventType: 'rtdn_pubsub',
+          status: 'processing',
+          attempts: 1,
+        });
+        webhookDocId = String(createdEvt._id);
+      } catch (dupErr: any) {
+        if (dupErr?.code === 11000) {
+          const existingEvt = await WebhookEvent.findOne({ provider: 'google_play', eventId: messageId })
+            .select('status')
+            .lean();
+          if (existingEvt && existingEvt.status !== 'failed') {
+            return res.status(200).json({ success: true, message: 'Duplicate messageId ignored' });
+          }
+          await WebhookEvent.updateOne(
+            { provider: 'google_play', eventId: messageId },
+            { $set: { status: 'processing' }, $inc: { attempts: 1 } }
+          ).catch(() => {});
+        } else {
+          // Non-duplicate DB hiccup: fall back to in-memory set only as secondary guard
+          if (processedPubsubMessages.has(messageId)) {
+            return res.status(200).json({ success: true, message: 'Duplicate messageId ignored' });
+          }
+          processedPubsubMessages.add(messageId);
+          if (processedPubsubMessages.size > 5000) {
+            const firstKey = processedPubsubMessages.values().next().value;
+            if (firstKey) processedPubsubMessages.delete(firstKey);
+          }
         }
       }
     }
@@ -2094,11 +2119,24 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       }
     }
 
+    if (webhookDocId) {
+      await WebhookEvent.updateOne(
+        { _id: webhookDocId },
+        { $set: { status: 'processed', processedAt: new Date() } }
+      ).catch(() => {});
+    }
+
     return res.status(200).json({ success: true, processed: true });
   } catch (err: any) {
     console.error('[GooglePlay Webhook] Error:', err);
     if (redis && pubsubLockKey) {
       await redis.del(pubsubLockKey).catch(() => {});
+    }
+    if (webhookDocId) {
+      await WebhookEvent.updateOne(
+        { _id: webhookDocId, status: { $ne: 'processed' } },
+        { $set: { status: 'failed', lastError: String(err?.message || 'unknown').slice(0, 500) } }
+      ).catch(() => {});
     }
     return res.status(500).json({ success: false, message: err?.message || 'Webhook processing failed' });
   }

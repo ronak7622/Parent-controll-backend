@@ -21,7 +21,6 @@ let ingestWorker: Worker | null = null;
 const connection = {
   url: config.redisUri,
   maxRetriesPerRequest: null,
-  enableOfflineQueue: false,
 };
 
 const processJobPayload = async (jobType: string, payload: any) => {
@@ -224,7 +223,8 @@ export const initIngestQueue = () => {
     ingestQueue.on('error', (err) => {
       console.warn('[BULLMQ-QUEUE-WARN] Redis error:', err.message);
     });
-    console.log('[BULLMQ-QUEUE] Ingest Queue initialized successfully on Redis:', config.redisUri);
+    const maskedRedisUri = config.redisUri ? config.redisUri.replace(/\/\/([^:@/]+:)?[^@/]+@/, '//***:***@') : 'unconfigured';
+    console.log('[BULLMQ-QUEUE] Ingest Queue initialized successfully on Redis:', maskedRedisUri);
 
     ingestWorker = new Worker(
       'child-ingest-queue',

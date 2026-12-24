@@ -153,3 +153,32 @@ export const pairingAttemptRateLimiter = rateLimit({
     message: 'Too many pairing attempts. Please wait 15 minutes and try again.',
   },
 });
+
+/**
+ * Strict limiter for client-reported failed Google Play orders to prevent spam/notification floods.
+ */
+export const failedOrderRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: process.env.NODE_ENV === 'development' ? 5000 : 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => isDevPrivateBypass(req),
+  validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
+  passOnStoreError: true,
+  store: getRedisClient()
+    ? new RedisStore({
+        // @ts-ignore
+        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
+        prefix: 'rlfo:',
+      })
+    : undefined,
+  keyGenerator: (req: any) => {
+    const authKey = extractVerifiedBearerKey(req);
+    if (authKey) return `failed_order_${authKey}`;
+    return `failed_order_ip_${req.ip || 'unknown_ip'}`;
+  },
+  message: {
+    success: false,
+    message: 'Too many failed payment reports. Please try again later.',
+  },
+});

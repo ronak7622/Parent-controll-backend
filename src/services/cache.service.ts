@@ -96,6 +96,13 @@ export const cacheService = {
       }
     }
 
+    if (config.env === 'production' && config.redisUri) {
+      // Multi-box safety: do not fall back to process-local mutex when Redis is configured
+      // in production, otherwise every box would run the same cron concurrently on a blip.
+      console.warn(`[CRON-LOCK-SKIP] Redis not ready for lock '${lockKey}' in production; skipping run.`);
+      return { executed: false };
+    }
+
     if (localCronLocks.has(fullKey)) {
       return { executed: false };
     }

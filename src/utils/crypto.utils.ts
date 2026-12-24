@@ -137,6 +137,7 @@ export const decryptText = (cipherText?: string | null, deviceId?: string): stri
     decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
     return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
   } catch (error) {
+    console.warn('[CRYPTO-WARN] decryptDeterministic failed; returning raw value');
     return cipherText;
   }
 };
@@ -180,6 +181,7 @@ export const decryptDeterministic = (cipherText?: string | null, deviceId?: stri
     const decipher = crypto.createDecipheriv('aes-256-cbc', dek, Buffer.from(ivHex, 'hex'));
     return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
   } catch (error) {
+    console.warn('[CRYPTO-WARN] decryptDeterministic failed; returning raw value');
     return cipherText;
   }
 };

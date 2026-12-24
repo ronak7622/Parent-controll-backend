@@ -723,6 +723,12 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
       return;
     }
 
+    if (config.env === 'production' && !isR2Configured()) {
+      console.error('[RECORDING-DIRECT-UPLOAD-CONFIG-ERROR] R2 is not configured in production; rejecting local disk fallback');
+      return res.status(503).json({ success: false, message: 'Cloud storage is not configured' });
+    }
+
+    const maxLocalUploadBytes = 50 * 1024 * 1024; // 50 MB safety cap
     const uploadsDir = path.resolve(__dirname, '../../public/uploads');
     const targetPath = path.resolve(uploadsDir, cleanKey);
     if (!targetPath.startsWith(uploadsDir + path.sep)) {
@@ -736,9 +742,25 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
     }
 
     const writeStream = fs.createWriteStream(targetPath);
+    let localBytes = 0;
+    let localAborted = false;
+    req.on('data', (chunk: Buffer) => {
+      if (localAborted) return;
+      localBytes += chunk.length;
+      if (localBytes > maxLocalUploadBytes) {
+        localAborted = true;
+        writeStream.destroy();
+        fs.unlink(targetPath, () => {});
+        if (!res.headersSent) {
+          res.status(413).json({ success: false, message: 'Upload exceeds 50MB size limit' });
+        }
+        req.destroy();
+      }
+    });
     req.pipe(writeStream);
 
     writeStream.on('finish', () => {
+      if (localAborted) return;
       console.log(`[RECORDING-DIRECT-UPLOAD-SUCCESS] File saved to ${targetPath}`);
       return res.json({
         success: true,
@@ -749,8 +771,11 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
     });
 
     writeStream.on('error', (err) => {
+      if (localAborted) return;
       console.error('[RECORDING-DIRECT-UPLOAD-ERROR]', err);
-      return res.status(500).json({ success: false, message: err.message });
+      if (!res.headersSent) {
+        return res.status(500).json({ success: false, message: err.message });
+      }
     });
   } catch (error: any) {
     console.error('[RECORDING-DIRECT-UPLOAD-EXCEPTION]', error);

@@ -6,8 +6,11 @@ import { User } from '../models/User';
 import { Subscription } from '../models/Subscription';
 import { applyEntitlement } from '../services/entitlement.service';
 
-const REVIEWER_EMAIL = 'reviewer@test.com';
-const REVIEWER_PASSWORD = 'Test@123456ChildProtect';
+const REVIEWER_EMAIL = process.env.REVIEWER_EMAIL || 'reviewer@test.com';
+const REVIEWER_PASSWORD = process.env.REVIEWER_PASSWORD || '';
+if (!REVIEWER_PASSWORD) {
+  throw new Error('REVIEWER_PASSWORD environment variable is required to run seedReviewerAccount.');
+}
 const REVIEWER_NAME = 'ChildProtect Reviewer Account';
 
 async function main() {

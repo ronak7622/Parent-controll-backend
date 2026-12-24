@@ -65,8 +65,8 @@ export const generatePairingCode = async (req: any, res: Response) => {
     }
 
     // Always generate cryptographically secure pairing code server-side (ignore client-supplied code)
-    const code = crypto.randomInt(100000, 1000000).toString();
-    const encCode = encryptDeterministic(code, 'system_pairing');
+    let code = crypto.randomInt(100000, 1000000).toString();
+    let encCode = encryptDeterministic(code, 'system_pairing');
     const pairingCodeExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const isObjId = mongoose.isValidObjectId(deviceId);
     const isRealDeviceId = (deviceId && !deviceId.startsWith('session_')) || isObjId;
@@ -94,13 +94,23 @@ export const generatePairingCode = async (req: any, res: Response) => {
         return res.status(403).json({ success: false, message: 'Unauthorized or device not found' });
       }
     } else {
-      // Prevent takeover of another parent's active pairing code session
-      const existingConflict = await Device.findOne({
-        pairingCode: { $in: [code, encCode] },
-        parentUserId: { $ne: parentUserId },
-        pairingCodeExpiresAt: { $gt: new Date() },
-      }).select('_id').lean();
-      if (existingConflict) {
+      // Retry on rare 6-digit collision with another parent's active pairing code session
+      let collisionFound = false;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const existingConflict = await Device.findOne({
+          pairingCode: { $in: [code, encCode] },
+          parentUserId: { $ne: parentUserId },
+          pairingCodeExpiresAt: { $gt: new Date() },
+        }).select('_id').lean();
+        if (!existingConflict) {
+          collisionFound = false;
+          break;
+        }
+        collisionFound = true;
+        code = crypto.randomInt(100000, 1000000).toString();
+        encCode = encryptDeterministic(code, 'system_pairing');
+      }
+      if (collisionFound) {
         return res.status(409).json({
           success: false,
           message: 'This pairing code is currently in use. Please generate a new code.',
@@ -160,6 +170,9 @@ export const generatePairingCode = async (req: any, res: Response) => {
 export const checkPairingStatus = async (req: any, res: Response) => {
   try {
     const { code } = req.params;
+    if (typeof code !== 'string' || code.trim().length === 0) {
+      return res.status(400).json({ success: false, message: 'Invalid pairing code' });
+    }
     const isAuthenticatedParent = Boolean(req.user?.userId);
     const encCode = encryptDeterministic(code, 'system_pairing');
     const devices = await Device.find({
@@ -197,24 +210,13 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         ? Boolean(gp.SECURE_OUR_APP)
         : (typeof gp.secureOurChildApp !== 'undefined' ? Boolean(gp.secureOurChildApp) : (targetDevice.secureOurChildApp ?? true));
 
-      // Only issue deviceToken while setup is incomplete/pending reconnect AND caller either matched pairingCode or is the owning parent
-      const canIssueDeviceToken =
-        (!targetDevice.isSetupComplete || Boolean(targetDevice.reconnectSetupPending)) &&
-        (!targetDevice.parentUserId || isAuthenticatedParent || Boolean(targetDevice.pairingCode));
-      const deviceToken = canIssueDeviceToken && !isAuthenticatedParent
-        ? jwt.sign(
-            { deviceId: targetDevice.deviceId, kind: 'device' },
-            config.jwtSecret,
-            { expiresIn: '3650d' }
-          )
-        : undefined;
-
+      // Security hardening: never issue a deviceToken on unauthenticated GET /device/pair-status/:code.
+      // Device tokens are issued only via authenticated POST /device/pair and POST /device/setup-complete.
       return res.json({
         success: true,
         isPaired: true,
         isSetupComplete: !!targetDevice.isSetupComplete,
         deviceId: targetDevice.deviceId,
-        ...(deviceToken ? { deviceToken } : {}),
         deviceName: devName,
         deviceBrand: brand,
         deviceModel: model,
@@ -305,7 +307,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
     const effectiveDevId = targetId || initialDevice.deviceId;
     if (secretCode) {
       updateFields.secretCode = encryptDeterministic(String(secretCode).trim(), effectiveDevId);
-    } else if (!initialDevice.secretCode || initialDevice.secretCode.trim().length === 0 || initialDevice.secretCode.startsWith('scrypt:')) {
+    } else if (!initialDevice.secretCode || initialDevice.secretCode.trim().length === 0) {
       const fallbackPin = initialDevice.pairingCode
         ? (decryptDeterministic(initialDevice.pairingCode, 'system_pairing') || initialDevice.pairingCode)
         : (targetId || '000000');
@@ -357,13 +359,22 @@ export const completeChildSetup = async (req: any, res: Response) => {
 
     const options = await ConfigService.getMergedOptions();
 
+    const safeUpdatedDevice: Record<string, any> =
+      typeof (updatedDevice as any)?.toObject === 'function'
+        ? (updatedDevice as any).toObject()
+        : { ...(updatedDevice as any) };
+    delete safeUpdatedDevice.fcmToken;
+    delete safeUpdatedDevice.secretCode;
+    delete safeUpdatedDevice.pairingCode;
+    delete safeUpdatedDevice.installedApps;
+
     return res.json({
       success: true,
       message: 'Setup completed successfully',
       isSetupComplete: true,
       deviceId: updatedDevice.deviceId,
       deviceToken,
-      device: updatedDevice,
+      device: safeUpdatedDevice,
       allowDeveloperModeOnChildApp: Boolean(options.allowDeveloperModeOnChildApp),
       allowDeveloperMode: Boolean(options.allowDeveloperModeOnChildApp),
     });
@@ -378,6 +389,9 @@ export const completeChildSetup = async (req: any, res: Response) => {
 export const checkSetupStatus = async (req: any, res: Response) => {
   try {
     const { code } = req.params;
+    if (typeof code !== 'string' || code.trim().length === 0) {
+      return res.status(400).json({ success: false, message: 'Invalid pairing code' });
+    }
     const parentUserId = req.user?.userId;
 
     const encCode = encryptDeterministic(code, 'system_pairing');
@@ -404,6 +418,15 @@ export const checkSetupStatus = async (req: any, res: Response) => {
             await dev.save();
           }
         }
+      }
+
+      // Unauthenticated callers receive only minimal pairing/setup state to prevent metadata disclosure.
+      if (!parentUserId) {
+        return res.json({
+          success: true,
+          isPaired,
+          isSetupComplete: isComplete,
+        });
       }
 
       const gp = targetDevice.grantedPermissions || {};
@@ -449,13 +472,14 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
     const parentUserId = req.user?.userId;
     const { code } = req.body;
 
-    if (!code) {
+    if (typeof code !== 'string' || code.trim().length === 0) {
       return res.status(400).json({ success: false, message: 'Pairing code is required' });
     }
+    const normalizedCode = code.trim();
 
-    const encCode = encryptDeterministic(code, 'system_pairing');
+    const encCode = encryptDeterministic(normalizedCode, 'system_pairing');
     const device = await Device.findOne({
-      pairingCode: { $in: [code, encCode] },
+      pairingCode: { $in: [normalizedCode, encCode] },
     });
 
     if (!device) {
@@ -489,11 +513,6 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
     const previousParentUserId = device.parentUserId ? device.parentUserId.toString() : null;
     const newParentUserId = parentUserId ? parentUserId.toString() : null;
 
-    if (previousParentUserId && newParentUserId && previousParentUserId !== newParentUserId) {
-      console.log(`[PAIRING-CODE-OWNERSHIP-TRANSFER] Device hash=${hashId(device.deviceId)} transferred from parent hash=${hashId(previousParentUserId)} to parent hash=${hashId(newParentUserId)}. Archiving historical records for prior parent.`);
-      await archiveDeviceDataForPreviousParent(device.deviceId, previousParentUserId);
-    }
-
     const updateFields: Record<string, any> = {
       parentUserId: parentUserId as any,
       isPaired: true,
@@ -505,7 +524,7 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
       adminDisabledPendingRemoval: false,
       adminDisabledAt: null,
     };
-    if (!device.secretCode || device.secretCode.trim().length === 0 || device.secretCode.startsWith('scrypt:')) {
+    if (!device.secretCode || device.secretCode.trim().length === 0) {
       const fallbackPin = code || (device.pairingCode ? (decryptDeterministic(device.pairingCode, 'system_pairing') || device.pairingCode) : '000000');
       updateFields.secretCode = encryptDeterministic(fallbackPin, device.deviceId);
     }
@@ -528,10 +547,50 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'This pairing code has already been used.' });
     }
 
+    // Post-claim atomic device limit re-check to prevent concurrent pairings from exceeding plan quota
+    if (parentUserId) {
+      const { Subscription } = require('../models/Subscription');
+      const sub = await Subscription.findOne({ parentUserId, status: { $in: ['active', 'trial', 'grace'] } });
+      const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
+      const totalPairedAfterClaim = await Device.countDocuments({
+        parentUserId,
+        isPaired: true,
+      });
+      if (totalPairedAfterClaim > deviceLimit) {
+        await Device.findOneAndUpdate(
+          { _id: claimedDevice._id, parentUserId: parentUserId as any },
+          {
+            $set: {
+              parentUserId: device.parentUserId ?? null,
+              isPaired: device.isPaired ?? false,
+              isOnline: device.isOnline ?? false,
+              appRemoved: device.appRemoved ?? false,
+              appRemovedAt: device.appRemovedAt ?? null,
+              appRemovedNotifiedAt: device.appRemovedNotifiedAt ?? null,
+              adminDisabledPendingRemoval: device.adminDisabledPendingRemoval ?? false,
+              adminDisabledAt: device.adminDisabledAt ?? null,
+            },
+          }
+        );
+        return res.status(403).json({
+          success: false,
+          message: `Device connection limit reached (${deviceLimit} device max for your current subscription plan). Please upgrade your plan to pair more devices.`,
+        });
+      }
+    }
+
+    if (previousParentUserId && newParentUserId && previousParentUserId !== newParentUserId) {
+      console.log(`[PAIRING-CODE-OWNERSHIP-TRANSFER] Device hash=${hashId(device.deviceId)} transferred from parent hash=${hashId(previousParentUserId)} to parent hash=${hashId(newParentUserId)}. Archiving historical records for prior parent.`);
+      await archiveDeviceDataForPreviousParent(device.deviceId, previousParentUserId);
+    }
+
     console.log(`[PAIRING-SUCCESS] Parent hash=${hashId(parentUserId)} paired with device hash=${hashId(claimedDevice.deviceId)}`);
 
     const deviceData = claimedDevice.toObject();
     delete deviceData.installedApps;
+    delete deviceData.fcmToken;
+    delete deviceData.secretCode;
+    delete deviceData.pairingCode;
 
     return res.json({
       success: true,
@@ -651,6 +710,24 @@ export const pairChildDevice = async (req: any, res: Response) => {
       }
     }
 
+    // Device Limit Enforcement Check (matches pairDeviceWithCode)
+    if (targetParentUserId) {
+      const { Subscription } = require('../models/Subscription');
+      const sub = await Subscription.findOne({ parentUserId: targetParentUserId, status: { $in: ['active', 'trial', 'grace'] } });
+      const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
+      const existingPairedCount = await Device.countDocuments({
+        parentUserId: targetParentUserId,
+        isPaired: true,
+        deviceId: { $ne: device.deviceId },
+      });
+      if (existingPairedCount >= deviceLimit) {
+        return res.status(403).json({
+          success: false,
+          message: `Device connection limit reached (${deviceLimit} device max for your current subscription plan). Please upgrade your plan to pair more devices.`,
+        });
+      }
+    }
+
     const previousParentUserId = device.parentUserId ? device.parentUserId.toString() : null;
     const newParentUserId = targetParentUserId ? targetParentUserId.toString() : null;
 
@@ -699,12 +776,40 @@ export const pairChildDevice = async (req: any, res: Response) => {
     if (typeof appVersionName !== 'undefined') device.appVersionName = String(appVersionName).trim();
     if (languageCode) device.languageCode = String(languageCode).trim().toLowerCase();
 
-    if (!device.secretCode || device.secretCode.trim().length === 0 || device.secretCode.startsWith('scrypt:')) {
+    if (!device.secretCode || device.secretCode.trim().length === 0) {
       const fallbackPin = inputCode || (device.pairingCode ? (decryptDeterministic(device.pairingCode, 'system_pairing') || device.pairingCode) : '000000');
       device.secretCode = encryptDeterministic(fallbackPin, device.deviceId);
     }
 
     await device.save();
+
+    // Post-save atomic device limit re-check to prevent concurrent pairings from exceeding plan quota
+    if (targetParentUserId) {
+      const { Subscription } = require('../models/Subscription');
+      const sub = await Subscription.findOne({ parentUserId: targetParentUserId, status: { $in: ['active', 'trial', 'grace'] } });
+      const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
+      const totalPairedAfterSave = await Device.countDocuments({
+        parentUserId: targetParentUserId,
+        isPaired: true,
+      });
+      if (totalPairedAfterSave > deviceLimit) {
+        await Device.findOneAndUpdate(
+          { _id: device._id, parentUserId: targetParentUserId },
+          {
+            $set: {
+              isPaired: false,
+              isOnline: false,
+              ...(previousParentUserId ? { parentUserId: previousParentUserId } : { parentUserId: null }),
+            },
+          }
+        );
+        return res.status(403).json({
+          success: false,
+          message: `Device connection limit reached (${deviceLimit} device max for your current subscription plan). Please upgrade your plan to pair more devices.`,
+        });
+      }
+    }
+
     await cacheService.set(`dev_auth:${device.deviceId}`, 'active', 300).catch(() => {});
     console.log(`[PAIRING-SUCCESS] Child device hash=${hashId(deviceId)} paired successfully`);
 
@@ -716,9 +821,15 @@ export const pairChildDevice = async (req: any, res: Response) => {
 
     const deviceData = device.toObject();
     delete deviceData.installedApps;
+    delete deviceData.fcmToken;
+    delete deviceData.secretCode;
+    delete deviceData.pairingCode;
 
     const options = await ConfigService.getMergedOptions();
-    const plainSecret = decryptDeterministic(device.secretCode, device.deviceId) || inputCode || '000000';
+    const isScryptHash = typeof device.secretCode === 'string' && device.secretCode.startsWith('scrypt:');
+    const plainSecret = isScryptHash
+      ? (inputCode || '000000')
+      : (decryptDeterministic(device.secretCode, device.deviceId) || inputCode || '000000');
 
     return res.json({
       success: true,
@@ -726,7 +837,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
       deviceId: device.deviceId,
       deviceToken,
       device: deviceData,
-      secretCode: plainSecret.startsWith('scrypt:') ? (inputCode || '000000') : plainSecret,
+      secretCode: plainSecret,
       parentUid: device.parentUserId ? device.parentUserId.toString() : 'parent',
       allowDeveloperModeOnChildApp: Boolean(options.allowDeveloperModeOnChildApp),
       allowDeveloperMode: Boolean(options.allowDeveloperModeOnChildApp),

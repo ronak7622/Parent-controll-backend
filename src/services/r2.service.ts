@@ -141,6 +141,9 @@ export const generatePresignedPutUrl = async (
   expiresInSeconds: number = 900
 ): Promise<{ uploadUrl: string; objectKey: string; cdnUrl: string; isDirectS3: boolean }> => {
   if (isDummyKey()) {
+    if (config.env === 'production') {
+      throw new R2UploadError('R2 storage credentials are not configured in production');
+    }
     return {
       uploadUrl: `/ingest/media-captures/direct-upload?key=${encodeURIComponent(objectKey)}`,
       objectKey,
@@ -360,9 +363,11 @@ export const bulkDeleteMediaFromR2 = async (mediaUrlsOrKeys: string[]): Promise<
     return key;
   });
 
-  // 1. Clear local disk files
+  // 1. Clear local disk files (with path traversal guard)
+  const uploadsRoot = path.resolve(__dirname, '../../public/uploads');
   for (const key of keys) {
-    const localDiskPath = path.join(__dirname, '../../public/uploads', key);
+    const localDiskPath = path.resolve(uploadsRoot, key);
+    if (!localDiskPath.startsWith(uploadsRoot + path.sep)) continue;
     if (fs.existsSync(localDiskPath)) {
       try {
         fs.unlinkSync(localDiskPath);
@@ -411,8 +416,10 @@ export const deleteR2ByPrefixes = async (prefixes: string[]): Promise<number> =>
       continue;
     }
 
-    // 1. Clean local disk fallback directory if present
-    const localDir = path.join(__dirname, '../../public/uploads', prefix);
+    // 1. Clean local disk fallback directory if present (with path traversal guard)
+    const uploadsRoot = path.resolve(__dirname, '../../public/uploads');
+    const localDir = path.resolve(uploadsRoot, prefix);
+    if (!localDir.startsWith(uploadsRoot + path.sep)) continue;
     if (fs.existsSync(localDir)) {
       try {
         fs.rmSync(localDir, { recursive: true, force: true });
