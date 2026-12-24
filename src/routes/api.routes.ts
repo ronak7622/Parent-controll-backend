@@ -135,6 +135,7 @@ import {
   updateCallRecordingSettings,
   getCallRecordingContacts,
   deleteCallRecording,
+  deleteCallRecordingsBatch,
   deleteCallRecordingsForDay,
   deleteAllCallRecordings,
   getAppUsage,
@@ -152,6 +153,7 @@ import {
   getNotificationsForApp,
   getNotificationDetail,
   deleteNotification,
+  deleteNotificationsBatch,
   deleteNotificationsForDay,
   deleteAllNotificationsForApp,
   markAllNotificationsRead,
@@ -397,6 +399,7 @@ router.get('/parent/device/:deviceId/call-recording-contacts', authenticateJwt, 
 router.get('/parent/device/:deviceId/call-recordings', authenticateJwt, verifyDeviceOwnership, mediaRateLimiter, getCallRecordings);
 router.get('/parent/call-recording/:id/stream', authenticateJwt, mediaRateLimiter, verifyRecordOwnership(CallRecording), streamCallRecording);
 router.delete('/parent/call-recording/:id', authenticateJwt, verifyRecordOwnership(CallRecording), deleteCallRecording);
+router.post('/parent/device/:deviceId/call-recordings/batch-delete', authenticateJwt, verifyDeviceOwnership, deleteCallRecordingsBatch);
 router.delete('/parent/device/:deviceId/call-recordings/day', authenticateJwt, verifyDeviceOwnership, deleteCallRecordingsForDay);
 router.delete('/parent/device/:deviceId/call-recordings/all', authenticateJwt, verifyDeviceOwnership, deleteAllCallRecordings);
 router.get('/parent/device/:deviceId/app-usage', authenticateJwt, verifyDeviceOwnership, getAppUsage);
@@ -416,6 +419,7 @@ router.get('/parent/device/:deviceId/notifications', authenticateJwt, verifyDevi
 router.get('/parent/device/:deviceId/notifications/:id', authenticateJwt, verifyDeviceOwnership, getNotificationDetail);
 router.delete('/parent/device/:deviceId/notifications/day', authenticateJwt, verifyDeviceOwnership, deleteNotificationsForDay);
 router.delete('/parent/device/:deviceId/notifications/all', authenticateJwt, verifyDeviceOwnership, deleteAllNotificationsForApp);
+router.post('/parent/device/:deviceId/notifications/batch-delete', authenticateJwt, verifyDeviceOwnership, deleteNotificationsBatch);
 router.post('/parent/device/:deviceId/notifications/mark-all-read', authenticateJwt, verifyDeviceOwnership, markAllNotificationsRead);
 router.delete('/parent/device/:deviceId/notifications/:id', authenticateJwt, verifyDeviceOwnership, deleteNotification);
 

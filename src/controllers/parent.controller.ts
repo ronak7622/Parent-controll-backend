@@ -252,7 +252,6 @@ export const deleteBrowserHistoryForDevice = async (req: AuthRequest, res: Respo
 
     let result: { deletedCount: number };
     if (tab === 'search' || tab === 'history') {
-      const docs = await BrowserHistory.find(query).select('_id url');
       const isSearchUrl = (rawUrl: string) => {
         const u = (rawUrl || '').toLowerCase();
         return (
@@ -263,16 +262,25 @@ export const deleteBrowserHistoryForDevice = async (req: AuthRequest, res: Respo
           u.includes('ecosia.org/search')
         );
       };
-      const idsToDelete = docs
-        .filter((d: any) => {
-          const decUrl = decryptText(d.url, deviceId);
-          const isSearch = isSearchUrl(decUrl);
-          return tab === 'search' ? isSearch : !isSearch;
-        })
-        .map((d: any) => d._id);
-      result = idsToDelete.length > 0
-        ? await BrowserHistory.deleteMany({ _id: { $in: idsToDelete } })
-        : { deletedCount: 0 };
+      let totalDeleted = 0;
+      const batchIds: any[] = [];
+      const cursor = BrowserHistory.find(query).select('_id url').lean().cursor();
+      for await (const d of cursor) {
+        const decUrl = decryptText((d as any).url, deviceId);
+        const isSearch = isSearchUrl(decUrl);
+        if (tab === 'search' ? isSearch : !isSearch) {
+          batchIds.push((d as any)._id);
+          if (batchIds.length >= 500) {
+            const delRes = await BrowserHistory.deleteMany({ _id: { $in: batchIds.splice(0, 500) } });
+            totalDeleted += delRes.deletedCount || 0;
+          }
+        }
+      }
+      if (batchIds.length > 0) {
+        const delRes = await BrowserHistory.deleteMany({ _id: { $in: batchIds } });
+        totalDeleted += delRes.deletedCount || 0;
+      }
+      result = { deletedCount: totalDeleted };
     } else {
       result = await BrowserHistory.deleteMany(query);
     }
@@ -637,7 +645,16 @@ export const updateScheduleConfig = async (req: AuthRequest, res: Response) => {
 export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { id, date, all, deleteAll, packageName, type } = req.query;
+    const { id, ids, date, all, deleteAll, packageName, type } = req.query;
+
+    const rawIdsList: string[] = [];
+    if (typeof ids === 'string' && ids.trim().length > 0) {
+      rawIdsList.push(...ids.split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (Array.isArray(ids)) {
+      for (const x of ids) {
+        if (typeof x === 'string' && x.trim().length > 0) rawIdsList.push(x.trim());
+      }
+    }
 
     if (typeof id === 'string' && id.startsWith('kb_')) {
       const kbId = id.slice(3);
@@ -664,12 +681,37 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
     }
 
     const PHOTO_TYPES = ['screenshot', 'front_photo', 'back_photo', 'photo', 'manual_photo'];
-    const isAllPhotosScope = type === 'all_photos' || (!type && !id && !packageName && (all === 'true' || deleteAll === 'true' || !!date));
+    const isAllPhotosScope = type === 'all_photos' || (!type && !id && rawIdsList.length === 0 && !packageName && (all === 'true' || deleteAll === 'true' || !!date));
 
     const query: any = { deviceId };
     let dateBounds: { start: Date; end: Date } | null = null;
+    let extraKbBytesFreed = 0;
+    let extraKbDeletedCount = 0;
 
-    if (id) {
+    if (rawIdsList.length > 0) {
+      const kbIds = rawIdsList.filter((x) => x.startsWith('kb_')).map((x) => x.slice(3)).filter((x) => mongoose.isValidObjectId(x));
+      const mediaIds = rawIdsList.filter((x) => !x.startsWith('kb_') && mongoose.isValidObjectId(x));
+      if (kbIds.length > 0) {
+        const kbDocs = await KeyboardLog.find({ _id: { $in: kbIds }, deviceId }).select('_id screenshotUrl screenshotKey fileSizeBytes');
+        if (kbDocs.length > 0) {
+          const kbUrls = kbDocs.flatMap((d: any) => [d.screenshotKey, d.screenshotUrl]).filter(Boolean) as string[];
+          if (kbUrls.length > 0) {
+            bulkDeleteMediaFromR2(Array.from(new Set(kbUrls))).catch(() => {});
+          }
+          extraKbBytesFreed = kbDocs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
+          extraKbDeletedCount = kbDocs.length;
+          await KeyboardLog.updateMany({ _id: { $in: kbIds }, deviceId }, { $unset: { screenshotUrl: 1, screenshotKey: 1 }, $set: { fileSizeBytes: 0 } });
+        }
+      }
+      if (mediaIds.length === 0) {
+        const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
+        if (parentUserId && extraKbBytesFreed > 0) {
+          StorageAccountingService.updateStorage(parentUserId, deviceId, 'photo', -Math.abs(extraKbBytesFreed)).catch(() => {});
+        }
+        return res.json({ success: true, deletedCount: extraKbDeletedCount, freedBytes: extraKbBytesFreed, bytesFreed: extraKbBytesFreed });
+      }
+      query._id = { $in: mediaIds };
+    } else if (id) {
       query._id = id;
     } else if (date) {
       dateBounds = getDayBounds(date as string, resolveTzOffsetMinutes(req));
@@ -677,7 +719,7 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
         query.timestamp = { $gte: dateBounds.start, $lte: dateBounds.end };
       }
     } else if (all !== 'true' && deleteAll !== 'true') {
-      return res.status(400).json({ success: false, message: 'Specify id, date, or all=true' });
+      return res.status(400).json({ success: false, message: 'Specify id, ids, date, or all=true' });
     }
 
     if (packageName && typeof packageName === 'string' && packageName.trim().length > 0) {
@@ -691,7 +733,7 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
 
     // Clean up R2 media & storage accounting before/alongside Mongo doc deletion
     const docs = await MediaCapture.find(query).select('_id mediaUrl thumbnailUrl fileSizeBytes type deviceId');
-    let totalBytes = docs.reduce((acc, d) => acc + ((d as any).fileSizeBytes || 0), 0);
+    let totalBytes = extraKbBytesFreed + docs.reduce((acc, d) => acc + ((d as any).fileSizeBytes || 0), 0);
     if (docs.length > 0) {
       const mediaUrls = docs.flatMap((d) => [d.mediaUrl, d.thumbnailUrl]).filter(Boolean) as string[];
       if (mediaUrls.length > 0) {
@@ -702,7 +744,7 @@ export const deleteCapturedMedia = async (req: AuthRequest, res: Response) => {
     }
 
     const result = await MediaCapture.deleteMany(query);
-    let deletedCount = result.deletedCount || docs.length;
+    let deletedCount = extraKbDeletedCount + (result.deletedCount || docs.length);
 
     if (isAllPhotosScope) {
       const kbQuery: any = {
@@ -972,17 +1014,46 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
           deviceId: { $in: [deviceId, targetDeviceId] },
           $or: [{ isBlocked: true }, { isOutgoingBlocked: true }],
         }).select('phoneNumber');
-        const allBlockedNumbers = [...new Set([...devBlocked, ...devBlockedOutgoing, ...contactBlockedDocs.map((c: any) => c.phoneNumber).filter(Boolean)])];
-        const last10Patterns = allBlockedNumbers
-          .map((n) => n.replace(/[^0-9]/g, '').slice(-10))
-          .filter((n) => n.length >= 7);
+
+        const rawBlockedEntries = [
+          ...devBlocked,
+          ...devBlockedOutgoing,
+          ...contactBlockedDocs.map((c: any) => c.phoneNumber).filter(Boolean),
+        ];
+        const expandedBlockedSet = new Set<string>();
+        const plainBlockedList: string[] = [];
+        for (const entry of rawBlockedEntries) {
+          if (!entry) continue;
+          expandedBlockedSet.add(entry);
+          const dec = decryptDeterministic(entry, targetDeviceId) || entry;
+          plainBlockedList.push(dec);
+          expandedBlockedSet.add(dec);
+          expandedBlockedSet.add(encryptDeterministic(dec, targetDeviceId));
+          const digits = dec.replace(/[^0-9]/g, '');
+          if (digits.length >= 10) {
+            const last10 = digits.slice(-10);
+            expandedBlockedSet.add(last10);
+            expandedBlockedSet.add(encryptDeterministic(last10, targetDeviceId));
+            expandedBlockedSet.add(`+91${last10}`);
+            expandedBlockedSet.add(encryptDeterministic(`+91${last10}`, targetDeviceId));
+          }
+        }
+        const allBlockedNumbers = Array.from(expandedBlockedSet);
+        const last10Patterns = [...new Set(
+          plainBlockedList
+            .map((n) => n.replace(/[^0-9]/g, '').slice(-10))
+            .filter((n) => n.length >= 7)
+        )];
 
         query.$or = [
           { isBlocked: true },
           { isOutgoingBlocked: true },
           { callType: 'blocked' },
           ...(allBlockedNumbers.length > 0 ? [{ phoneNumber: { $in: allBlockedNumbers } }] : []),
-          ...(last10Patterns.length > 0 ? [{ phoneNumber: { $regex: last10Patterns.join('|') } }] : []),
+          // Legacy fallback for unencrypted historical CallLog rows only
+          ...(last10Patterns.length > 0
+            ? [{ phoneNumber: { $not: /^enc:/, $regex: last10Patterns.join('|') } }]
+            : []),
         ];
       } else {
         query.callType = type;
@@ -1135,6 +1206,35 @@ export const getCallLogs = async (req: AuthRequest, res: Response) => {
 /**
  * Block a Phone Number for a Device
  */
+/**
+ * Build deterministic + legacy plaintext phone matching clauses for Contact / CallLog queries.
+ */
+function buildPhoneMatchClauses(phoneNumber: string, targetDeviceId: string): Record<string, any>[] {
+  const trimmed = String(phoneNumber || '').trim();
+  const cleanNum = trimmed.replace(/[^0-9]/g, '');
+  const last10 = cleanNum.length >= 10 ? cleanNum.slice(-10) : cleanNum;
+  const candidatePlain = new Set<string>([trimmed]);
+  if (last10.length >= 7) {
+    candidatePlain.add(last10);
+    candidatePlain.add(`+91${last10}`);
+    candidatePlain.add(`0${last10}`);
+  }
+  const exactValues = new Set<string>();
+  for (const val of candidatePlain) {
+    exactValues.add(val);
+    exactValues.add(encryptDeterministic(val, targetDeviceId));
+  }
+  const clauses: Record<string, any>[] = [{ phoneNumber: { $in: Array.from(exactValues) } }];
+  if (cleanNum.length >= 7) {
+    // Fallback strictly for legacy unencrypted historical records
+    clauses.push({ phoneNumber: { $not: /^enc:/, $regex: last10 } });
+  }
+  return clauses;
+}
+
+/**
+ * Block a Phone Number for a Device
+ */
 export const blockPhoneNumber = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
@@ -1152,9 +1252,8 @@ export const blockPhoneNumber = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
-    const last10 = cleanNum.length >= 10 ? cleanNum.slice(-10) : cleanNum;
     const encPhone = encryptDeterministic(phoneNumber, targetDeviceId);
+    const phoneMatchClauses = buildPhoneMatchClauses(phoneNumber, targetDeviceId);
 
     // 1. Add to Device.blockedPhoneNumbers
     const device = await Device.findOneAndUpdate(
@@ -1167,10 +1266,7 @@ export const blockPhoneNumber = async (req: AuthRequest, res: Response) => {
     await Contact.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ]
+        $or: phoneMatchClauses,
       },
       { $set: { isBlocked: true } }
     );
@@ -1179,10 +1275,7 @@ export const blockPhoneNumber = async (req: AuthRequest, res: Response) => {
     await CallLog.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ],
+        $or: phoneMatchClauses,
       },
       { $set: { isBlocked: true } }
     );
@@ -1235,6 +1328,7 @@ export const unblockPhoneNumber = async (req: AuthRequest, res: Response) => {
     const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
     const last10 = cleanNum.length >= 10 ? cleanNum.slice(-10) : cleanNum;
     const encPhone = encryptDeterministic(phoneNumber, targetDeviceId);
+    const phoneMatchClauses = buildPhoneMatchClauses(phoneNumber, targetDeviceId);
 
     // 1. Remove all variations of this number from Device.blockedPhoneNumbers
     const currentDev = await Device.findOne({ $or: [{ deviceId }, { deviceId: targetDeviceId }] });
@@ -1255,10 +1349,7 @@ export const unblockPhoneNumber = async (req: AuthRequest, res: Response) => {
     await Contact.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ]
+        $or: phoneMatchClauses,
       },
       { $set: { isBlocked: false } }
     );
@@ -1267,10 +1358,7 @@ export const unblockPhoneNumber = async (req: AuthRequest, res: Response) => {
     await CallLog.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ],
+        $or: phoneMatchClauses,
       },
       { $set: { isBlocked: false } }
     );
@@ -1320,9 +1408,8 @@ export const blockOutgoingPhoneNumber = async (req: AuthRequest, res: Response) 
       }
     }
 
-    const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
-    const last10 = cleanNum.length >= 10 ? cleanNum.slice(-10) : cleanNum;
     const encPhone = encryptDeterministic(phoneNumber, targetDeviceId);
+    const phoneMatchClauses = buildPhoneMatchClauses(phoneNumber, targetDeviceId);
 
     // 1. Add to Device.blockedOutgoingPhoneNumbers
     const device = await Device.findOneAndUpdate(
@@ -1335,10 +1422,7 @@ export const blockOutgoingPhoneNumber = async (req: AuthRequest, res: Response) 
     await Contact.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ]
+        $or: phoneMatchClauses,
       },
       { $set: { isOutgoingBlocked: true } }
     );
@@ -1347,10 +1431,7 @@ export const blockOutgoingPhoneNumber = async (req: AuthRequest, res: Response) 
     await CallLog.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ],
+        $or: phoneMatchClauses,
       },
       { $set: { isOutgoingBlocked: true } }
     );
@@ -1403,6 +1484,7 @@ export const unblockOutgoingPhoneNumber = async (req: AuthRequest, res: Response
     const cleanNum = phoneNumber.replace(/[^0-9]/g, '');
     const last10 = cleanNum.length >= 10 ? cleanNum.slice(-10) : cleanNum;
     const encPhone = encryptDeterministic(phoneNumber, targetDeviceId);
+    const phoneMatchClauses = buildPhoneMatchClauses(phoneNumber, targetDeviceId);
 
     // 1. Remove all variations of this number from Device.blockedOutgoingPhoneNumbers
     const currentDev = await Device.findOne({ $or: [{ deviceId }, { deviceId: targetDeviceId }] });
@@ -1423,10 +1505,7 @@ export const unblockOutgoingPhoneNumber = async (req: AuthRequest, res: Response
     await Contact.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ]
+        $or: phoneMatchClauses,
       },
       { $set: { isOutgoingBlocked: false } }
     );
@@ -1435,10 +1514,7 @@ export const unblockOutgoingPhoneNumber = async (req: AuthRequest, res: Response
     await CallLog.updateMany(
       {
         deviceId: { $in: [deviceId, targetDeviceId] },
-        $or: [
-          { phoneNumber },
-          ...(cleanNum.length >= 7 ? [{ phoneNumber: { $regex: last10 } }] : [])
-        ],
+        $or: phoneMatchClauses,
       },
       { $set: { isOutgoingBlocked: false } }
     );
@@ -1498,18 +1574,22 @@ export const getBlockedCalls = async (req: AuthRequest, res: Response) => {
     const blockedContacts = await Contact.find({
       deviceId: { $in: [deviceId, targetDeviceId] },
       $or: [{ isBlocked: true }, { isOutgoingBlocked: true }],
-    });
+    }).limit(2000);
 
     // Also query CallLog collection for blocked flags
     const blockedCallLogs = await CallLog.find({
       deviceId: { $in: [deviceId, targetDeviceId] },
       $or: [{ isBlocked: true }, { isOutgoingBlocked: true }],
-    }).sort({ timestamp: -1 });
+    })
+      .sort({ timestamp: -1 })
+      .limit(500);
 
-    // Fetch all contacts to match numbers
+    // Fetch contacts to match numbers (bounded)
     const allContacts = await Contact.find({
       deviceId: { $in: [deviceId, targetDeviceId] },
-    });
+    })
+      .select('name phoneNumber')
+      .limit(5000);
 
     const decryptContactFields = (c: any) => ({
       ...c.toObject ? c.toObject() : c,
@@ -1790,7 +1870,9 @@ export const getCallRecordingSettings = async (req: AuthRequest, res: Response) 
     const device = await Device.findOne({ $or: [{ deviceId }, { deviceId: targetDeviceId }] });
     const mode = device?.callRecordingMode || 'all';
     const recordUnknown = device?.callRecordingRecordUnknown || false;
-    const selectedNumbers = device?.callRecordingSelectedNumbers || [];
+    const selectedNumbers = (device?.callRecordingSelectedNumbers || []).map(
+      (n: string) => decryptDeterministic(n, targetDeviceId) || n
+    );
 
     return res.json({
       success: true,
@@ -1833,7 +1915,11 @@ export const updateCallRecordingSettings = async (req: AuthRequest, res: Respons
     const update: any = {};
     if (mode) update.callRecordingMode = mode;
     if (recordUnknown !== undefined) update.callRecordingRecordUnknown = !!recordUnknown;
-    if (Array.isArray(selectedNumbers)) update.callRecordingSelectedNumbers = selectedNumbers;
+    if (Array.isArray(selectedNumbers)) {
+      update.callRecordingSelectedNumbers = selectedNumbers.map((n: string) =>
+        encryptDeterministic(String(n), targetDeviceId)
+      );
+    }
 
     const device = await Device.findOneAndUpdate(
       { $or: [{ deviceId }, { deviceId: targetDeviceId }] },
@@ -1843,7 +1929,9 @@ export const updateCallRecordingSettings = async (req: AuthRequest, res: Respons
 
     const effectiveMode = device?.callRecordingMode || 'all';
     const effectiveRecordUnknown = device?.callRecordingRecordUnknown || false;
-    const effectiveSelectedNumbers = device?.callRecordingSelectedNumbers || [];
+    const effectiveSelectedNumbers = (device?.callRecordingSelectedNumbers || []).map(
+      (n: string) => decryptDeterministic(n, targetDeviceId) || n
+    );
 
     // Notify Child Device via Socket.io
     const io = getSignalingIo();
@@ -1956,9 +2044,11 @@ export const getCallRecordingContacts = async (req: AuthRequest, res: Response) 
           },
         },
         { $sort: { latestTimestamp: -1 } },
+        { $limit: 500 },
       ]),
       Contact.find({ deviceId: { $in: [deviceId, targetDeviceId] } })
         .select('name phoneNumber')
+        .limit(5000)
         .lean(),
     ]);
 
@@ -2201,6 +2291,56 @@ export const deleteCallRecording = async (req: AuthRequest, res: Response) => {
     }
 
     return res.json({ success: true, message: 'Call recording deleted successfully', freedBytes: bytes, bytesFreed: bytes });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Batch Delete Multiple Call Recordings by IDs
+ */
+export const deleteCallRecordingsBatch = async (req: AuthRequest, res: Response) => {
+  try {
+    const { deviceId } = req.params;
+    const rawIds: any[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const validIds = rawIds.map((x) => String(x).trim()).filter((x) => mongoose.isValidObjectId(x));
+    if (validIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'ids[] is required' });
+    }
+
+    let targetDeviceId = deviceId;
+    if (mongoose.isValidObjectId(deviceId)) {
+      const dev = await Device.findById(deviceId).select('deviceId').lean();
+      if (dev && dev.deviceId) {
+        targetDeviceId = dev.deviceId;
+      }
+    }
+
+    const query = {
+      _id: { $in: validIds },
+      deviceId: { $in: [deviceId, targetDeviceId] },
+    };
+    const docs = await CallRecording.find(query).select('_id mediaUrl audioUrl fileSizeBytes');
+    const totalBytes = docs.reduce((acc, d: any) => acc + (d.fileSizeBytes || 0), 0);
+    if (docs.length > 0) {
+      const mediaUrls = docs.map((d: any) => d.mediaUrl || d.audioUrl || '').filter(Boolean);
+      if (mediaUrls.length > 0) {
+        bulkDeleteMediaFromR2(Array.from(new Set(mediaUrls))).catch((err) =>
+          console.warn('[CALL-REC-BATCH-DELETE-R2-ERROR]', err?.message)
+        );
+      }
+      const parentUserId = await StorageAccountingService.resolveParentUserId(targetDeviceId);
+      if (parentUserId && totalBytes > 0) {
+        StorageAccountingService.updateStorage(parentUserId, targetDeviceId, 'audio', -Math.abs(totalBytes)).catch(() => {});
+      }
+    }
+    const result = await CallRecording.deleteMany(query);
+    return res.json({
+      success: true,
+      deletedCount: result.deletedCount || 0,
+      freedBytes: totalBytes,
+      bytesFreed: totalBytes,
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -2466,11 +2606,6 @@ export const getAppUsage = async (req: AuthRequest, res: Response) => {
 
     const totalScreenTimeSeconds = items.reduce((acc, curr) => acc + (curr.usageDurationSeconds || 0), 0);
 
-    console.log(`[PARENT-GET-APP-USAGE] Device: ${deviceId}, Date: ${date || 'range'}, TotalScreenTime: ${totalScreenTimeSeconds}s, AppCount: ${items.length}`);
-    for (const item of items) {
-      console.log(`  -> ${item.packageName} (${item.appName}): ${item.usageDurationSeconds}s | date=${item.date}`);
-    }
-
     items = items.map((item) => {
       const obj = item.toObject ? item.toObject() : { ...item };
       delete obj.appIcon;
@@ -2556,7 +2691,9 @@ export const getAppSessions = async (req: AuthRequest, res: Response) => {
       deviceId,
       packageName,
       date: targetDate,
-    }).sort({ startTime: 1 });
+    })
+      .sort({ startTime: 1 })
+      .limit(1000);
 
     // Filter out transient normal launches (<= 5s) that coincide with a limit/blocked attempt at the same timestamp
     const attemptSessions = rawSessions.filter(
@@ -2655,11 +2792,6 @@ export const getAppSessions = async (req: AuthRequest, res: Response) => {
     const totalDurationSeconds = mergedSessions
       .filter((s) => !s.sessionType || s.sessionType === 'normal')
       .reduce((sum, s) => sum + (s.durationSeconds || 0), 0);
-
-    console.log(`[PARENT-GET-APP-SESSIONS] Device: ${deviceId}, Package: ${packageName}, Date: ${targetDate}, TotalSessions: ${mergedSessions.length}, TotalDuration: ${totalDurationSeconds}s`);
-    for (const s of mergedSessions) {
-      console.log(`  -> Session: ${s.startTime} -> ${s.endTime} (${s.durationSeconds}s)`);
-    }
 
     // Return in reverse chronological order (latest session first)
     mergedSessions.sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
@@ -3433,6 +3565,32 @@ export const deleteNotification = async (req: AuthRequest, res: Response) => {
       bulkDeleteMediaFromR2([(deleted as any).imageKey]).catch(() => {});
     }
     return res.json({ success: true, message: 'Notification deleted successfully' });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const deleteNotificationsBatch = async (req: AuthRequest, res: Response) => {
+  try {
+    const { deviceId } = req.params;
+    const rawIds: any[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const validIds = rawIds.map((x) => String(x).trim()).filter((x) => mongoose.isValidObjectId(x));
+    if (validIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'ids[] is required' });
+    }
+    const filter = { deviceId, _id: { $in: validIds } };
+    const withImg = await ChildNotification.find({
+      ...filter,
+      imageKey: { $exists: true, $nin: [null, ''] },
+    }).select('imageKey imageFileSizeBytes').lean();
+    const imgKeys = withImg.map((d: any) => d.imageKey).filter(Boolean);
+    const imgBytes = withImg.reduce((acc: number, d: any) => acc + ((d as any).imageFileSizeBytes || 0), 0);
+    if (imgKeys.length > 0) {
+      bulkDeleteMediaFromR2(imgKeys).catch(() => {});
+    }
+    const result = await ChildNotification.deleteMany(filter);
+    const freedBytes = (result.deletedCount || 0) * 400 + imgBytes;
+    return res.json({ success: true, deletedCount: result.deletedCount, freedBytes, bytesFreed: freedBytes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -4220,7 +4378,12 @@ export const getChatThreads = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const threads = await ChatMessage.aggregate([
+    const { page, limit } = req.query;
+    const limitNum = Math.min(300, Math.max(1, parseInt(String(limit || '300'), 10) || 300));
+    const pageNum = Math.max(1, parseInt(String(page || '1'), 10) || 1);
+    const skipNum = (pageNum - 1) * limitNum;
+
+    const rawThreads = await ChatMessage.aggregate([
       { $match: matchQuery },
       { $sort: { timestamp: -1, orderIndex: -1 } },
       {
@@ -4238,7 +4401,12 @@ export const getChatThreads = async (req: AuthRequest, res: Response) => {
         },
       },
       { $sort: { lastTimestamp: -1 } },
+      ...(skipNum > 0 ? [{ $skip: skipNum }] : []),
+      { $limit: limitNum + 1 },
     ]);
+
+    const hasMore = rawThreads.length > limitNum;
+    const threads = hasMore ? rawThreads.slice(0, limitNum) : rawThreads;
 
     const decryptedThreads = threads.map((t: any) => ({
       ...t,
@@ -4252,6 +4420,9 @@ export const getChatThreads = async (req: AuthRequest, res: Response) => {
     return res.json({
       success: true,
       threads: decryptedThreads,
+      page: pageNum,
+      limit: limitNum,
+      hasMore,
       lastSyncTime: device?.lastChatSyncTime || null,
     });
   } catch (error: any) {

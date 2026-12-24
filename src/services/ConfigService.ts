@@ -19,16 +19,7 @@ export const DEFAULT_OPTIONS = {
     { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:global.stun.twilio.com:3478' },
-    {
-      urls: [
-        'stun:stun.cloudflare.com:3478',
-        'turn:turn.cloudflare.com:3478?transport=udp',
-        'turn:turn.cloudflare.com:3478?transport=tcp',
-        'turns:turn.cloudflare.com:5349?transport=tcp',
-      ],
-      username: 'g26b2cf9c5.ASQgUjcRFgRFrFXM_9FxydxzZK2DAwJDs73f0KxZu5DWkrtPlBY2sKd4TbtMB4Vs19_kNPU',
-      credential: '722fbf7d933e36467e80e3d126f1a16bd2999132ad66d3e6188e192291be4e21',
-    },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
   supportedLanguages: SUPPORTED_LANGUAGES_CONFIG,
   recordVideoQualityOptions: [
@@ -484,7 +475,7 @@ export class ConfigService {
     app: 0,
     web: 0,
   };
-  private static TTL_MS = 30000; // 30s local L1 cache backed by shared Redis L2
+  private static TTL_MS = 10000; // 10s L1 cache backed by shared Redis L2
   private static schemaSyncAttempted = false;
 
   static async getMergedOptions(platform: 'app' | 'web' = 'app'): Promise<Record<string, any>> {

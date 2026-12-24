@@ -28,7 +28,7 @@ import { bulkDeleteMediaFromR2 } from './r2.service';
 
 export class StorageAccountingService {
   private static CACHE_PREFIX = 'storage:usage:';
-  private static CACHE_TTL_SEC = 30; // 30 seconds cache for real-time responsiveness
+  private static CACHE_TTL_SEC = 15; // 15 seconds cache for real-time multi-box responsiveness
   private static MAX_MEMORY_CACHE_ENTRIES = 5000;
   private static inMemoryCache = new Map<string, { data: any; expiresAt: number }>();
 
@@ -39,7 +39,7 @@ export class StorageAccountingService {
       const oldestKey = this.inMemoryCache.keys().next().value;
       if (oldestKey) this.inMemoryCache.delete(oldestKey);
     }
-    this.inMemoryCache.set(key, { data, expiresAt: now + 30000 });
+    this.inMemoryCache.set(key, { data, expiresAt: now + 3000 });
   }
 
   /**
@@ -836,17 +836,17 @@ export class StorageAccountingService {
     const cacheKey = `${this.CACHE_PREFIX}${parentUserId}`;
 
     if (!force) {
-      // Tier 1: In-memory cache
-      const memHit = this.inMemoryCache.get(parentUserId);
-      if (memHit && memHit.expiresAt > now) {
-        return memHit.data;
-      }
-
-      // Tier 2: Redis cache
+      // Tier 1: Shared Redis cache first so multi-box OVH reads never see stale local L1 data
       const redisHit = await cacheService.get<any>(cacheKey);
       if (redisHit) {
         this.setMemoryCache(parentUserId, redisHit, now);
         return redisHit;
+      }
+
+      // Tier 2: Short local in-memory fallback (3s) when Redis misses / unavailable
+      const memHit = this.inMemoryCache.get(parentUserId);
+      if (memHit && memHit.expiresAt > now) {
+        return memHit.data;
       }
 
       // Tier 3: Fresh Mongo StorageUsage doc (<60s)

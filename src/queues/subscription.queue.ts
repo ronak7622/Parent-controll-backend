@@ -36,22 +36,35 @@ const processSubscriptionJobs = async () => {
 
   // -----------------------------------------------------------------
   // 2. SCHEDULED BATCH FCM NOTIFICATIONS (Expiring Soon & Storage Alerts)
-  // Stream via cursor({ batchSize: 200 }) so 10M users never blow Node heap RAM
+  // Windowed indexed queries avoid scanning all 10M Subscriptions every 60s.
   // -----------------------------------------------------------------
   try {
-    const subCursor = Subscription.find({ status: { $in: ['active', 'trial', 'grace', 'expired'] } })
+    const maxBeforeMs = Math.max(
+      Number(options.trialExpringSoonWarNotificationBeforeTimeInMinute || 240),
+      Number(options.expringSoonWarNotificationBeforeTimeInMinute || 4320)
+    ) * 60 * 1000;
+    const maxAfterMs = Math.max(
+      Number(options.trialExpiredWarNotificationAfterTimeInMinute || 60),
+      Number(options.expiredWarNotificationAfterTimeInMinute || 4320)
+    ) * 60 * 1000;
+    const windowMinDate = new Date(now.getTime() - maxAfterMs - 60 * 60 * 1000);
+    const windowMaxDate = new Date(now.getTime() + maxBeforeMs + 60 * 60 * 1000);
+
+    const subCursor = Subscription.find({
+      status: { $in: ['active', 'trial', 'grace', 'expired'] },
+      'queuedPlan.planSnapshot': { $exists: false },
+      expireAt: { $gte: windowMinDate, $lte: windowMaxDate },
+    })
+      .limit(2000)
       .lean()
       .cursor({ batchSize: 200 });
 
     for await (const sub of subCursor as AsyncIterable<any>) {
      try {
       const parentUserId = sub.parentUserId;
-
-      // If an advance plan is queued (§5), suppress ONLY the expiring-soon / expired warnings (A1/A2).
-      // Storage warnings (B) must STILL fire — storage filling up is independent of plan expiry.
       const hasQueuedPlan = Boolean(sub.queuedPlan && sub.queuedPlan.planSnapshot);
 
-      // ─── A1. EXPIRING SOON FCM NOTIFICATION (Minutes & Interval from Remote Config) ───
+      // ─── A1. EXPIRING SOON FCM NOTIFICATION ───
       if (!hasQueuedPlan && sub.expireAt && sub.expireAt.getTime() > now.getTime()) {
         const isTrial = sub.isTrial || sub.planSnapshot?.type === 'trial';
         const remainingMinutes = Math.round((sub.expireAt.getTime() - now.getTime()) / (60 * 1000));
@@ -99,7 +112,7 @@ const processSubscriptionJobs = async () => {
         }
       }
 
-      // ─── A2. PLAN EXPIRED / GRACE PERIOD FCM NOTIFICATION (Interval & Window from Remote Config) ───
+      // ─── A2. PLAN EXPIRED / GRACE PERIOD FCM NOTIFICATION ───
       if (!hasQueuedPlan && sub.expireAt && sub.expireAt.getTime() <= now.getTime()) {
         const isTrial = sub.isTrial || sub.planSnapshot?.type === 'trial';
         const minutesSinceExpiry = Math.floor((now.getTime() - sub.expireAt.getTime()) / (60 * 1000));
@@ -112,7 +125,6 @@ const processSubscriptionJobs = async () => {
           ? (options.trialExpiredWarNotificationIntervalInMinute || 120)
           : (options.expiredWarNotificationIntervalInMinute || 1440);
 
-        // Window check: only send while within [0, afterMinutes] after expiry
         if (minutesSinceExpiry >= 0 && minutesSinceExpiry <= afterMinutes) {
           const lastExpireNotif = sub.lastExpireWarnNotificationAt ? new Date(sub.lastExpireWarnNotificationAt).getTime() : 0;
           if (now.getTime() - lastExpireNotif >= intervalMinutes * 60 * 1000) {
@@ -150,61 +162,86 @@ const processSubscriptionJobs = async () => {
           }
         }
       }
-
-      // ─── B. STORAGE USAGE FCM NOTIFICATION (Warn % & 100% Full with Interval) ───
-      // Suppress storage warning and 100% full notifications completely if plan has expired, is in grace or cancelled
-      const isPlanExpiredOrGrace = (sub.expireAt && sub.expireAt.getTime() <= now.getTime()) ||
-        (sub.status as string) === 'expired' ||
-        (sub.status as string) === 'grace' ||
-        (sub.status as string) === 'cancelled';
-
-      if (isPlanExpiredOrGrace) {
-        continue;
-      }
-
-      const allowedBytes = (sub.planSnapshot?.storageBytes || 10737418240) + (sub.addonStorageBytes || 0);
-      const warnPercent = options.storageWarnNotificationPercent || options.storageWarnPercent || sub.planSnapshot?.storageWarnPercent || 80;
-      const storageIntervalMin = options.storageWarnNotificationIntervalInMinute || options.storageWarnNotificationIntervalMin || 120;
-
-      const usage = await StorageAccountingService.getStorageUsage(parentUserId);
-      const totalBytes = usage?.totalBytes || 0;
-      const percent = allowedBytes > 0 ? (totalBytes / allowedBytes) * 100 : 0;
-
-      const lastStorageNotif = sub.lastStorageWarnNotificationAt ? new Date(sub.lastStorageWarnNotificationAt).getTime() : 0;
-      const canSendStorageNotif = (now.getTime() - lastStorageNotif) >= storageIntervalMin * 60 * 1000;
-
-      if (canSendStorageNotif) {
-        if (percent >= 100) {
-          await sendLocalizedFcmTopicNotification(
-            `parent_${parentUserId}`,
-            'STORAGE_FULL',
-            {},
-            undefined,
-            { type: 'storage_full', percent: percent.toFixed(1) }
-          );
-          await Subscription.updateOne({ _id: sub._id }, { $set: { lastStorageWarnNotificationAt: now } });
-          console.log(`[SUBSCRIPTION-QUEUE-NOTIF] Sent Storage 100% Full FCM to parent_${parentUserId}`);
-        } else if (percent >= warnPercent) {
-          await sendLocalizedFcmTopicNotification(
-            `parent_${parentUserId}`,
-            'STORAGE_WARNING',
-            { percent: percent.toFixed(1) },
-            undefined,
-            { type: 'storage_warning', percent: percent.toFixed(1) }
-          );
-          await Subscription.updateOne({ _id: sub._id }, { $set: { lastStorageWarnNotificationAt: now } });
-          console.log(`[SUBSCRIPTION-QUEUE-NOTIF] Sent Storage Warning (${percent.toFixed(1)}%) FCM to parent_${parentUserId}`);
-        }
-      }
-
-      // If storage usage is below the warning threshold (e.g. after purchasing an add-on or deleting files),
-      // reset lastStorageWarnNotificationAt so future real warnings fire promptly.
-      if (percent < warnPercent && sub.lastStorageWarnNotificationAt) {
-        await Subscription.updateOne({ _id: sub._id }, { $unset: { lastStorageWarnNotificationAt: 1 } });
-      }
      } catch (subErr: any) {
        console.error(`[SUBSCRIPTION-NOTIF-SUB-ERROR] parent ${sub.parentUserId}: ${subErr?.message}`);
      }
+    }
+
+    // ─── B. STORAGE USAGE FCM NOTIFICATION (10-min cooldown + active-storage scan) ───
+    const storageNotifRecentlyRun = await cacheService.get<boolean>('sub_storage_notif_sweep_done');
+    if (!storageNotifRecentlyRun) {
+      await cacheService.set('sub_storage_notif_sweep_done', true, 600).catch(() => {});
+      const { StorageUsage } = require('../models/StorageUsage');
+      const warnPercentDefault = options.storageWarnNotificationPercent || options.storageWarnPercent || 80;
+      const storageIntervalMin = options.storageWarnNotificationIntervalInMinute || options.storageWarnNotificationIntervalMin || 120;
+
+      const storageCursor = StorageUsage.find({ totalBytes: { $gt: 0 } })
+        .select('parentUserId totalBytes')
+        .limit(2000)
+        .lean()
+        .cursor({ batchSize: 200 });
+
+      const batchUsage: any[] = [];
+      const processStorageBatch = async () => {
+        if (batchUsage.length === 0) return;
+        const rows = batchUsage.splice(0, batchUsage.length);
+        const pIds = rows.map((r) => String(r.parentUserId));
+        const subs = await Subscription.find({
+          parentUserId: { $in: pIds },
+          status: { $in: ['active', 'trial'] },
+          expireAt: { $gt: now },
+        }).lean();
+        const subMap = new Map<string, any>();
+        for (const s of subs) subMap.set(String(s.parentUserId), s);
+
+        for (const u of rows) {
+          const pId = String(u.parentUserId);
+          const sub = subMap.get(pId);
+          if (!sub) continue;
+          const allowedBytes = (sub.planSnapshot?.storageBytes || 10737418240) + (sub.addonStorageBytes || 0);
+          const warnPercent = sub.planSnapshot?.storageWarnPercent || warnPercentDefault;
+          const totalBytes = u.totalBytes || 0;
+          const percent = allowedBytes > 0 ? (totalBytes / allowedBytes) * 100 : 0;
+
+          const lastStorageNotif = sub.lastStorageWarnNotificationAt ? new Date(sub.lastStorageWarnNotificationAt).getTime() : 0;
+          const canSendStorageNotif = (now.getTime() - lastStorageNotif) >= storageIntervalMin * 60 * 1000;
+
+          if (canSendStorageNotif) {
+            if (percent >= 100) {
+              await sendLocalizedFcmTopicNotification(
+                `parent_${pId}`,
+                'STORAGE_FULL',
+                {},
+                undefined,
+                { type: 'storage_full', percent: percent.toFixed(1) }
+              );
+              await Subscription.updateOne({ _id: sub._id }, { $set: { lastStorageWarnNotificationAt: now } });
+              console.log(`[SUBSCRIPTION-QUEUE-NOTIF] Sent Storage 100% Full FCM to parent_${pId}`);
+            } else if (percent >= warnPercent) {
+              await sendLocalizedFcmTopicNotification(
+                `parent_${pId}`,
+                'STORAGE_WARNING',
+                { percent: percent.toFixed(1) },
+                undefined,
+                { type: 'storage_warning', percent: percent.toFixed(1) }
+              );
+              await Subscription.updateOne({ _id: sub._id }, { $set: { lastStorageWarnNotificationAt: now } });
+              console.log(`[SUBSCRIPTION-QUEUE-NOTIF] Sent Storage Warning (${percent.toFixed(1)}%) FCM to parent_${pId}`);
+            }
+          }
+          if (percent < warnPercent && sub.lastStorageWarnNotificationAt) {
+            await Subscription.updateOne({ _id: sub._id }, { $unset: { lastStorageWarnNotificationAt: 1 } });
+          }
+        }
+      };
+
+      for await (const u of storageCursor as AsyncIterable<any>) {
+        batchUsage.push(u);
+        if (batchUsage.length >= 200) {
+          await processStorageBatch();
+        }
+      }
+      await processStorageBatch();
     }
   } catch (err: any) {
     console.error(`[SUBSCRIPTION-NOTIF-SCAN-ERROR] ${err?.message}`);
@@ -226,6 +263,7 @@ const processSubscriptionJobs = async () => {
       isPaired: { $ne: false },
       isSetupComplete: true,
     })
+      .limit(2000)
       .lean()
       .cursor({ batchSize: 200 });
 
@@ -461,6 +499,7 @@ const processSubscriptionJobs = async () => {
         ],
       })
         .select('deviceId deviceName parentUserId appVersionCode appVersionName childAppUpdateNotifiedAt')
+        .limit(1000)
         .lean()
         .cursor({ batchSize: 200 });
 

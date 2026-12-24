@@ -34,7 +34,15 @@ TrialLedgerSchema.index(
 );
 
 TrialLedgerSchema.index({ email: 1 });
-TrialLedgerSchema.index({ deviceId: 1 });
+TrialLedgerSchema.index(
+  { deviceId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      deviceId: { $type: 'string', $gt: '' },
+    },
+  }
+);
 TrialLedgerSchema.index({ parentUserId: 1 });
 
 export const TrialLedger = mongoose.model<ITrialLedger>('TrialLedger', TrialLedgerSchema);

@@ -474,8 +474,15 @@ export class LiveUsageService {
       };
     }
 
-    // Clean up any stale existing session for this device
-    const existingSessionId = this.deviceToSession.get(deviceId);
+    // Clean up any stale existing session for this device (local or on another OVH box via Redis)
+    let existingSessionId = this.deviceToSession.get(deviceId);
+    if (!existingSessionId) {
+      const remoteExisting = await this.findSessionFromRedis(deviceId);
+      if (remoteExisting && !remoteExisting.isEnded) {
+        existingSessionId = remoteExisting.sessionId;
+        this.activeSessions.set(remoteExisting.sessionId, remoteExisting);
+      }
+    }
     if (existingSessionId && existingSessionId !== sessionId) {
       await this.endSession(existingSessionId, 'NEW_SESSION_OVERRIDE');
     }
@@ -505,12 +512,19 @@ export class LiveUsageService {
     // it starts in markMediaConnected() so failed/unconnected attempts never trigger SESSION_LIMIT_REACHED.
     // Safety net: if media never connects within 60s, clean up the pending session silently.
     const cutoffDurationMs = sessionAllowedSeconds * 1000;
-    session.cutoffTimer = setTimeout(() => {
+    session.cutoffTimer = setTimeout(async () => {
       const s = this.activeSessions.get(sessionId);
-      if (s && !s.mediaStartedAt && !s.isEnded) {
-        console.log(`[LIVE-USAGE-CLEANUP] Pending session ${sessionId} never connected within 60s; cancelling silently.`);
-        this.cancelSession(sessionId, deviceId, parentSocketId);
+      if (!s || s.mediaStartedAt || s.isEnded) return;
+      // Cross-box guard: Child SDP offer/answer may have updated mediaStartedAt on another OVH box
+      const remote = await this.findSessionFromRedis(sessionId);
+      if (remote?.isEnded) return;
+      if (remote?.mediaStartedAt) {
+        s.mediaStartedAt = remote.mediaStartedAt;
+        if (remote.childSocketId) s.childSocketId = remote.childSocketId;
+        return;
       }
+      console.log(`[LIVE-USAGE-CLEANUP] Pending session ${sessionId} never connected within 60s; cancelling silently.`);
+      await this.cancelSession(sessionId, deviceId, parentSocketId);
     }, 60_000);
 
     this.activeSessions.set(sessionId, session);
@@ -577,7 +591,7 @@ export class LiveUsageService {
    * Cutoff timer fired: force-stops stream and consumes allowed minutes
    */
   public static async cutoffSession(sessionId: string): Promise<void> {
-    const session = this.activeSessions.get(sessionId);
+    const session = this.activeSessions.get(sessionId) || await this.findSessionFromRedis(sessionId);
     if (!session || session.isEnded || !session.mediaStartedAt) return;
 
     const isSessionCap = session.limitedBySessionCap === true;
@@ -748,19 +762,16 @@ export class LiveUsageService {
 
     console.log(`[LIVE-USAGE-SPLIT] Session ${session.sessionId}: Total=${secondsToCharge}s -> BasePlan=${toBaseSeconds}s, AddonPool=${toAddonSeconds}s`);
 
-    // 2. Update LiveUsage for today with exact seconds & synced minute fields
+    // 2. Atomically increment LiveUsage for today so concurrent multi-device streams across OVH boxes never overwrite each other
     const bounds = getDayBounds(now, DEFAULT_TZ_OFFSET_MINUTES);
     const nextMidnight = bounds ? new Date(bounds.end.getTime() + 1) : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    await LiveUsage.findOneAndUpdate(
+    const updatedLiveUsage = await LiveUsage.findOneAndUpdate(
       { parentUserId: session.parentUserId, dayKey },
       {
-        $set: {
-          dailySecondsUsed: newDailyUsedSeconds,
-          addonSecondsUsed: newAddonUsedSeconds,
-          secondsUsed: newTotalUsedSeconds,
-          dailyMinutesUsed: this.secondsToMinutes(newDailyUsedSeconds),
-          addonMinutesUsed: this.secondsToMinutes(newAddonUsedSeconds),
-          minutesUsed: this.secondsToMinutes(newTotalUsedSeconds),
+        $inc: {
+          dailySecondsUsed: toBaseSeconds,
+          addonSecondsUsed: toAddonSeconds,
+          secondsUsed: secondsToCharge,
         },
         $setOnInsert: {
           monthKey,
@@ -769,30 +780,55 @@ export class LiveUsageService {
       },
       { upsert: true, new: true }
     );
+    const finalDailyUsedSec = Number(updatedLiveUsage?.dailySecondsUsed || newDailyUsedSeconds);
+    const finalAddonUsedSec = Number(updatedLiveUsage?.addonSecondsUsed || newAddonUsedSeconds);
+    const finalTotalUsedSec = Number(updatedLiveUsage?.secondsUsed || newTotalUsedSeconds);
+    if (updatedLiveUsage) {
+      await LiveUsage.updateOne(
+        { _id: updatedLiveUsage._id },
+        {
+          $set: {
+            dailyMinutesUsed: this.secondsToMinutes(finalDailyUsedSec),
+            addonMinutesUsed: this.secondsToMinutes(finalAddonUsedSec),
+            minutesUsed: this.secondsToMinutes(finalTotalUsedSec),
+          },
+        }
+      ).catch(() => {});
+    }
 
-    // 3. Update Subscription.planLiveSecondsUsed / planLiveMinutesUsed and decrement addon pool
-    const newPlanTotalUsedSeconds = currentPlanTotalUsedSeconds + toBaseSeconds;
+    // 3. Atomically update Subscription.planLiveSecondsUsed and decrement addonLiveSecondsPool
+    const subIncUpdates: any = {};
+    if (toBaseSeconds > 0) subIncUpdates.planLiveSecondsUsed = toBaseSeconds;
+    if (toAddonSeconds > 0) subIncUpdates.addonLiveSecondsPool = -toAddonSeconds;
+
+    let newPlanTotalUsedSeconds = currentPlanTotalUsedSeconds + toBaseSeconds;
     const prevAddonPoolSeconds =
       sub?.addonLiveSecondsPool !== undefined
         ? Math.max(0, Number(sub.addonLiveSecondsPool))
         : Math.max(0, Math.round((sub?.addonLiveMinutesPool || 0) * 60));
-    const newAddonPoolSeconds = Math.max(0, prevAddonPoolSeconds - toAddonSeconds);
+    let newAddonPoolSeconds = Math.max(0, prevAddonPoolSeconds - toAddonSeconds);
 
-    const subSetUpdates: any = {};
-    if (toBaseSeconds > 0) {
-      subSetUpdates.planLiveSecondsUsed = newPlanTotalUsedSeconds;
-      subSetUpdates.planLiveMinutesUsed = this.secondsToMinutes(newPlanTotalUsedSeconds);
-    }
-    if (toAddonSeconds > 0) {
-      subSetUpdates.addonLiveSecondsPool = newAddonPoolSeconds;
-      subSetUpdates.addonLiveMinutesPool = this.secondsToMinutes(newAddonPoolSeconds);
-    }
-
-    if (Object.keys(subSetUpdates).length > 0) {
-      await Subscription.updateOne(
+    if (Object.keys(subIncUpdates).length > 0) {
+      const updatedSubDoc = await Subscription.findOneAndUpdate(
         { parentUserId: session.parentUserId },
-        { $set: subSetUpdates }
+        { $inc: subIncUpdates },
+        { new: true }
       );
+      if (updatedSubDoc) {
+        newPlanTotalUsedSeconds = Math.max(0, Number(updatedSubDoc.planLiveSecondsUsed || 0));
+        newAddonPoolSeconds = Math.max(0, Number(updatedSubDoc.addonLiveSecondsPool || 0));
+        await Subscription.updateOne(
+          { _id: updatedSubDoc._id },
+          {
+            $set: {
+              planLiveSecondsUsed: newPlanTotalUsedSeconds,
+              planLiveMinutesUsed: this.secondsToMinutes(newPlanTotalUsedSeconds),
+              addonLiveSecondsPool: newAddonPoolSeconds,
+              addonLiveMinutesPool: this.secondsToMinutes(newAddonPoolSeconds),
+            },
+          }
+        ).catch(() => {});
+      }
     }
 
     // 4. Live Limit Exhaustion Notifications (Active Real Plan only, single-time)

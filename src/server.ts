@@ -17,6 +17,10 @@ import { ChildNotification } from './models/ChildNotification';
 import { MediaCapture } from './models/MediaCapture';
 import { Recording } from './models/Recording';
 import { Device } from './models/Device';
+import { Contact } from './models/Contact';
+import { YouTubeSession } from './models/YouTubeSession';
+import { WifiLog } from './models/wifi-log.model';
+import { InternetLog } from './models/internet-log.model';
 import apiRoutes from './routes/api.routes';
 import { setupWebRtcSignaling } from './signaling/webrtc.signaling';
 
@@ -39,24 +43,34 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-// Trust reverse proxy (Cloudflare / AWS ALB / NGINX Load Balancers) for accurate req.ip
-app.set('trust proxy', 1);
+// Trust reverse proxy hops (Cloudflare + OVH LB) for accurate req.ip without allowing arbitrary XFF spoofing
+app.set('trust proxy', 2);
 
-// Enable Gzip Compression, CORS and JSON Body Parser
+// Enable Gzip Compression, CORS and scoped JSON Body Parsers
 app.use(compression());
-app.use(cors({ origin: '*' }));
+const allowedOriginsEnv = (process.env.CORS_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 app.use(
-  express.json({
-    limit: '50mb',
-    verify: (req: any, _res, buf) => {
-      // Preserve rawBody ONLY for Razorpay webhook HMAC verification to avoid duplicating RAM buffers across all JSON routes
-      if (req.originalUrl && req.originalUrl.includes('/payment/razorpay/webhook')) {
-        req.rawBody = buf;
-      }
-    },
+  cors({
+    origin: allowedOriginsEnv.length > 0 ? allowedOriginsEnv : '*',
   })
 );
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+const largeJsonParser = express.json({ limit: '50mb' });
+const defaultJsonParser = express.json({
+  limit: '5mb',
+  verify: (req: any, _res, buf) => {
+    // Preserve rawBody ONLY for Razorpay webhook HMAC verification
+    if (req.originalUrl && req.originalUrl.includes('/payment/razorpay/webhook')) {
+      req.rawBody = buf;
+    }
+  },
+});
+app.use('/api/ingest', largeJsonParser);
+app.use('/api/child', largeJsonParser);
+app.use(defaultJsonParser);
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 // Apply rate limiting to API routes
 app.use('/api', apiRateLimiter);
@@ -65,20 +79,15 @@ app.use('/api', apiRateLimiter);
 app.use('/uploads', express.static(uploadsDir));
 app.use('/api/uploads', express.static(uploadsDir));
 
-// Metrics & Health Checks (restrict /metrics in production via METRICS_SECRET or internal IP)
+// Metrics & Health Checks (restrict /metrics in production via METRICS_SECRET or loopback)
 app.get('/metrics', (req, res, next) => {
   if (config.env === 'production') {
     const expectedSecret = process.env.METRICS_SECRET || '';
     const authHeader = String(req.headers.authorization || '');
-    const ip = String(req.ip || req.headers['x-forwarded-for'] || '');
-    const isInternal =
-      ip.includes('127.0.0.1') ||
-      ip.includes('::1') ||
-      ip.startsWith('10.') ||
-      ip.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip);
+    const ip = String(req.ip || '');
+    const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
     const hasSecret = expectedSecret.length > 0 && authHeader === `Bearer ${expectedSecret}`;
-    if (!hasSecret && !isInternal) {
+    if (!hasSecret && !isLoopback) {
       return res.status(403).json({ success: false, message: 'Forbidden' });
     }
   }
@@ -91,7 +100,7 @@ app.get(['/', '/api'], (req, res) => {
     status: 'online',
     system: 'Child Protect Backend API Engine (10M+ Scalable)',
     dbConnected,
-    localUrl: 'http://192.168.1.12:5000/api',
+    ...(config.env !== 'production' ? { localUrl: 'http://192.168.1.12:5000/api' } : {}),
     health: '/health',
     timestamp: new Date().toISOString(),
   });
@@ -146,7 +155,9 @@ process.on('uncaughtException', (error: Error) => {
 // Start Server
 const startServer = async () => {
   if (config.env === 'production' && config.jwtSecret === 'super_secret_jwt_key_child_protect_2026') {
-    console.error('[SECURITY-CRITICAL] Default fallback JWT_SECRET is active in production! Set JWT_SECRET in .env immediately.');
+    const msg = '[SECURITY-CRITICAL] Default fallback JWT_SECRET is active in production! Set JWT_SECRET in .env immediately.';
+    console.error(msg);
+    throw new Error(msg);
   }
   await connectDatabase();
   await cacheService.withDistributedLock('startup_migrations', 120_000, async () => {
@@ -192,6 +203,10 @@ const startServer = async () => {
     await MediaCapture.syncIndexes().catch((e: any) => console.warn('[MediaCapture-Index-Sync]', e?.message));
     await Recording.syncIndexes().catch((e: any) => console.warn('[Recording-Index-Sync]', e?.message));
     await Device.syncIndexes().catch((e: any) => console.warn('[Device-Index-Sync]', e?.message));
+    await Contact.syncIndexes().catch((e: any) => console.warn('[Contact-Index-Sync]', e?.message));
+    await YouTubeSession.syncIndexes().catch((e: any) => console.warn('[YouTubeSession-Index-Sync]', e?.message));
+    await WifiLog.syncIndexes().catch((e: any) => console.warn('[WifiLog-Index-Sync]', e?.message));
+    await InternetLog.syncIndexes().catch((e: any) => console.warn('[InternetLog-Index-Sync]', e?.message));
   });
   initIngestQueue();
   await initSubscriptionQueue();

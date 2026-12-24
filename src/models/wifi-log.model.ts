@@ -51,6 +51,8 @@ const WifiLogSchema: Schema = new Schema(
 );
 
 WifiLogSchema.index({ deviceId: 1, timestamp: -1 });
+WifiLogSchema.index({ deviceId: 1, sessionId: 1 });
+WifiLogSchema.index({ deviceId: 1, isCurrentlyConnected: 1 });
 applyTtlIndex(WifiLogSchema, 'timestamp');
 
 export const WifiLog = mongoose.model<IWifiLog>('WifiLog', WifiLogSchema);

@@ -840,6 +840,7 @@ export const activateTrial = async (req: Request, res: Response) => {
         {
           $or: [
             ...(normEmail ? [{ normalizedEmail: normEmail }] : []),
+            ...(phoneNumber ? [{ phoneNumber }] : []),
             ...(deviceId ? [{ deviceId }] : []),
             { parentUserId },
           ],
@@ -1046,6 +1047,10 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
     if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+    const lockResult = await cacheService.withDistributedLock(
+      `activate_queued_now:${parentUserId}`,
+      25_000,
+      async () => {
     const subscription = await Subscription.findOne({ parentUserId });
     const now = new Date();
     const isCurrentlyTrial = Boolean(
@@ -1056,18 +1061,24 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       subscription && (subscription.status === 'active' || subscription.status === 'trial')
     );
     if (!subscription || !isSubCurrentlyActive || !isCurrentlyTrial || subscription.expireAt <= now) {
-      return res.status(400).json({
-        success: false,
-        message: 'Immediate activation is only available while on an active Trial plan.',
-      });
+      return {
+        statusCode: 400,
+        body: {
+          success: false,
+          message: 'Immediate activation is only available while on an active Trial plan.',
+        },
+      };
     }
 
     const q = (subscription as any).queuedPlan;
     if (!q || !q.planSnapshot) {
-      return res.status(400).json({
-        success: false,
-        message: 'No queued paid plan found to activate.',
-      });
+      return {
+        statusCode: 400,
+        body: {
+          success: false,
+          message: 'No queued paid plan found to activate.',
+        },
+      };
     }
 
     const options = await ConfigService.getMergedOptions();
@@ -1297,7 +1308,18 @@ export const activateQueuedPlanNow = async (req: Request, res: Response) => {
       paymentMethod: (mainQueuedOrder as any)?.paymentMethod || null,
     };
 
-    return res.json({ success: true, subscription, activatedOrder });
+    return { statusCode: 200, body: { success: true, subscription, activatedOrder } };
+      }
+    );
+
+    if (!lockResult.executed) {
+      return res.status(409).json({
+        success: false,
+        message: 'Plan activation is already in progress. Please wait a moment.',
+      });
+    }
+    const payload = lockResult.result!;
+    return res.status(payload.statusCode).json(payload.body);
   } catch (err: any) {
     console.error('[ActivateQueuedNow] Error:', err);
     return res.status(500).json({ success: false, message: err?.message || 'Failed to activate queued plan.' });
@@ -1693,7 +1715,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
         lastPurchasedLiveAddonId: null,
         storageUsage,
         liveUsage: {
-          dayKey: new Date().toISOString().split('T')[0],
+          dayKey: LiveUsageService.getDayKey(new Date()),
           monthKey: `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`,
           dailyMinutesUsed: 0,
           dailySecondsUsed: 0,
@@ -1730,7 +1752,7 @@ export const getSubscriptionStatus = async (req: Request, res: Response) => {
     const storageUsage = await StorageAccountingService.getStorageUsage(parentUserId);
 
     const now = new Date();
-    const dayKey = now.toISOString().split('T')[0]; // "YYYY-MM-DD"
+    const dayKey = LiveUsageService.getDayKey(now); // IST dayKey matching LiveUsageService
     const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
     let liveUsageDoc = await LiveUsage.findOne({ parentUserId, dayKey });
@@ -2561,8 +2583,9 @@ export const deleteAccount = async (req: Request, res: Response) => {
           }, dev.deviceId).catch(() => {});
         }
 
-        // Invalidate Redis/Cache keys for this device
+        // Invalidate Redis/Cache keys and revoke deviceToken for this device
         try {
+          await cacheService.set(`dev_auth:${dev.deviceId}`, 'revoked', 86400);
           await cacheService.del([
             cacheService.keys.appLimits(dev.deviceId),
             cacheService.keys.appBlocks(dev.deviceId),

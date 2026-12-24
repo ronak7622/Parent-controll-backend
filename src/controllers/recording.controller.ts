@@ -485,7 +485,7 @@ export const getRecordings = async (req: Request, res: Response) => {
  */
 export const deleteRecordings = async (req: Request, res: Response) => {
   try {
-    const { deviceId: inputDeviceId, recordingId, date, deleteAll = false, type } = req.body;
+    const { deviceId: inputDeviceId, recordingId, recordingIds, date, deleteAll = false, type } = req.body;
 
     if (!inputDeviceId) return res.status(400).json({ success: false, message: 'deviceId is required' });
 
@@ -542,6 +542,19 @@ export const deleteRecordings = async (req: Request, res: Response) => {
 
       return { count: result.deletedCount || docs.length, freedBytes: videoBytes + audioBytes };
     };
+
+    if (Array.isArray(recordingIds) && recordingIds.length > 0) {
+      const validIds = recordingIds
+        .map((id: any) => String(id).trim())
+        .filter((id: string) => mongoose.isValidObjectId(id));
+      if (validIds.length === 0) {
+        return res.status(400).json({ success: false, message: 'No valid recordingIds provided' });
+      }
+      const query: any = { _id: { $in: validIds }, deviceId };
+      if (type) query.recordingType = type;
+      const { count, freedBytes } = await purge(query);
+      return res.json({ success: true, count, freedBytes, bytesFreed: freedBytes, message: `${count} recordings deleted successfully` });
+    }
 
     if (recordingId) {
       const { count, freedBytes } = await purge({ _id: recordingId, deviceId });

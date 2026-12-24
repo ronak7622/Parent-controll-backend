@@ -229,12 +229,36 @@ export async function verifySubscriptionPurchase(
 }
 
 /**
+ * Explicitly acknowledges a verified Google Play in-app product purchase.
+ */
+export async function acknowledgeProductPurchase(
+  productId: string,
+  purchaseToken: string
+): Promise<boolean> {
+  const publisher = getAndroidPublisher();
+  const packageName = config.googlePlay.packageName;
+  try {
+    await publisher.purchases.products.acknowledge({
+      packageName,
+      productId,
+      token: purchaseToken,
+      requestBody: { developerPayload: 'acknowledged_by_child_protect_backend' },
+    });
+    return true;
+  } catch (ackErr: any) {
+    console.warn('[GooglePlay] Product acknowledge warning:', ackErr?.message);
+    return false;
+  }
+}
+
+/**
  * Verifies a Google Play in-app product purchase (for one-time consumable add-on boosters).
- * Acknowledges the purchase if unacknowledged.
+ * Optionally skips auto-acknowledge so callers can check downgrade/eligibility gates first.
  */
 export async function verifyProductPurchase(
   productId: string,
-  purchaseToken: string
+  purchaseToken: string,
+  options?: { skipAcknowledge?: boolean }
 ): Promise<ProductVerificationResult> {
   const publisher = getAndroidPublisher();
   const packageName = config.googlePlay.packageName;
@@ -256,16 +280,9 @@ export async function verifyProductPurchase(
 
     const valid = purchaseState === 0;
 
-    // Acknowledge if valid and not acknowledged yet
-    if (valid && acknowledgementState === 0) {
-      await publisher.purchases.products.acknowledge({
-        packageName,
-        productId,
-        token: purchaseToken,
-        requestBody: { developerPayload: 'acknowledged_by_child_protect_backend' },
-      }).catch((ackErr) => {
-        console.warn('[GooglePlay] Product acknowledge warning:', ackErr?.message);
-      });
+    // Acknowledge only when caller does not defer acknowledgement until post-eligibility gates
+    if (valid && acknowledgementState === 0 && !options?.skipAcknowledge) {
+      await acknowledgeProductPurchase(productId, purchaseToken);
     }
 
     return {

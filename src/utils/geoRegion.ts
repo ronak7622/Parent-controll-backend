@@ -73,7 +73,14 @@ export function extractClientIp(req: Request): string | null {
  * 4. Fallback 'IN' only for local/private dev IPs or unmapped addresses
  */
 export function resolveClientCountryCode(req: Request, explicitOverride?: string): string {
-  const overrideRaw = String(explicitOverride || req.query.region || req.query.country || '')
+  const clientIp = extractClientIp(req);
+  const isProdPublic = process.env.NODE_ENV === 'production' && Boolean(clientIp && !isPrivateOrLoopbackIp(clientIp));
+
+  // Explicit server-passed override is always allowed; client-supplied ?region= / x-country-code
+  // are only honored in non-production or loopback dev environments to prevent USD -> INR spoofing.
+  const overrideRaw = String(
+    explicitOverride || (!isProdPublic ? (req.query.region || req.query.country || '') : '')
+  )
     .trim()
     .toUpperCase();
   if (overrideRaw && !INVALID_COUNTRY_CODES.has(overrideRaw)) {
@@ -84,7 +91,7 @@ export function resolveClientCountryCode(req: Request, explicitOverride?: string
     req.headers['cf-ipcountry'],
     req.headers['x-vercel-ip-country'],
     req.headers['cloudfront-viewer-country'],
-    req.headers['x-country-code'],
+    ...(!isProdPublic ? [req.headers['x-country-code']] : []),
   ];
   for (const rawHeader of headerCountryCandidates) {
     const code = String(Array.isArray(rawHeader) ? rawHeader[0] : rawHeader || '')
@@ -95,7 +102,6 @@ export function resolveClientCountryCode(req: Request, explicitOverride?: string
     }
   }
 
-  const clientIp = extractClientIp(req);
   if (clientIp && !isPrivateOrLoopbackIp(clientIp)) {
     const geo = geoip.lookup(clientIp);
     const geoCountry = String(geo?.country || '').trim().toUpperCase();

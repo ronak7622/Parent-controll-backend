@@ -165,6 +165,43 @@ export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: 
 const makeUniqueNotifTag = (): string =>
   `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
+const buildAlertMessagePayload = (
+  title: string,
+  body: string,
+  data: Record<string, string> = {}
+): Omit<admin.messaging.TokenMessage, 'token'> => ({
+  notification: { title, body },
+  data: {
+    title,
+    body,
+    timestamp: Date.now().toString(),
+    ...data,
+  },
+  android: {
+    priority: 'high',
+    ttl: 86400 * 1000,
+    notification: {
+      tag: makeUniqueNotifTag(),
+      sound: 'default',
+      channelId: 'high_importance_channel',
+      icon: 'ic_notification',
+      color: '#0E4DA4',
+      priority: 'max',
+      defaultSound: true,
+      defaultVibrateTimings: true,
+    },
+  },
+  apns: {
+    payload: {
+      aps: {
+        sound: 'default',
+        badge: 1,
+        contentAvailable: true,
+      },
+    },
+  },
+});
+
 const clearParentUnregisteredFcmToken = async (parentUserId: string, expectedRawToken: string): Promise<void> => {
   try {
     const u = await User.findById(parentUserId).select('fcmToken').lean();
@@ -239,33 +276,7 @@ export const sendFcmDirectNotification = async (
   try {
     const message: admin.messaging.Message = {
       token: fcmToken,
-      notification: { title, body },
-      data: {
-        title,
-        body,
-        timestamp: Date.now().toString(),
-        ...data,
-      },
-      android: {
-        priority: 'high',
-        notification: {
-          tag: makeUniqueNotifTag(),
-          sound: 'default',
-          channelId: 'high_importance_channel',
-          priority: 'max',
-          defaultSound: true,
-          defaultVibrateTimings: true,
-        },
-      },
-      apns: {
-        payload: {
-          aps: {
-            sound: 'default',
-            badge: 1,
-            contentAvailable: true,
-          },
-        },
-      },
+      ...buildAlertMessagePayload(title, body, data),
     };
     await admin.messaging().send(message);
     console.log(`[FCM-SENT] Direct notification sent to token ${fcmToken.substring(0, 10)}...: ${title}`);
@@ -313,33 +324,7 @@ export const sendFcmTopicNotification = async (
   try {
     const message: admin.messaging.Message = {
       topic,
-      notification: { title, body },
-      data: {
-        title,
-        body,
-        timestamp: Date.now().toString(),
-        ...data,
-      },
-      android: {
-        priority: 'high',
-        notification: {
-          tag: makeUniqueNotifTag(),
-          sound: 'default',
-          channelId: 'high_importance_channel',
-          priority: 'max',
-          defaultSound: true,
-          defaultVibrateTimings: true,
-        },
-      },
-      apns: {
-        payload: {
-          aps: {
-            sound: 'default',
-            badge: 1,
-            contentAvailable: true,
-          },
-        },
-      },
+      ...buildAlertMessagePayload(title, body, data),
     };
     await admin.messaging().send(message);
     console.log(`[FCM-SENT] Notification sent to topic '${topic}': ${title}`);

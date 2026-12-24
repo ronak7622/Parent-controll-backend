@@ -1,6 +1,33 @@
 import rateLimit from 'express-rate-limit';
 import RedisStore from 'rate-limit-redis';
+import jwt from 'jsonwebtoken';
+import { config } from '../config/env';
 import { getRedisClient } from '../services/cache.service';
+
+const isDevPrivateBypass = (req: any): boolean => {
+  if (process.env.NODE_ENV === 'production') return false;
+  if (process.env.NODE_ENV === 'development') return true;
+  const ip = req.ip || '';
+  return (
+    typeof ip === 'string' &&
+    (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))
+  );
+};
+
+const extractVerifiedBearerKey = (req: any): string | null => {
+  if (req.user?.userId || req.user?.id || req.user?._id) {
+    return `user_${req.user.userId || req.user.id || req.user._id}`;
+  }
+  const auth = req.headers?.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    try {
+      const dec = jwt.verify(auth.slice(7), config.jwtSecret) as any;
+      if (dec?.userId || dec?.id || dec?._id) return `user_${dec.userId || dec.id || dec._id}`;
+      if (dec?.kind === 'device' && dec?.deviceId) return `device_${dec.deviceId}`;
+    } catch {}
+  }
+  return null;
+};
 
 /**
  * 10M-Scale Enterprise Rate Limiter
@@ -18,13 +45,7 @@ export const apiRateLimiter = rateLimit({
     if (pathUrl.includes('/payment/razorpay/webhook') || pathUrl.includes('/payment/google/webhook')) {
       return true;
     }
-    // Never block local development or internal testing traffic
-    if (process.env.NODE_ENV === 'development') return true;
-    const ip = req.ip || req.headers['x-forwarded-for'] || '';
-    if (typeof ip === 'string' && (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))) {
-      return true;
-    }
-    return false;
+    return isDevPrivateBypass(req);
   },
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true, // Fail-open on Redis hiccups to prevent blocking legitimate traffic
@@ -36,10 +57,9 @@ export const apiRateLimiter = rateLimit({
       })
     : undefined, // MemoryStore fallback when Redis is offline
   keyGenerator: (req: any) => {
-    // 1. Authenticated User ID (Highest priority to prevent header spoofing)
-    if (req.user?.id || req.user?._id) return `user_${req.user.id || req.user._id}`;
+    const authKey = extractVerifiedBearerKey(req);
+    if (authKey) return authKey;
 
-    // 2. Device ID from headers, params, query, or body
     const deviceId =
       req.headers['x-device-id'] ||
       req.params?.deviceId ||
@@ -47,8 +67,7 @@ export const apiRateLimiter = rateLimit({
       req.body?.deviceId;
     if (deviceId) return `device_${deviceId}`;
 
-    // 3. Fallback to IP address for unauthenticated / anonymous requests
-    return req.ip || req.headers['x-forwarded-for'] || 'unknown_ip';
+    return req.ip || 'unknown_ip';
   },
   message: {
     success: false,
@@ -68,14 +87,7 @@ export const mediaRateLimiter = rateLimit({
   max: process.env.NODE_ENV === 'development' ? 500000 : 300,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => {
-    if (process.env.NODE_ENV === 'development') return true;
-    const ip = req.ip || req.headers['x-forwarded-for'] || '';
-    if (typeof ip === 'string' && (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))) {
-      return true;
-    }
-    return false;
-  },
+  skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
   store: getRedisClient()
@@ -86,11 +98,12 @@ export const mediaRateLimiter = rateLimit({
       })
     : undefined,
   keyGenerator: (req: any) => {
-    if (req.user?.id || req.user?._id) return `user_${req.user.id || req.user._id}`;
+    const authKey = extractVerifiedBearerKey(req);
+    if (authKey) return authKey;
     const deviceId =
       req.headers['x-device-id'] || req.params?.deviceId || req.query?.deviceId || req.body?.deviceId;
     if (deviceId) return `device_${deviceId}`;
-    return req.ip || req.headers['x-forwarded-for'] || 'unknown_ip';
+    return req.ip || 'unknown_ip';
   },
   message: {
     success: false,
@@ -107,14 +120,7 @@ export const ingestRateLimiter = rateLimit({
   max: process.env.NODE_ENV === 'development' ? 500000 : 2000,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => {
-    if (process.env.NODE_ENV === 'development') return true;
-    const ip = req.ip || req.headers['x-forwarded-for'] || '';
-    if (typeof ip === 'string' && (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))) {
-      return true;
-    }
-    return false;
-  },
+  skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
   store: getRedisClient()
@@ -125,10 +131,12 @@ export const ingestRateLimiter = rateLimit({
       })
     : undefined,
   keyGenerator: (req: any) => {
+    const authKey = extractVerifiedBearerKey(req);
+    if (authKey) return `ingest_${authKey}`;
     const deviceId =
       req.headers['x-device-id'] || req.params?.deviceId || req.query?.deviceId || req.body?.deviceId;
     if (deviceId) return `ingest_device_${deviceId}`;
-    return req.ip || req.headers['x-forwarded-for'] || 'unknown_ip';
+    return req.ip || 'unknown_ip';
   },
   message: {
     success: false,
@@ -145,14 +153,7 @@ export const pairingAttemptRateLimiter = rateLimit({
   max: process.env.NODE_ENV === 'development' ? 5000 : 25,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => {
-    if (process.env.NODE_ENV === 'development') return true;
-    const ip = req.ip || req.headers['x-forwarded-for'] || '';
-    if (typeof ip === 'string' && (ip.includes('127.0.0.1') || ip.includes('::1') || ip.startsWith('192.168.') || ip.startsWith('10.'))) {
-      return true;
-    }
-    return false;
-  },
+  skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
   store: getRedisClient()
@@ -164,7 +165,7 @@ export const pairingAttemptRateLimiter = rateLimit({
     : undefined,
   keyGenerator: (req: any) => {
     if (req.user?.userId || req.user?.id) return `pair_user_${req.user.userId || req.user.id}`;
-    return `pair_ip_${req.ip || req.headers['x-forwarded-for'] || 'unknown_ip'}`;
+    return `pair_ip_${req.ip || 'unknown_ip'}`;
   },
   message: {
     success: false,

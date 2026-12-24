@@ -106,58 +106,77 @@ export class SubscriptionJob {
         ],
       }).limit(500);
 
-      // Also reconcile any parents whose StorageUsage has totalBytes > 0 but their subscription is not active
-      // Stream via cursor and skip active subscriptions so active users never starve expired/orphan cleanup
+      // Also reconcile any parents whose StorageUsage has totalBytes > 0 without an active subscription.
+      // Guarded by an hourly sweep cooldown + bounded scan + batched $in lookups so 10M active users
+      // are never scanned every 60 seconds.
       const postGraceParentIds = new Set<string>(postGraceSubs.map((s) => s.parentUserId));
-      const dirtyCursor = StorageUsage.find({ totalBytes: { $gt: 0 } })
-        .select('parentUserId')
-        .lean()
-        .cursor({ batchSize: 200 });
+      const orphanSweepRecentlyDone = await cacheService.get<boolean>('sub_orphan_storage_sweep_done');
+      if (!orphanSweepRecentlyDone) {
+        await cacheService.set('sub_orphan_storage_sweep_done', true, 3600).catch(() => {});
+        const dirtyCursor = StorageUsage.find({ totalBytes: { $gt: 0 } })
+          .select('parentUserId')
+          .limit(2000)
+          .lean()
+          .cursor({ batchSize: 200 });
 
-      let checkedExpiredCount = 0;
-      for await (const du of dirtyCursor as AsyncIterable<any>) {
-        if (checkedExpiredCount >= 200) break;
-        if (!postGraceParentIds.has(du.parentUserId)) {
-          const sub = await Subscription.findOne({ parentUserId: du.parentUserId });
-          if (!sub || sub.status === 'expired' || (sub.status === 'grace' && sub.graceEndsAt && sub.graceEndsAt.getTime() <= now.getTime())) {
-            checkedExpiredCount++;
-            if (sub) {
-              postGraceSubs.push(sub);
-              postGraceParentIds.add(sub.parentUserId);
-            } else {
-              // No sub record at all, but dirty storage exists -> wipe devices and zero storage
-              const orphanDevices = await Device.find({ parentUserId: du.parentUserId });
-              for (const dev of orphanDevices) {
-                try {
-                  await StorageDeleteService.eraseAllDeviceData(dev.deviceId, du.parentUserId, true);
+        let checkedExpiredCount = 0;
+        const pendingBatchIds: string[] = [];
+        const flushOrphanBatch = async () => {
+          if (pendingBatchIds.length === 0) return;
+          const batch = pendingBatchIds.splice(0, pendingBatchIds.length);
+          const subs = await Subscription.find({ parentUserId: { $in: batch } });
+          const subByParent = new Map<string, any>();
+          for (const s of subs) subByParent.set(String(s.parentUserId), s);
+
+          for (const pId of batch) {
+            if (checkedExpiredCount >= 200) break;
+            const sub = subByParent.get(pId);
+            if (!sub || sub.status === 'expired' || (sub.status === 'grace' && sub.graceEndsAt && sub.graceEndsAt.getTime() <= now.getTime())) {
+              checkedExpiredCount++;
+              if (sub) {
+                postGraceSubs.push(sub);
+                postGraceParentIds.add(sub.parentUserId);
+              } else {
+                const orphanDevices = await Device.find({ parentUserId: pId });
+                for (const dev of orphanDevices) {
                   try {
-                    getSignalingIo()?.to(dev.deviceId).emit('remote-command', {
-                      command: 'MONITORING_STOP',
-                      action: 'WIPE_LOCAL_AND_STOP',
-                      deviceId: dev.deviceId,
-                      status: 'expired',
-                    });
-                  } catch (_) {}
-                  if (dev.fcmToken) {
-                    await sendFcmDataCommand(dev.fcmToken, 'MONITORING_STOP', {
-                      status: 'expired',
-                      action: 'WIPE_LOCAL_AND_STOP',
-                    }, dev.deviceId).catch(() => {});
+                    await StorageDeleteService.eraseAllDeviceData(dev.deviceId, pId, true);
+                    try {
+                      getSignalingIo()?.to(dev.deviceId).emit('remote-command', {
+                        command: 'MONITORING_STOP',
+                        action: 'WIPE_LOCAL_AND_STOP',
+                        deviceId: dev.deviceId,
+                        status: 'expired',
+                      });
+                    } catch (_) {}
+                    if (dev.fcmToken) {
+                      await sendFcmDataCommand(dev.fcmToken, 'MONITORING_STOP', {
+                        status: 'expired',
+                        action: 'WIPE_LOCAL_AND_STOP',
+                      }, dev.deviceId).catch(() => {});
+                    }
+                  } catch (devErr: any) {
+                    console.error(`[SUBSCRIPTION-WIPE-ERROR] Orphan Device ${dev.deviceId} (${pId}): ${devErr?.message}`);
                   }
-                } catch (devErr: any) {
-                  console.error(`[SUBSCRIPTION-WIPE-ERROR] Orphan Device ${dev.deviceId} (${du.parentUserId}): ${devErr?.message}`);
                 }
+                await LiveUsage.deleteMany({ parentUserId: pId }).catch(() => {});
+                await StorageUsage.deleteMany({ parentUserId: pId }).catch(() => {});
+                await StorageAccountingService.invalidateCache(pId);
               }
-              try {
-                await LiveUsage.deleteMany({ parentUserId: du.parentUserId });
-              } catch (_) {}
-              try {
-                await StorageUsage.deleteMany({ parentUserId: du.parentUserId });
-              } catch (_) {}
-              await StorageAccountingService.invalidateCache(du.parentUserId);
+            }
+          }
+        };
+
+        for await (const du of dirtyCursor as AsyncIterable<any>) {
+          if (checkedExpiredCount >= 200) break;
+          if (!postGraceParentIds.has(du.parentUserId)) {
+            pendingBatchIds.push(String(du.parentUserId));
+            if (pendingBatchIds.length >= 200) {
+              await flushOrphanBatch();
             }
           }
         }
+        await flushOrphanBatch();
       }
 
       for (const sub of postGraceSubs) {
@@ -278,22 +297,7 @@ export class SubscriptionJob {
    * Groups combo orders by providerOrderId via syncRazorpayOrderPaymentStatus so plans + bundled addons stay in sync.
    */
   static async processPaymentReconciliation(): Promise<void> {
-    const redis = getRedisClient();
-    const lockKey = 'cron:lock:reconcile';
-    const lockToken = `${process.pid}:${Date.now()}`;
-    let acquired = false;
-    if (redis) {
-      try {
-        const res = await redis.set(lockKey, lockToken, 'PX', 110_000, 'NX');
-        if (res !== 'OK') {
-          return; // Another cluster instance holds the reconciliation leader lock
-        }
-        acquired = true;
-      } catch {
-        // Proceed gracefully if Redis briefly hiccups
-      }
-    }
-
+    await cacheService.withDistributedLock('reconcile', 110_000, async () => {
     try {
       const now = new Date();
       const stuck = await Order.find({
@@ -371,14 +375,8 @@ export class SubscriptionJob {
       }
     } catch (err: any) {
       console.error('[PAYMENT-RECONCILE-JOB-ERROR]', err?.message);
-    } finally {
-      if (redis && acquired) {
-        try {
-          const val = await redis.get(lockKey);
-          if (val === lockToken) await redis.del(lockKey);
-        } catch {}
-      }
     }
+    });
   }
 
   /**
@@ -388,18 +386,7 @@ export class SubscriptionJob {
   static async processPendingRefundReconciliation(): Promise<void> {
     if (!isRazorpayConfigured()) return;
 
-    const redis = getRedisClient();
-    const lockKey = 'cron:lock:reconcile_refunds';
-    const lockToken = `${process.pid}:${Date.now()}`;
-    let acquired = false;
-    if (redis) {
-      try {
-        const res = await redis.set(lockKey, lockToken, 'PX', 110_000, 'NX');
-        if (res !== 'OK') return;
-        acquired = true;
-      } catch {}
-    }
-
+    await cacheService.withDistributedLock('reconcile_refunds', 110_000, async () => {
     try {
       const now = new Date();
       const tenMinsAgo = new Date(now.getTime() - 10 * 60 * 1000);
@@ -488,14 +475,8 @@ export class SubscriptionJob {
       }
     } catch (err: any) {
       console.error('[REFUND-RECONCILE-JOB-ERROR]', err?.message);
-    } finally {
-      if (redis && acquired) {
-        try {
-          const val = await redis.get(lockKey);
-          if (val === lockToken) await redis.del(lockKey);
-        } catch {}
-      }
     }
+    });
   }
 
   /**
@@ -504,11 +485,15 @@ export class SubscriptionJob {
   static async processAutoDeleteSettings(): Promise<void> {
     await cacheService.withDistributedLock('auto_delete_settings', 55_000, async () => {
     try {
-      const activeDevParentIds = await Device.distinct('parentUserId', { autoDeleteIsEnabled: true });
+      const autoDelDevices = await Device.find({ autoDeleteIsEnabled: true })
+        .select('parentUserId')
+        .limit(2000)
+        .lean();
+      const activeDevParentIds = autoDelDevices.map((d: any) => d.parentUserId).filter(Boolean);
       const activeAutoDeleteUsers = await User.find({
         $or: [
           { autoDeleteIsEnabled: true },
-          { _id: { $in: activeDevParentIds.filter(Boolean) } },
+          { _id: { $in: activeDevParentIds } },
         ],
       })
         .sort({ lastAutoDeletePurgeAt: 1 })

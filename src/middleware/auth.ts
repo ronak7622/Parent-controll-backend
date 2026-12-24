@@ -54,6 +54,9 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
           if (dbUser.currentSessionId) {
             activeSessionId = String(dbUser.currentSessionId);
             await cacheService.set(`user_session_${decoded.userId}`, activeSessionId, 86400);
+          } else {
+            // Fail closed: tokens carrying a sessionId must match a non-empty active session on DB
+            activeSessionId = 'revoked';
           }
           await cacheService.set(`user_exists_${decoded.userId}`, '1', 300);
         } catch (dbErr) {
@@ -140,16 +143,84 @@ export const authenticateDevice = async (req: DeviceAuthRequest, res: Response, 
 
     req.deviceId = decoded.deviceId;
 
-    // Enforce that deviceId in body/params/query matches req.deviceId (device can only post for itself)
-    const targetDeviceId = req.params.deviceId || req.query.deviceId || req.body?.deviceId;
-    if (targetDeviceId && targetDeviceId !== req.deviceId) {
-      if (mongoose.isValidObjectId(targetDeviceId)) {
-        const dev = await Device.findById(targetDeviceId).select('deviceId');
-        if (!dev || dev.deviceId !== req.deviceId) {
-          return res.status(403).json({ success: false, message: 'Device ID mismatch: cannot access another device' });
-        }
-      } else {
+    // Fast Redis-cached paired-device check (allows instant revocation on unpair / deleteAccount)
+    const devAuthKey = `dev_auth:${req.deviceId}`;
+    let cachedState: string | null = null;
+    try {
+      cachedState = await cacheService.get<string>(devAuthKey);
+    } catch (_) {
+      cachedState = null;
+    }
+    if (cachedState === 'revoked') {
+      return res.status(401).json({ success: false, message: 'Device unpaired or token revoked' });
+    }
+    if (cachedState === null) {
+      let pairedExists: any = null;
+      try {
+        pairedExists = await Device.exists({ deviceId: req.deviceId, isPaired: true });
+      } catch (_) {
+        return res.status(503).json({ success: false, message: 'Device verification temporarily unavailable' });
+      }
+      if (!pairedExists) {
+        try { await cacheService.set(devAuthKey, 'revoked', 300); } catch (_) {}
+        return res.status(401).json({ success: false, message: 'Device unpaired or not found' });
+      }
+      try { await cacheService.set(devAuthKey, 'active', 120); } catch (_) {}
+    }
+
+    const checkTargetId = async (candidate: unknown): Promise<boolean> => {
+      if (!candidate || typeof candidate !== 'string') return true;
+      const trimmed = candidate.trim();
+      if (!trimmed || trimmed === req.deviceId) return true;
+      if (mongoose.isValidObjectId(trimmed)) {
+        const dev = await Device.findById(trimmed).select('deviceId').lean();
+        if (dev && dev.deviceId === req.deviceId) return true;
+      }
+      return false;
+    };
+
+    // Enforce that header/params/query/body AND array items match req.deviceId (prevent cross-device injection)
+    const directCandidates = [
+      req.headers['x-device-id'],
+      req.params.deviceId,
+      req.query.deviceId,
+      !Array.isArray(req.body) ? req.body?.deviceId : undefined,
+    ];
+    for (const c of directCandidates) {
+      if (!(await checkTargetId(c))) {
         return res.status(403).json({ success: false, message: 'Device ID mismatch: cannot access another device' });
+      }
+    }
+
+    const batchArrays: any[] = [];
+    if (Array.isArray(req.body)) {
+      batchArrays.push(req.body);
+    } else if (req.body && typeof req.body === 'object') {
+      for (const k of [
+        'logs',
+        'events',
+        'items',
+        'trips',
+        'drivingTrips',
+        'callLogs',
+        'contacts',
+        'notifications',
+        'messages',
+        'sessions',
+        'captures',
+        'keyboardLogs',
+        'appSessions',
+        'locations',
+        'data',
+      ]) {
+        if (Array.isArray(req.body[k])) batchArrays.push(req.body[k]);
+      }
+    }
+    for (const arr of batchArrays) {
+      for (const item of arr) {
+        if (item && typeof item === 'object' && item.deviceId && item.deviceId !== req.deviceId) {
+          return res.status(403).json({ success: false, message: 'Batch item deviceId mismatch: cannot write for another device' });
+        }
       }
     }
 

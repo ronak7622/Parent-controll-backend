@@ -455,11 +455,12 @@ export const updateHeartbeat = async (req: Request, res: Response) => {
  */
 export const ingestBrowserHistory = async (req: Request, res: Response) => {
   try {
-    const rawLogs = req.body.logs || req.body.events || (Array.isArray(req.body) ? req.body : []);
+    const rawLogsRaw = req.body.logs || req.body.events || (Array.isArray(req.body) ? req.body : []);
     const topDeviceId = req.body.deviceId;
-    if (!Array.isArray(rawLogs)) {
+    if (!Array.isArray(rawLogsRaw)) {
       return res.status(400).json({ success: false, message: 'Invalid payload format' });
     }
+    const rawLogs = rawLogsRaw.slice(0, 500);
 
     const targetDeviceId = topDeviceId || (Array.isArray(rawLogs) && rawLogs.length > 0 ? rawLogs[0]?.deviceId : null);
     if (!targetDeviceId) {
@@ -1147,12 +1148,15 @@ export const ingestGeneralLogs = async (req: Request, res: Response) => {
     await Device.findOneAndUpdate({ deviceId }, { $set: updateData });
 
     if (Array.isArray(contacts) && contacts.length > 0) {
-      const docs = contacts.map((c) => ({
-        deviceId,
-        name: c.name,
-        phoneNumber: c.phoneNumber,
-        isBlocked: c.isBlocked || false,
-      }));
+      const docs = contacts.slice(0, 500).map((c) => {
+        const cleanNum = String(c.phoneNumber || '').trim();
+        return {
+          deviceId,
+          name: encryptText(String(c.name || ''), deviceId),
+          phoneNumber: cleanNum ? encryptDeterministic(cleanNum, deviceId) : '',
+          isBlocked: c.isBlocked || false,
+        };
+      });
       const enqueued = await enqueueIngestJob('contacts', { docs });
       if (!enqueued) {
         const ops = docs.map((d: any) => ({
@@ -1167,15 +1171,18 @@ export const ingestGeneralLogs = async (req: Request, res: Response) => {
     }
 
     if (Array.isArray(callLogs) && callLogs.length > 0) {
-      const docs = callLogs.map((cl) => ({
-        deviceId,
-        phoneNumber: cl.phoneNumber,
-        contactName: cl.contactName,
-        callType: cl.callType || 'incoming',
-        durationSeconds: cl.durationSeconds || 0,
-        isVideo: cl.isVideo === true || cl.isVideo === 'true',
-        timestamp: cl.timestamp ? new Date(cl.timestamp) : new Date(),
-      }));
+      const docs = callLogs.slice(0, 500).map((cl) => {
+        const cleanNum = String(cl.phoneNumber || '').trim();
+        return {
+          deviceId,
+          phoneNumber: cleanNum ? encryptDeterministic(cleanNum, deviceId) : '',
+          contactName: encryptText(String(cl.contactName || ''), deviceId),
+          callType: cl.callType || 'incoming',
+          durationSeconds: cl.durationSeconds || 0,
+          isVideo: cl.isVideo === true || cl.isVideo === 'true',
+          timestamp: cl.timestamp ? new Date(cl.timestamp) : new Date(),
+        };
+      });
       const enqueued = await enqueueIngestJob('call_logs', { docs });
       if (!enqueued) {
         const ops = docs.map((d: any) => ({
@@ -1295,12 +1302,13 @@ export const ingestGeneralLogs = async (req: Request, res: Response) => {
  */
 export const ingestCallLogs = async (req: Request, res: Response) => {
   try {
-    const rawLogs = req.body.logs || req.body.callLogs || (Array.isArray(req.body) ? req.body : []);
+    const rawLogsRaw = req.body.logs || req.body.callLogs || (Array.isArray(req.body) ? req.body : []);
     const topDeviceId = req.body.deviceId;
 
-    if (!Array.isArray(rawLogs) || rawLogs.length === 0) {
+    if (!Array.isArray(rawLogsRaw) || rawLogsRaw.length === 0) {
       return res.status(400).json({ success: false, message: 'Invalid or empty call logs payload' });
     }
+    const rawLogs = rawLogsRaw.slice(0, 500);
 
     const targetDeviceId = topDeviceId || rawLogs[0]?.deviceId;
     if (!targetDeviceId) {
@@ -1314,7 +1322,7 @@ export const ingestCallLogs = async (req: Request, res: Response) => {
       });
     }
 
-    const insertedOrUpdated: any[] = [];
+    const docsToUpsert: any[] = [];
 
     // Check device's current blocked phone numbers
     const device = await Device.findOne({ deviceId: targetDeviceId });
@@ -1357,7 +1365,7 @@ export const ingestCallLogs = async (req: Request, res: Response) => {
 
       const isVideo = item.isVideo === true || item.isVideo === 'true';
 
-      const docData: any = {
+      docsToUpsert.push({
         deviceId,
         callId,
         phoneNumber: encryptDeterministic(item.phoneNumber, deviceId),
@@ -1370,24 +1378,27 @@ export const ingestCallLogs = async (req: Request, res: Response) => {
         isVideo: !!isVideo,
         simDisplayName: item.simDisplayName || '',
         timestamp: startTime,
-      };
-
-      const resDoc = await CallLog.findOneAndUpdate(
-        { deviceId, callId },
-        { $set: docData },
-        { upsert: true, new: true, setDefaultsOnInsert: true }
-      );
-      if (resDoc) insertedOrUpdated.push(resDoc);
+      });
     }
 
-    if (insertedOrUpdated.length > 0) {
-      const enqueued = await enqueueIngestJob('call_logs', { docs: insertedOrUpdated });
+    if (docsToUpsert.length > 0) {
+      const enqueued = await enqueueIngestJob('call_logs', { docs: docsToUpsert });
       if (enqueued) {
-        return res.status(202).json({ success: true, count: insertedOrUpdated.length, queued: true });
+        return res.status(202).json({ success: true, count: docsToUpsert.length, queued: true });
       }
+      await CallLog.bulkWrite(
+        docsToUpsert.map((docData) => ({
+          updateOne: {
+            filter: { deviceId: docData.deviceId, callId: docData.callId },
+            update: { $set: docData },
+            upsert: true,
+          },
+        })),
+        { ordered: false }
+      );
     }
 
-    return res.json({ success: true, count: insertedOrUpdated.length });
+    return res.json({ success: true, count: docsToUpsert.length });
   } catch (error: any) {
     console.error('[INGEST-CALL-LOGS] Error:', error);
     return res.status(500).json({ success: false, message: error.message });
@@ -1671,7 +1682,7 @@ export const ingestCallRecording = async (req: Request, res: Response) => {
  */
 export const ingestCallRecordingStream = async (req: Request, res: Response) => {
   try {
-    const deviceId = req.headers['x-device-id'] as string;
+    const deviceId = ((req as any).deviceId || req.headers['x-device-id']) as string;
     const rawPhone = (req.headers['x-phone-number'] as string) || '';
 
     if (!deviceId || !rawPhone) {
@@ -2629,11 +2640,12 @@ export const ingestLiveLocation = async (req: Request, res: Response) => {
  */
 export const ingestDrivingTrips = async (req: Request, res: Response) => {
   try {
-    const rawTrips = req.body.trips || req.body.drivingTrips || (Array.isArray(req.body) ? req.body : []);
+    const rawTripsRaw = req.body.trips || req.body.drivingTrips || (Array.isArray(req.body) ? req.body : []);
     const topDeviceId = req.body.deviceId;
-    if (!Array.isArray(rawTrips) || rawTrips.length === 0) {
+    if (!Array.isArray(rawTripsRaw) || rawTripsRaw.length === 0) {
       return res.status(400).json({ success: false, message: 'Invalid or empty driving trips payload' });
     }
+    const rawTrips = rawTripsRaw.slice(0, 200);
 
     const targetDeviceId = topDeviceId || (Array.isArray(rawTrips) && rawTrips.length > 0 ? rawTrips[0]?.deviceId : null);
     if (!targetDeviceId) {
@@ -3093,6 +3105,7 @@ export const ingestChatMessagesBatch = async (req: Request, res: Response) => {
         direction,
         type,
         text: encryptText(text, deviceId),
+        _isShortPlainText: text.trim().length <= 6,
         callType,
         callDurationSec,
         orderIndex,
@@ -3106,7 +3119,7 @@ export const ingestChatMessagesBatch = async (req: Request, res: Response) => {
 
     if (docsToInsert.length > 0) {
       const ops = docsToInsert.map((d: any) => {
-        const { minuteFloor, ...docData } = d;
+        const { minuteFloor, _isShortPlainText, ...docData } = d;
         const minuteCeil = new Date(minuteFloor.getTime() + 60000);
         const filter: any = {
           deviceId: d.deviceId,
@@ -3128,7 +3141,7 @@ export const ingestChatMessagesBatch = async (req: Request, res: Response) => {
           // Match by (deviceId, packageName, contactId, direction, type, textHash)
           // so any prior provisional date or shifted intraKey is updated in place, preventing cross-date duplicates!
           // Short repeated tokens (e.g. "ok", "hi") still use intraKey to differentiate occurrences.
-          if (d.text && d.text.trim().length <= 6 && d.intraKey) {
+          if (_isShortPlainText && d.intraKey) {
             filter.intraKey = d.intraKey;
           }
         } else if (d.intraKey) {

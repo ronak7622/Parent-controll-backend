@@ -31,6 +31,7 @@ const YouTubeSessionSchema = new Schema<IYouTubeSession>(
 );
 
 YouTubeSessionSchema.index({ deviceId: 1, date: -1, startTime: -1 });
+YouTubeSessionSchema.index({ deviceId: 1, startTime: 1 });
 applyTtlIndex(YouTubeSessionSchema, 'startTime');
 
 export const YouTubeSession = mongoose.model<IYouTubeSession>('YouTubeSession', YouTubeSessionSchema);

@@ -10,9 +10,10 @@ import { Device, enrichDeviceWithOnlineStatus } from '../models/Device';
 import { AppLimit } from '../models/AppLimit';
 import { AppBlockRule } from '../models/AppBlockRule';
 import { LiveUsageService } from '../services/LiveUsageService';
-import { getRedisClient } from '../services/cache.service';
+import { cacheService, getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { decryptDeterministic } from '../utils/crypto.utils';
+import { User } from '../models/User';
 
 let signalingIo: any = null;
 let ackPubRedis: Redis | null = null;
@@ -51,10 +52,56 @@ const isSocketAuthorizedForDevice = (socket: Socket, targetDeviceId?: string): b
   );
 };
 
+const verifySocketAuthActive = async (auth: any): Promise<boolean> => {
+  if (!auth) return false;
+  if (auth.kind === 'device') {
+    if (!auth.deviceId) return false;
+    const key = `dev_auth:${auth.deviceId}`;
+    try {
+      const state = await cacheService.get<string>(key);
+      if (state === 'revoked') return false;
+      if (state === 'active') return true;
+      const exists = await Device.exists({ deviceId: auth.deviceId, isPaired: true });
+      await cacheService.set(key, exists ? 'active' : 'revoked', exists ? 120 : 300).catch(() => {});
+      return Boolean(exists);
+    } catch {
+      return false;
+    }
+  }
+  const uid = auth.userId || auth.id || auth._id;
+  if (!uid) return false;
+  try {
+    if (auth.sessionId) {
+      const sessKey = `user_session_${uid}`;
+      const activeSid = await cacheService.get<string>(sessKey);
+      if (activeSid) {
+        return activeSid === auth.sessionId;
+      }
+      const dbUser = await User.findById(uid).select('currentSessionId').lean();
+      if (!dbUser || !dbUser.currentSessionId) return false;
+      await cacheService.set(sessKey, dbUser.currentSessionId, 3600).catch(() => {});
+      return dbUser.currentSessionId === auth.sessionId;
+    }
+    const existsKey = `user_exists_${uid}`;
+    const cachedExists = await cacheService.get<boolean>(existsKey);
+    if (cachedExists === true) return true;
+    if (cachedExists === false) return false;
+    const exists = await User.exists({ _id: uid });
+    await cacheService.set(existsKey, Boolean(exists), exists ? 300 : 60).catch(() => {});
+    return Boolean(exists);
+  } catch {
+    return false;
+  }
+};
+
 export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => {
+  const allowedCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: '*',
+      origin: allowedCorsOrigins.length > 0 ? allowedCorsOrigins : '*',
       methods: ['GET', 'POST'],
     },
     pingInterval: 30000,
@@ -65,8 +112,6 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     try {
       const pubClient = new Redis(config.redisUri, {
         maxRetriesPerRequest: null,
-        enableOfflineQueue: false,
-        lazyConnect: true,
       });
       pubClient.on('error', (err) => console.warn('[SOCKET.IO-REDIS-PUB-WARN]', err.message));
       const subClient = pubClient.duplicate();
@@ -105,6 +150,10 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
 
       if (token) {
         const decoded: any = jwt.verify(token, config.jwtSecret);
+        const active = await verifySocketAuthActive(decoded);
+        if (!active) {
+          return next(new Error('SESSION_REVOKED'));
+        }
         socket.data.auth = decoded;
       }
       return next();
@@ -150,6 +199,12 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       if (!auth) {
         console.warn(`[WEBRTC-ROOM] Unauthenticated join attempt for socket ${socket.id}`);
         socket.emit('error', { message: 'Unauthorized room join: Missing token' });
+        return;
+      }
+
+      if (!(await verifySocketAuthActive(auth))) {
+        socket.emit('error', { message: 'Session revoked or device unpaired' });
+        socket.disconnect(true);
         return;
       }
 
@@ -239,7 +294,19 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       if (role === 'child') {
         const redis = getRedisClient();
         if (redis && redis.status === 'ready') {
-          redis.set(`${CHILD_ONLINE_PREFIX}${targetDeviceId}`, socket.id, 'EX', 120).catch(() => {});
+          redis.set(`${CHILD_ONLINE_PREFIX}${targetDeviceId}`, socket.id, 'EX', 180).catch(() => {});
+        }
+        // Keep Redis presence fresh on Engine.IO heartbeats (pingInterval = 30s) so idle
+        // child sockets on Box B never falsely expire as OFFLINE after 120s.
+        if (!socket.data._presenceHeartbeatBound && socket.conn) {
+          socket.data._presenceHeartbeatBound = true;
+          socket.conn.on('heartbeat', () => {
+            const devId = socket.data?.deviceId;
+            const r = getRedisClient();
+            if (socket.data?.role === 'child' && devId && r && r.status === 'ready') {
+              r.set(`${CHILD_ONLINE_PREFIX}${devId}`, socket.id, 'EX', 180).catch(() => {});
+            }
+          });
         }
         try {
           const dev = await Device.findOne({ deviceId: targetDeviceId }).lean();
@@ -326,12 +393,18 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         try {
           const onlineSid = await redis.get(`${CHILD_ONLINE_PREFIX}${deviceId}`);
           if (onlineSid && onlineSid !== socket.id) return true;
-          if (!onlineSid) return false;
         } catch {}
       }
       try {
         const sockets = await signalingNamespace.in(deviceId).fetchSockets();
-        return sockets.some((s) => s.id !== socket.id && s.data?.role === 'child');
+        const foundChild = sockets.find((s) => s.id !== socket.id && s.data?.role === 'child');
+        if (foundChild) {
+          if (redis && redis.status === 'ready') {
+            redis.set(`${CHILD_ONLINE_PREFIX}${deviceId}`, foundChild.id, 'EX', 180).catch(() => {});
+          }
+          return true;
+        }
+        return false;
       } catch (_err) {
         return false;
       }
@@ -527,32 +600,30 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
 
     // Handle stream failure / screen off notification
     socket.on('stream-failed', (data: any) => {
-      const deviceId = data?.deviceId;
+      const deviceId = data?.deviceId || socket.data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       const sessId = data?.sessionId;
       LiveUsageService.cancelSession(sessId, deviceId, socket.id);
       console.log(`[WEBRTC-FAILED] Stream failed reported for device: ${deviceId}, reason: ${data?.reason}`);
-      if (deviceId) {
-        socket.to(deviceId).emit('stream-failed', data);
-      }
+      socket.to(deviceId).emit('stream-failed', data);
     });
 
     socket.on('screenshot-failed', (data: any) => {
-      const deviceId = data?.deviceId;
+      const deviceId = data?.deviceId || socket.data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       console.log(`[WEBRTC-FAILED] Screenshot/Stream failed reported for device: ${deviceId}, reason: ${data?.reason}`);
-      if (deviceId) {
-        socket.to(deviceId).emit('stream-failed', {
-          deviceId,
-          reason: data?.reason || 'SCREEN_OFF',
-          message: data?.message || 'Child Device Screen is OFF',
-        });
-        socket.to(deviceId).emit('recording-failed', {
-          deviceId,
-          reason: data?.reason || 'SCREEN_OFF',
-          message: data?.message || 'Child Device Screen is OFF',
-          sessionId: data?.sessionId || data?.reqId,
-        });
-        socket.to(deviceId).emit('screenshot-failed', data);
-      }
+      socket.to(deviceId).emit('stream-failed', {
+        deviceId,
+        reason: data?.reason || 'SCREEN_OFF',
+        message: data?.message || 'Child Device Screen is OFF',
+      });
+      socket.to(deviceId).emit('recording-failed', {
+        deviceId,
+        reason: data?.reason || 'SCREEN_OFF',
+        message: data?.message || 'Child Device Screen is OFF',
+        sessionId: data?.sessionId || data?.reqId,
+      });
+      socket.to(deviceId).emit('screenshot-failed', data);
     });
 
     const broadcastToDeviceRooms = async (rawDevId: string, sessId: string | undefined, eventName: string, payload: any) => {
@@ -595,14 +666,15 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     };
 
     socket.on('recording-failed', async (data: any) => {
-      const deviceId = data?.deviceId;
+      const deviceId = data?.deviceId || socket.data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       const sessionId = data?.sessionId || data?.reqId;
       console.log(`[WEBRTC-FAILED] Recording failed reported for device: ${deviceId}, sessionId: ${sessionId}, reason: ${data?.reason}`);
       try {
         const { Recording } = require('../models/Recording');
         if (sessionId) {
-          await Recording.updateOne({ sessionId }, { $set: { status: 'failed', endedAt: new Date() } });
-        } else if (deviceId) {
+          await Recording.updateOne({ sessionId, deviceId }, { $set: { status: 'failed', endedAt: new Date() } });
+        } else {
           await Recording.updateMany({ deviceId, status: { $in: ['in_progress', 'saving'] } }, { $set: { status: 'failed', endedAt: new Date() } });
         }
       } catch (dbErr: any) {
@@ -613,17 +685,18 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
     });
 
     socket.on('recording-started', async (data: any) => {
-      const deviceId = data?.deviceId;
+      const deviceId = data?.deviceId || socket.data?.deviceId;
+      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       const sessionId = data?.sessionId;
       console.log(`[WEBRTC-RECORDING-STARTED] Recording started reported for device: ${deviceId}, sessionId: ${sessionId}, type: ${data?.recordingType}`);
       try {
         const { Recording } = require('../models/Recording');
         if (sessionId) {
           await Recording.updateOne(
-            { sessionId },
+            { sessionId, deviceId },
             { $set: { startedAt: new Date(), status: 'in_progress', childStarted: true } }
           );
-        } else if (deviceId) {
+        } else {
           await Recording.updateOne(
             { deviceId, status: 'in_progress' },
             { $set: { startedAt: new Date(), childStarted: true } }
@@ -836,9 +909,9 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
                 lastSeen: enriched.lastSeen,
                 lastSeenAt: enriched.lastSeenAt,
               };
-              io.to(deviceId).emit('device-status-changed', statusPayload);
+              signalingNamespace.to(deviceId).emit('device-status-changed', statusPayload);
               if (updatedDev.parentUserId) {
-                io.to(`parent_${updatedDev.parentUserId}`).emit('device-status-changed', statusPayload);
+                signalingNamespace.to(`parent_${updatedDev.parentUserId}`).emit('device-status-changed', statusPayload);
               }
             }
           } catch (e: any) {
@@ -926,15 +999,20 @@ export const isChildOnline = async (deviceId?: string, alternateId?: string): Pr
           if (s?.data?.role === 'child') return true;
         }
       }
-      // 2. O(1) Redis presence check across cluster (avoids expensive fetchSockets broadcast)
+      // 2. O(1) Redis presence check across cluster; fall through to fetchSockets() on key miss
       if (redis && redis.status === 'ready') {
         const exists = await redis.exists(`${CHILD_ONLINE_PREFIX}${id}`);
         if (exists > 0) return true;
-        continue;
       }
-      // 3. Fallback cluster fetchSockets only when Redis is unavailable
+      // 3. Fallback cluster fetchSockets if key expired or Redis missed
       const sockets = await ns.in(id).fetchSockets();
-      if (sockets.some((s: any) => s?.data?.role === 'child')) return true;
+      const childSock = sockets.find((s: any) => s?.data?.role === 'child');
+      if (childSock) {
+        if (redis && redis.status === 'ready') {
+          redis.set(`${CHILD_ONLINE_PREFIX}${id}`, childSock.id, 'EX', 180).catch(() => {});
+        }
+        return true;
+      }
     } catch (_) {}
   }
   return false;

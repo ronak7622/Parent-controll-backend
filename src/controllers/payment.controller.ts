@@ -21,6 +21,7 @@ import {
   isGooglePlayConfigured,
   verifySubscriptionPurchase,
   verifyProductPurchase,
+  acknowledgeProductPurchase,
   consumeProductPurchase,
   mapGoogleProductIdToInternal,
 } from '../services/googlePlay.service';
@@ -922,14 +923,17 @@ const resolveGoogleBillingRegion = async (
   currencyCode?: unknown
 ) => {
   const configOptions = await ConfigService.getMergedOptions();
-  const explicitRegionOverride =
-    typeof region === 'string' && region.trim().length > 0
+  // Never trust client-supplied region/currency overrides in production for pricing/ledger decisions
+  const allowDevOverride = process.env.NODE_ENV !== 'production';
+  const explicitRegionOverride = allowDevOverride
+    ? typeof region === 'string' && region.trim().length > 0
       ? region.trim()
       : typeof currencyCode === 'string' && currencyCode.trim().toUpperCase() === 'INR'
         ? 'IN_INR'
         : typeof currencyCode === 'string' && currencyCode.trim().length > 0
           ? 'OTHER_USD'
-          : undefined;
+          : undefined
+    : undefined;
   return resolveBillingRegion(req, configOptions.regionTierMap, explicitRegionOverride).resolvedRegion;
 };
 
@@ -1013,7 +1017,9 @@ async function fulfillGooglePlayPlanPurchase(params: {
       : undefined,
   });
 
-  // Consume ONLY after main entitlement succeeds (preserves Play token if storage confirmation was needed)
+  // Acknowledge & consume ONLY after main entitlement succeeds
+  // (preserves Play's unacknowledged/auto-refund window if STORAGE_DOWNGRADE_NEEDS_CONFIRM is thrown)
+  await acknowledgeProductPurchase(productId, purchaseToken).catch(() => {});
   await consumeProductPurchase(productId, purchaseToken).catch((e) =>
     console.warn('[GooglePlay] consumeProductPurchase warning (plan):', e?.message)
   );
@@ -1296,8 +1302,8 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
         (await Order.findOne({ parentUserId, providerPurchaseToken: purchaseToken }));
 
       // 3. Verify product purchase with Google Play Developer API (purchases.products.get)
-      // In manual renewal / one-time consumable model, ALL items (plans, addons, combos) are consumable products
-      const verification = await verifyProductPurchase(productId, purchaseToken);
+      // Defer acknowledgement until after downgrade/eligibility checks so user keeps Play auto-refund protection if they cancel downgrade
+      const verification = await verifyProductPurchase(productId, purchaseToken, { skipAcknowledge: true });
       if (!verification.valid) {
         if (pendingOrder) {
           await Order.updateOne(
@@ -1330,6 +1336,23 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
 
     const normRegion = await resolveGoogleBillingRegion(req, region, currencyCode);
 
+    // Security Gate: Test SKUs on Google Play require tester-email whitelist
+    if (resolvedType === 'addon') {
+      const checkAddon = await AddonPlan.findOne({ addonId: internalId, isActive: true }).lean();
+      if (isTestCatalogItem(checkAddon, 'addonId') && !(await isUserAllowedForTestProduct(parentUserId, req))) {
+        return res.status(403).json({ success: false, code: 'FORBIDDEN_TEST_PLAN', message: 'Test add-on restricted to authorized testers.' });
+      }
+    } else {
+      const checkPlan = await Plan.findOne({ planId: internalId, isActive: true }).lean();
+      const checkComboAddons = comboAddonIds.length > 0
+        ? await AddonPlan.find({ addonId: { $in: comboAddonIds }, isActive: true }).lean()
+        : [];
+      const hasTestSku = isTestCatalogItem(checkPlan, 'planId') || checkComboAddons.some((a: any) => isTestCatalogItem(a, 'addonId'));
+      if (hasTestSku && !(await isUserAllowedForTestProduct(parentUserId, req))) {
+        return res.status(403).json({ success: false, code: 'FORBIDDEN_TEST_PLAN', message: 'Test plan restricted to authorized testers.' });
+      }
+    }
+
     if (resolvedType === 'addon') {
       const addon = await AddonPlan.findOne({ addonId: internalId, isActive: true });
       if (!addon) {
@@ -1349,6 +1372,7 @@ export const verifyGooglePayment = async (req: Request, res: Response) => {
         existingOrderId: pendingOrder?._id?.toString(),
       });
 
+      await acknowledgeProductPurchase(productId, purchaseToken).catch(() => {});
       await consumeProductPurchase(productId, purchaseToken).catch((e) =>
         console.warn('[GooglePlay] consumeProductPurchase warning (addon):', e?.message)
       );
@@ -1431,6 +1455,8 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
       return res.status(400).json({ success: false, message: 'productId and purchaseToken are required' });
     }
 
+    // Serialize concurrent pending creation on the exact same purchaseToken across cluster nodes
+    return await withRazorpayLock(`gplay:${purchaseToken}`, 20000, async () => {
     // Global check: reject if this purchaseToken is already recorded on a different account
     const existing = await Order.findOne({ providerPurchaseToken: purchaseToken });
     if (existing) {
@@ -1552,6 +1578,7 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
     }).catch(() => {});
 
     return res.json({ success: true, order });
+    });
   } catch (err: any) {
     console.error('[GooglePlay Pending] Error:', err?.message);
     return res.status(500).json({ success: false, message: err?.message || 'Failed to record pending purchase' });
@@ -1716,7 +1743,11 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
   const redis = getRedisClient();
   let pubsubLockKey: string | null = null;
   try {
-    // 1. Pub/Sub verification token check (constant-time)
+    // 1. Pub/Sub verification token check (constant-time, fail-closed in production)
+    if (config.env === 'production' && !config.googlePlay.pubsubVerificationToken) {
+      console.error('[GooglePlay Webhook] GOOGLE_PLAY_PUBSUB_VERIFICATION_TOKEN missing in production.');
+      return res.status(503).json({ success: false, message: 'Google Play webhook verification not configured' });
+    }
     if (config.googlePlay.pubsubVerificationToken) {
       const rawToken = String(req.query.token || req.headers['x-goog-pubsub-token'] || '');
       const expected = String(config.googlePlay.pubsubVerificationToken);

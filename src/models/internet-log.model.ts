@@ -47,6 +47,8 @@ const InternetLogSchema: Schema = new Schema(
 );
 
 InternetLogSchema.index({ deviceId: 1, timestamp: -1 });
+InternetLogSchema.index({ deviceId: 1, sessionId: 1 });
+InternetLogSchema.index({ deviceId: 1, isCurrentlyConnected: 1 });
 applyTtlIndex(InternetLogSchema, 'timestamp');
 
 export const InternetLog = mongoose.model<IInternetLog>('InternetLog', InternetLogSchema);

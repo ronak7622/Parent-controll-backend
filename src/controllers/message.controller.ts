@@ -175,7 +175,10 @@ export const ingestMessages = async (req: Request, res: Response) => {
 export const getConversations = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { date, category } = req.query;
+    const { date, category, page, limit } = req.query;
+    const limitNum = Math.min(500, Math.max(1, parseInt(String(limit || '500'), 10) || 500));
+    const pageNum = Math.max(1, parseInt(String(page || '1'), 10) || 1);
+    const skipNum = (pageNum - 1) * limitNum;
 
     const match: any = { deviceId };
     if (date && String(date).trim() && String(date).trim() !== 'all') {
@@ -183,23 +186,41 @@ export const getConversations = async (req: AuthRequest, res: Response) => {
     }
     if (category && String(category).trim() !== 'all') {
       const cat = String(category).trim();
+      // address and body are encrypted (enc:...) in MongoDB, so classify using the
+      // ingest-time category field and restrict legacy regex fallback strictly to unencrypted rows.
       if (cat === 'subscription') {
-        match.$and = [
+        match.$or = [
+          { category: 'subscription' },
           {
-            $or: [
-              { category: 'subscription' },
-              { address: { $regex: /[a-zA-Z]/ } },
-              { address: { $regex: /jio|airtel|fashion|flpkrt|amazon|zomato|swiggy|vodafone|vi|myntra|meesho|nykaa/i } },
+            $and: [
+              { category: { $exists: false } },
+              { address: { $not: /^enc:/ } },
+              {
+                $or: [
+                  { address: { $regex: /[a-zA-Z]/ } },
+                  { address: { $regex: /jio|airtel|fashion|flpkrt|amazon|zomato|swiggy|vodafone|vi|myntra|meesho|nykaa/i } },
+                ],
+              },
+              { address: { $not: { $regex: /callal|missed|misscall|calls/i } } },
+              { body: { $not: { $regex: /missed call|miss call|call alert|call available|called you/i } } },
             ],
           },
-          { address: { $not: { $regex: /callal|missed|misscall|calls/i } } },
-          { body: { $not: { $regex: /missed call|miss call|call alert|call available|called you/i } } },
         ];
       } else if (cat === 'personal') {
         match.$or = [
           { category: 'personal' },
-          { address: { $regex: /callal|missed|misscall|calls/i } },
-          { body: { $regex: /missed call|miss call|call alert|call available|called you/i } },
+          {
+            $and: [
+              { category: { $exists: false } },
+              { address: { $not: /^enc:/ } },
+              {
+                $or: [
+                  { address: { $regex: /callal|missed|misscall|calls/i } },
+                  { body: { $regex: /missed call|miss call|call alert|call available|called you/i } },
+                ],
+              },
+            ],
+          },
         ];
       } else {
         match.category = cat;
@@ -223,12 +244,17 @@ export const getConversations = async (req: AuthRequest, res: Response) => {
         },
       },
       { $sort: { lastMessageAt: -1 } },
+      ...(skipNum > 0 ? [{ $skip: skipNum }] : []),
+      { $limit: limitNum + 1 },
     ]);
+
+    const hasMore = agg.length > limitNum;
+    const pagedAgg = hasMore ? agg.slice(0, limitNum) : agg;
 
     const dev = await Device.findOne({ deviceId }).select('lastMessageSyncTime');
 
     const conversations = await Promise.all(
-      agg.map(async (a) => {
+      pagedAgg.map(async (a) => {
         const decBody = decryptText(a.lastBody, deviceId);
         const decAddress = decryptDeterministic(a._id, deviceId);
         const decContact = decryptText(a.contactName, deviceId);
@@ -252,7 +278,14 @@ export const getConversations = async (req: AuthRequest, res: Response) => {
       })
     );
 
-    return res.json({ success: true, conversations, lastSyncTime: dev?.lastMessageSyncTime || null });
+    return res.json({
+      success: true,
+      conversations,
+      page: pageNum,
+      limit: limitNum,
+      hasMore,
+      lastSyncTime: dev?.lastMessageSyncTime || null,
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -265,7 +298,7 @@ export const getConversations = async (req: AuthRequest, res: Response) => {
 export const getMessagesForConversation = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const { address, date, category, limit } = req.query;
+    const { address, date, category, limit, before } = req.query;
     if (!address) {
       return res.status(400).json({ success: false, message: 'address is required' });
     }
@@ -279,10 +312,18 @@ export const getMessagesForConversation = async (req: AuthRequest, res: Response
     if (category && String(category).trim() !== 'all') {
       query.category = String(category).trim();
     }
+    if (before && String(before).trim()) {
+      const beforeDate = new Date(String(before).trim());
+      if (!isNaN(beforeDate.getTime())) {
+        query.timestamp = { $lt: beforeDate };
+      }
+    }
 
     const threadLimit = Math.min(2000, Math.max(1, parseInt(String(limit || '1000'), 10) || 1000));
-    // Fetch most recent threadLimit messages cleanly, then reverse to preserve chronological order.
-    const rawDesc = await getReadQuery(ChildMessage).find(query).sort({ timestamp: -1 }).limit(threadLimit);
+    // Fetch most recent threadLimit + 1 messages cleanly, then reverse to preserve chronological order.
+    const rawDescPlus = await getReadQuery(ChildMessage).find(query).sort({ timestamp: -1 }).limit(threadLimit + 1);
+    const hasMore = rawDescPlus.length > threadLimit;
+    const rawDesc = hasMore ? rawDescPlus.slice(0, threadLimit) : rawDescPlus;
     const messages = rawDesc.reverse();
 
     // Deduplicate in case existing database records have duplicate messages from millisecond timestamp mismatches
@@ -316,7 +357,7 @@ export const getMessagesForConversation = async (req: AuthRequest, res: Response
       })
     );
 
-    return res.json({ success: true, messages: decryptedMessages });
+    return res.json({ success: true, messages: decryptedMessages, hasMore });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }

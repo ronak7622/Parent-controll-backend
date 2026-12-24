@@ -324,6 +324,7 @@ DeviceSchema.index({ pairingCode: 1 }, { sparse: true });
 DeviceSchema.index({ autoDeleteIsEnabled: 1, parentUserId: 1 });
 DeviceSchema.index({ parentUserId: 1, isPaired: 1, isSetupComplete: 1 });
 DeviceSchema.index({ appRemoved: 1, isPaired: 1, isSetupComplete: 1, lastSeenAt: 1 });
+DeviceSchema.index({ appRemoved: 1, criticalPermissionsOff: 1, isSetupComplete: 1 });
 
 export const Device = mongoose.model<IDevice>('Device', DeviceSchema);
 
@@ -423,6 +424,7 @@ export function enrichDeviceWithOnlineStatus<T extends Record<string, any>>(
     youtubeBlockedKeywords: Array.isArray(dev.youtubeBlockedKeywords) ? dev.youtubeBlockedKeywords.map((k: string) => decryptDeterministic(k, dev.deviceId) || k) : dev.youtubeBlockedKeywords,
     blockedPhoneNumbers: Array.isArray(dev.blockedPhoneNumbers) ? dev.blockedPhoneNumbers.map((p: string) => decryptDeterministic(p, dev.deviceId) || p) : dev.blockedPhoneNumbers,
     blockedOutgoingPhoneNumbers: Array.isArray(dev.blockedOutgoingPhoneNumbers) ? dev.blockedOutgoingPhoneNumbers.map((p: string) => decryptDeterministic(p, dev.deviceId) || p) : dev.blockedOutgoingPhoneNumbers,
+    callRecordingSelectedNumbers: Array.isArray(dev.callRecordingSelectedNumbers) ? dev.callRecordingSelectedNumbers.map((p: string) => decryptDeterministic(p, dev.deviceId) || p) : dev.callRecordingSelectedNumbers,
     monitoredKeywords: Array.isArray(dev.monitoredKeywords) ? dev.monitoredKeywords.map((m: string) => decryptDeterministic(m, dev.deviceId) || m) : dev.monitoredKeywords,
     secretCode: secCode,
     isOnline: (isRemoved || dev.isOnline === false) ? false : isOnline,

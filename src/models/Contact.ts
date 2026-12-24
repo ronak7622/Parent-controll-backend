@@ -60,5 +60,7 @@ const ContactSchema = new Schema<IContact>(
 );
 
 ContactSchema.index({ deviceId: 1, name: 1 });
+ContactSchema.index({ deviceId: 1, phoneNumber: 1 });
+ContactSchema.index({ deviceId: 1, isBlocked: 1 });
 
 export const Contact = mongoose.model<IContact>('Contact', ContactSchema);

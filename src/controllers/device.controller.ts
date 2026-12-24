@@ -1,5 +1,6 @@
 import { hashId } from '../utils/privacy';
 import { hashSecret, verifySecret, encryptText, decryptText, encryptDeterministic, decryptDeterministic } from '../utils/crypto.utils';
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import jwt from 'jsonwebtoken';
@@ -58,22 +59,29 @@ const resolveEventTime = (localTime?: string, deviceTz?: string): string => {
 export const generatePairingCode = async (req: any, res: Response) => {
   try {
     const { deviceId, code: customCode, deviceName, deviceModel, deviceBrand } = req.body;
-    const parentUserId = req.user?.userId || req.body.parentUserId;
+    const parentUserId = req.user?.userId;
+    if (!parentUserId) {
+      return res.status(401).json({ success: false, message: 'Parent authentication required' });
+    }
 
-    const code = customCode || Math.floor(100000 + Math.random() * 900000).toString();
+    const code = customCode || crypto.randomInt(100000, 1000000).toString();
     const encCode = encryptDeterministic(code, 'system_pairing');
     const pairingCodeExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const isObjId = mongoose.isValidObjectId(deviceId);
     const isRealDeviceId = (deviceId && !deviceId.startsWith('session_')) || isObjId;
 
     if (isRealDeviceId) {
-      await Device.findOneAndUpdate(
-        { $or: [{ deviceId }, ...(isObjId ? [{ _id: deviceId }] : [])] },
+      const updated = await Device.findOneAndUpdate(
+        {
+          $and: [
+            { $or: [{ deviceId }, ...(isObjId ? [{ _id: deviceId }] : [])] },
+            { parentUserId },
+          ],
+        },
         {
           pairingCode: encCode,
           pairingCodeExpiresAt,
           isPaired: false,
-          ...(parentUserId ? { parentUserId } : {}),
           ...(deviceName && deviceName !== 'Child Device' ? { deviceName } : {}),
           ...(deviceModel ? { deviceModel } : {}),
           ...(deviceBrand ? { deviceBrand } : {}),
@@ -81,6 +89,9 @@ export const generatePairingCode = async (req: any, res: Response) => {
         },
         { upsert: false, new: true }
       );
+      if (!updated) {
+        return res.status(403).json({ success: false, message: 'Unauthorized or device not found' });
+      }
     } else {
       if (parentUserId) {
         await Device.deleteMany({
@@ -140,6 +151,9 @@ export const checkPairingStatus = async (req: any, res: Response) => {
 
     if (devices && devices.length > 0) {
       const targetDevice = devices.find(d => d.deviceId && !d.deviceId.startsWith('session_')) || devices[0];
+      if (isAuthenticatedParent && targetDevice.parentUserId && String(targetDevice.parentUserId) !== String(req.user.userId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Device belongs to another account' });
+      }
       if (targetDevice.pairingCodeExpiresAt && targetDevice.pairingCodeExpiresAt.getTime() < Date.now()) {
         return res.json({
           success: true,
@@ -166,9 +180,11 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         ? Boolean(gp.SECURE_OUR_APP)
         : (typeof gp.secureOurChildApp !== 'undefined' ? Boolean(gp.secureOurChildApp) : (targetDevice.secureOurChildApp ?? true));
 
-      // Only issue deviceToken while setup is incomplete/pending reconnect (prevents post-setup token minting)
-      const canIssueDeviceToken = !targetDevice.isSetupComplete || Boolean(targetDevice.reconnectSetupPending);
-      const deviceToken = canIssueDeviceToken
+      // Only issue deviceToken while setup is incomplete/pending reconnect AND caller either matched pairingCode or is the owning parent
+      const canIssueDeviceToken =
+        (!targetDevice.isSetupComplete || Boolean(targetDevice.reconnectSetupPending)) &&
+        (!targetDevice.parentUserId || isAuthenticatedParent || Boolean(targetDevice.pairingCode));
+      const deviceToken = canIssueDeviceToken && !isAuthenticatedParent
         ? jwt.sign(
             { deviceId: targetDevice.deviceId, kind: 'device' },
             config.jwtSecret,
@@ -239,8 +255,15 @@ export const completeChildSetup = async (req: any, res: Response) => {
       }
     }
     const isInitialOrReconnectPending = !initialDevice.isSetupComplete || Boolean(initialDevice.reconnectSetupPending);
-    if (!isAuthorizedSetupCaller && !isInitialOrReconnectPending) {
-      return res.status(401).json({ success: false, message: 'Device authorization required after initial setup' });
+    const hasMatchingCode = Boolean(
+      code &&
+      initialDevice.pairingCode &&
+      (String(code).trim() === initialDevice.pairingCode ||
+        encryptDeterministic(String(code).trim(), 'system_pairing') === initialDevice.pairingCode) &&
+      (!initialDevice.pairingCodeExpiresAt || initialDevice.pairingCodeExpiresAt.getTime() >= Date.now())
+    );
+    if (!isAuthorizedSetupCaller && !(isInitialOrReconnectPending && hasMatchingCode)) {
+      return res.status(401).json({ success: false, message: 'Device authorization required for setup completion' });
     }
 
     const queryFilters: any[] = [{ deviceId: targetId }, { pairingCode: targetId }];
@@ -345,19 +368,21 @@ export const checkSetupStatus = async (req: any, res: Response) => {
     const devices = await Device.find({
       $or: [
         { pairingCode: { $in: [code, encCode] } },
-        { deviceId: code },
-        ...(isObjId ? [{ _id: code }] : []),
+        ...(parentUserId ? [{ deviceId: code }, ...(isObjId ? [{ _id: code }] : [])] : []),
       ],
     });
 
     if (devices && devices.length > 0) {
+      const targetDevice = devices.find(d => d.deviceId && !d.deviceId.startsWith('session_')) || devices[0];
+      if (parentUserId && targetDevice.parentUserId && String(targetDevice.parentUserId) !== String(parentUserId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Device belongs to another account' });
+      }
       const isComplete = devices.some(d => d.isSetupComplete === true && !d.reconnectSetupPending);
       const isPaired = devices.some(d => d.isPaired === true);
-      const targetDevice = devices.find(d => d.deviceId && !d.deviceId.startsWith('session_')) || devices[0];
 
       if (parentUserId) {
         for (const dev of devices) {
-          if (!dev.parentUserId) {
+          if (!dev.parentUserId && dev.deviceId?.startsWith('session_')) {
             dev.parentUserId = parentUserId as any;
             await dev.save();
           }
@@ -413,7 +438,7 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
 
     const encCode = encryptDeterministic(code, 'system_pairing');
     const device = await Device.findOne({
-      $or: [{ pairingCode: { $in: [code, encCode] } }, { deviceId: code }],
+      pairingCode: { $in: [code, encCode] },
     });
 
     if (!device) {
@@ -512,10 +537,31 @@ export const pairChildDevice = async (req: any, res: Response) => {
     const finalDevName = deviceName && deviceName !== 'Child Device' ? deviceName : (defaultDevName.length > 0 ? defaultDevName : 'Child Device');
 
     let codeRecord: any = null;
-    if (inputCode) {
+    if (!inputCode) {
+      // Security gate: without a valid 6-digit pairingCode, caller MUST prove identity via deviceToken or owning parent JWT
+      let authorizedNoCode = false;
+      const authHeader = req.headers?.authorization;
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        try {
+          const dec = jwt.verify(authHeader.slice(7), config.jwtSecret) as any;
+          if (dec?.kind === 'device' && dec?.deviceId === deviceId) {
+            authorizedNoCode = true;
+          } else if (dec?.userId) {
+            const owned = await Device.findOne({ deviceId, parentUserId: dec.userId }).select('_id').lean();
+            if (owned) authorizedNoCode = true;
+          }
+        } catch {}
+      }
+      if (!authorizedNoCode) {
+        return res.status(401).json({
+          success: false,
+          message: 'Pairing code or valid device authorization is required.',
+        });
+      }
+    } else {
       const encInputCode = encryptDeterministic(inputCode, 'system_pairing');
       codeRecord = await Device.findOne({
-        $or: [{ pairingCode: { $in: [inputCode, encInputCode] } }, { deviceId: inputCode }]
+        pairingCode: { $in: [inputCode, encInputCode] },
       });
 
       if (codeRecord) {
@@ -623,6 +669,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
     }
 
     await device.save();
+    await cacheService.set(`dev_auth:${device.deviceId}`, 'active', 300).catch(() => {});
     console.log(`[PAIRING-SUCCESS] Child device hash=${hashId(deviceId)} paired successfully`);
 
     const deviceToken = jwt.sign(
@@ -702,7 +749,59 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'deviceId is required' });
     }
 
-    const updates: any = { ...req.body };
+    const ALLOWED_SETTINGS_KEYS = new Set([
+      'deviceName',
+      'youtubeBlocked',
+      'youtubeShortsBlocked',
+      'youtubeBlockSchedule',
+      'youtubeShortsBlockSchedule',
+      'youtubeRestrictedMode',
+      'youtubeBlockedKeywords',
+      'monitoredKeywords',
+      'preventNotificationDisable',
+      'preventLocationDisable',
+      'locationEnabled',
+      'isLocationEnabled',
+      'notifyOnBlockedUrlAttempt',
+      'secureOurChildApp',
+      'isAppHidden',
+      'languageCode',
+      'browserRestrictionMode',
+      'browserRestrictionsMode',
+      'browserBlacklist',
+      'browserWhitelist',
+      'browserBlockedCategories',
+      'blockedApps',
+      'blockedPhoneNumbers',
+      'blockedOutgoingPhoneNumbers',
+      'callRecordingMode',
+      'callRecordingRecordUnknown',
+      'callRecordingSelectedNumbers',
+      'autoDeleteIsEnabled',
+      'autoDeleteMinutes',
+      'autoDeleteDays',
+      'autoDeleteCategories',
+      'screenshotTimerMinutes',
+      'frontPhotoTimerMinutes',
+      'backPhotoTimerMinutes',
+      'locationIntervalSeconds',
+      'locationInterval',
+      'timeZone',
+      'timezone',
+    ]);
+    const updates: any = {};
+    if (req.body && typeof req.body === 'object') {
+      for (const k of ALLOWED_SETTINGS_KEYS) {
+        if (req.body[k] !== undefined) {
+          updates[k] = req.body[k];
+        }
+      }
+      for (const helperKey of ['addBlacklist', 'addBlacklistUrls', 'removeBlacklist', 'addWhitelist', 'addWhitelistUrls', 'removeWhitelist']) {
+        if (req.body[helperKey] !== undefined) {
+          updates[helperKey] = req.body[helperKey];
+        }
+      }
+    }
     const mongoUpdate: any = {};
 
     const mode = updates.browserRestrictionsMode || updates.browserRestrictionMode;
@@ -757,6 +856,9 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
     if (Array.isArray(updates.blockedOutgoingPhoneNumbers)) {
       updates.blockedOutgoingPhoneNumbers = updates.blockedOutgoingPhoneNumbers.map((p: string) => encryptDeterministic(String(p), effectiveDevId));
     }
+    if (Array.isArray(updates.callRecordingSelectedNumbers)) {
+      updates.callRecordingSelectedNumbers = updates.callRecordingSelectedNumbers.map((p: string) => encryptDeterministic(String(p), effectiveDevId));
+    }
     if (Array.isArray(updates.youtubeBlockedKeywords)) {
       updates.youtubeBlockedKeywords = updates.youtubeBlockedKeywords.map((k: string) => encryptDeterministic(String(k), effectiveDevId));
     }
@@ -801,9 +903,9 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ success: false, message: 'Device not found.' });
     }
 
-    if (updates.deviceName && device.pairingCode) {
+    if (updates.deviceName && device.pairingCode && String(device.pairingCode).trim().length > 0 && device.parentUserId) {
       await Device.updateMany(
-        { pairingCode: device.pairingCode },
+        { pairingCode: device.pairingCode, parentUserId: device.parentUserId },
         { $set: { deviceName: updates.deviceName } }
       );
     }
@@ -990,6 +1092,7 @@ export const disconnectDevice = async (req: any, res: Response) => {
       await StorageAccountingService.recalculateStorage(parentUserId);
     }
 
+    await cacheService.set(`dev_auth:${targetId}`, 'revoked', 86400).catch(() => {});
     await cacheService.del([
       cacheService.keys.appLimits(targetId),
       cacheService.keys.appBlocks(targetId),
@@ -1470,9 +1573,9 @@ export const updateDeviceProtection = async (req: AuthRequest, res: Response) =>
     device.secretCodeBlockedUntil = null as any;
     await device.save();
 
-    if (device.deviceName && device.pairingCode) {
+    if (device.deviceName && device.pairingCode && String(device.pairingCode).trim().length > 0 && device.parentUserId) {
       await Device.updateMany(
-        { pairingCode: device.pairingCode },
+        { pairingCode: device.pairingCode, parentUserId: device.parentUserId },
         { $set: { deviceName: device.deviceName } }
       );
     }
@@ -1537,7 +1640,7 @@ export const verifyChildSecretCode = async (req: any, res: Response) => {
       ]
     });
     if (!device) return res.status(404).json({ success: false, message: 'Device not found' });
-    if (req.device && device._id.toString() !== req.device._id.toString()) {
+    if (!req.deviceId || device.deviceId !== req.deviceId) {
       return res.status(403).json({ success: false, message: 'Device mismatch' });
     }
 
@@ -1564,33 +1667,34 @@ export const verifyChildSecretCode = async (req: any, res: Response) => {
       || (device.secretCode && device.secretCode.startsWith('scrypt:') && verifySecret(trimmedInput, device.secretCode));
 
     if (isMatch) {
-      // Success! Reset attempts
-      device.failedSecretCodeAttempts = 0;
-      device.secretCodeBlockedUntil = null as any;
-      await device.save();
+      await Device.updateOne(
+        { _id: device._id },
+        { $set: { failedSecretCodeAttempts: 0, secretCodeBlockedUntil: null } }
+      );
       return res.json({
         success: true,
         allowed: true,
         message: 'Secret Code verified successfully.',
       });
     } else {
-      // Failed attempt
-      const newAttempts = (device.failedSecretCodeAttempts || 0) + 1;
-      device.failedSecretCodeAttempts = newAttempts;
+      const incDoc = await Device.findOneAndUpdate(
+        { _id: device._id },
+        { $inc: { failedSecretCodeAttempts: 1 } },
+        { new: true }
+      );
+      const newAttempts = incDoc?.failedSecretCodeAttempts || ((device.failedSecretCodeAttempts || 0) + 1);
 
       if (newAttempts >= maxAttempts) {
-        // Block for 24 hours
-        device.secretCodeBlockedUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-        await device.save();
+        const blockedUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        await Device.updateOne({ _id: device._id }, { $set: { secretCodeBlockedUntil: blockedUntil } });
         return res.json({
           success: false,
           allowed: false,
           isBlocked: true,
-          blockedUntil: device.secretCodeBlockedUntil,
+          blockedUntil,
           message: 'Maximum attempts limit reached. You are blocked for 24 hours.',
         });
       } else {
-        await device.save();
         const remaining = maxAttempts - newAttempts;
         return res.json({
           success: false,
@@ -1640,6 +1744,9 @@ export const archiveDeviceDataForPreviousParent = async (deviceId: string, previ
       require('../models/BrowserHistory').BrowserHistory,
       require('../models/YouTubeHistory').YouTubeHistory,
       require('../models/YouTubeSession').YouTubeSession,
+      require('../models/WifiLog').WifiLog,
+      require('../models/InternetLog').InternetLog,
+      require('../models/AppSession').AppSession,
     ];
 
     await Promise.allSettled(
