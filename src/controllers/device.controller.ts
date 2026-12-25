@@ -532,6 +532,11 @@ export const checkSetupStatus = async (req: any, res: Response) => {
         ? Boolean(gp.SECURE_OUR_APP)
         : (typeof gp.secureOurChildApp !== 'undefined' ? Boolean(gp.secureOurChildApp) : (targetDevice.secureOurChildApp ?? true));
 
+      const rawSetupSecret = typeof targetDevice.secretCode === 'string' ? targetDevice.secretCode.trim() : '';
+      const plainSetupSecret = (rawSetupSecret && !rawSetupSecret.startsWith('scrypt:'))
+        ? decryptDeterministic(rawSetupSecret, targetDevice.deviceId)
+        : '';
+
       return res.json({
         success: true,
         isPaired,
@@ -540,6 +545,7 @@ export const checkSetupStatus = async (req: any, res: Response) => {
         deviceName: targetDevice.deviceName,
         deviceBrand: targetDevice.deviceBrand,
         deviceModel: targetDevice.deviceModel,
+        ...(plainSetupSecret && !plainSetupSecret.startsWith('scrypt:') ? { secretCode: plainSetupSecret } : {}),
         secureOurChildApp: secureAppVal,
         isAppHidden: isAppHiddenVal,
         grantedPermissions: gp,
@@ -1063,13 +1069,24 @@ export const getParentDevices = async (req: AuthRequest, res: Response) => {
       parentUserId,
       deviceId: { $not: /^session_/ }
     })
-    .select('-installedApps -fcmToken -secretCode -pairingCode')
+    .select('-installedApps -fcmToken -pairingCode')
     .sort({ updatedAt: -1 });
 
     const realDevices = rawDevices.filter(d => !d.deviceId.startsWith('session_'));
 
     const enriched = realDevices.map((d: any) => {
       const devObj = typeof d.toObject === 'function' ? d.toObject() : { ...d };
+      const rawSecret = typeof devObj.secretCode === 'string' ? devObj.secretCode.trim() : '';
+      if (!rawSecret || rawSecret.startsWith('scrypt:')) {
+        delete devObj.secretCode;
+      } else {
+        const decrypted = decryptDeterministic(rawSecret, devObj.deviceId);
+        if (decrypted && !decrypted.startsWith('scrypt:')) {
+          devObj.secretCode = decrypted;
+        } else {
+          delete devObj.secretCode;
+        }
+      }
       return enrichDeviceWithOnlineStatus(devObj, thresholdSec);
     });
 
