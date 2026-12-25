@@ -449,7 +449,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
     const deviceToken = jwt.sign(
       { deviceId: updatedDevice.deviceId, kind: 'device' },
       config.jwtSecret,
-      { expiresIn: (process.env.JWT_DEVICE_TTL || '365d').trim() as any }
+      { expiresIn: (process.env.JWT_DEVICE_TTL || '3650d').trim() as any }
     );
 
     const options = await ConfigService.getMergedOptions();
@@ -1018,7 +1018,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
     const deviceToken = jwt.sign(
       { deviceId: device.deviceId, kind: 'device' },
       config.jwtSecret,
-      { expiresIn: (process.env.JWT_DEVICE_TTL || '365d').trim() as any }
+      { expiresIn: (process.env.JWT_DEVICE_TTL || '3650d').trim() as any }
     );
 
     const deviceData = device.toObject();
