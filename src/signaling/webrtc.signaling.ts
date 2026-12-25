@@ -12,7 +12,8 @@ import { AppBlockRule } from '../models/AppBlockRule';
 import { LiveUsageService } from '../services/LiveUsageService';
 import { cacheService, getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
-import { decryptDeterministic } from '../utils/crypto.utils';
+import { decryptDeterministic, decryptText } from '../utils/crypto.utils';
+import { sendFcmDataCommand } from '../services/fcm.service';
 import { User } from '../models/User';
 
 let signalingIo: any = null;
@@ -22,6 +23,24 @@ const pendingDevicePings = new Map<string, Set<(data: any) => void>>();
 
 const ACK_RELAY_CHANNEL = 'sig:ack_relay';
 const CHILD_ONLINE_PREFIX = 'sig:child_online:';
+const PRESENCE_PING_COOLDOWN_PREFIX = 'sig:presence_ping_cd:';
+const PRESENCE_PING_COOLDOWN_SEC = 25;
+const localPresencePingCooldown = new Map<string, number>();
+
+const acquirePresencePingSlot = async (deviceId: string): Promise<boolean> => {
+  const redis = getRedisClient();
+  if (redis && redis.status === 'ready') {
+    try {
+      const res = await redis.set(`${PRESENCE_PING_COOLDOWN_PREFIX}${deviceId}`, '1', 'EX', PRESENCE_PING_COOLDOWN_SEC, 'NX');
+      return res === 'OK';
+    } catch {}
+  }
+  const now = Date.now();
+  const last = localPresencePingCooldown.get(deviceId) || 0;
+  if (now - last < PRESENCE_PING_COOLDOWN_SEC * 1000) return false;
+  localPresencePingCooldown.set(deviceId, now);
+  return true;
+};
 
 const resolveLocalAck = (ackId?: string, deviceId?: string, data?: any) => {
   if (ackId) {
@@ -392,8 +411,48 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       }
     };
 
-    socket.on('join-room', handleJoinRoom);
+    const triggerDemandPresencePing = async (targetDeviceId: string) => {
+      if (!targetDeviceId || targetDeviceId.startsWith('session_') || targetDeviceId.startsWith('demo_')) return;
+      const allowed = await acquirePresencePingSlot(targetDeviceId);
+      if (!allowed) return;
+      try {
+        const childOnline = await isChildInRoom(targetDeviceId);
+        if (childOnline) {
+          // Child socket is already connected — lightweight ping keeps presence fresh without FCM wake
+          signalingNamespace.to(targetDeviceId).emit('remote-command', {
+            command: 'PING_PRESENCE',
+            deviceId: targetDeviceId,
+          });
+          return;
+        }
+        const dev = await Device.findOne({ deviceId: targetDeviceId }).select('fcmToken appRemoved isPaired').lean();
+        if (!dev || dev.appRemoved === true || dev.isPaired === false || !dev.fcmToken) return;
+        const rawToken = decryptText(dev.fcmToken, targetDeviceId) || dev.fcmToken;
+        if (!rawToken) return;
+        await sendFcmDataCommand(rawToken, 'PING_PRESENCE', {
+          action: 'PING_PRESENCE',
+          command: 'PING_PRESENCE',
+          deviceId: targetDeviceId,
+        }, targetDeviceId).catch(() => {});
+      } catch (err: any) {
+        console.warn(`[WEBRTC-PRESENCE-PING] Error for ${targetDeviceId}: ${err?.message}`);
+      }
+    };
+
+    socket.on('join-room', async (data: any) => {
+      await handleJoinRoom(data);
+      if (socket.data.role === 'parent' && socket.data.deviceId) {
+        void triggerDemandPresencePing(socket.data.deviceId);
+      }
+    });
     socket.on('register-device', handleJoinRoom);
+
+    // Demand-driven presence check from active parent app/web while parent is viewing a device
+    socket.on('ping-presence', (data: any) => {
+      const targetDeviceId = data?.deviceId || socket.data.deviceId;
+      if (!targetDeviceId || socket.data.role !== 'parent' || !isSocketAuthorizedForDevice(socket, targetDeviceId)) return;
+      void triggerDemandPresencePing(targetDeviceId);
+    });
 
     socket.on('device-app-removed', async (data: any) => {
       const devId = data?.deviceId || socket.data.deviceId;

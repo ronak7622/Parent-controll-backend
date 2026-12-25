@@ -342,7 +342,7 @@ export const Device = mongoose.model<IDevice>('Device', DeviceSchema);
  */
 export function isDeviceFresh(
   dev: { lastSeenAt?: Date | string | null; lastSeen?: Date | string | null; appRemoved?: boolean; isOnline?: boolean } | null | undefined,
-  thresholdSeconds: number = 1500
+  thresholdSeconds: number = 300
 ): boolean {
   if (!dev) return false;
   if (dev.appRemoved === true) return false;
@@ -359,7 +359,7 @@ export function isDeviceFresh(
  */
 export function enrichDeviceWithOnlineStatus<T extends Record<string, any>>(
   dev: T,
-  thresholdSeconds: number = 1500
+  thresholdSeconds: number = 300
 ): Omit<T, 'fcmToken'> & {
   isOnline: boolean;
   appRemoved: boolean;

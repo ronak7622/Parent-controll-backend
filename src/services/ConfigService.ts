@@ -301,7 +301,7 @@ export const DEFAULT_OPTIONS = {
   testPlanEmails: ['ronakshekhaliya111@gmail.com', 'ronak@gmail.com'] as string[],
 
   // Dynamic Profile & App Configs
-  onlineThresholdSeconds: 1500,
+  onlineThresholdSeconds: 300,
   parentDevicePollSeconds: 30,
   childAppName: 'System Update Service',
   childAppUrl: 'https://download.childprotect.info/childapp_system_update_service_latestV100.apk',
