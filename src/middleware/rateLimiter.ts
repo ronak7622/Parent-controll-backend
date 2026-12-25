@@ -20,9 +20,27 @@ export const createRedisStore = (prefix: string) => {
   if (!initialClient) return undefined;
   return new RedisStore({
     // @ts-ignore
-    sendCommand: (command: string, ...args: string[]) => {
+    sendCommand: async (command: string, ...args: string[]) => {
       const client = getRedisClient();
-      if (!client || client.status !== 'ready') {
+      if (!client) {
+        return Promise.reject(new Error('Redis client unavailable'));
+      }
+      if (client.status !== 'ready') {
+        // Wait briefly during boot while ioredis finishes connecting so init() SCRIPT LOAD succeeds cleanly
+        await new Promise<void>((resolve) => {
+          if (client.status === 'ready') return resolve();
+          const timer = setTimeout(() => {
+            client.removeListener('ready', onReady);
+            resolve();
+          }, 5000);
+          const onReady = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          client.once('ready', onReady);
+        });
+      }
+      if (client.status !== 'ready') {
         return Promise.reject(new Error('Redis client not ready'));
       }
       return client.call(command, ...args);
