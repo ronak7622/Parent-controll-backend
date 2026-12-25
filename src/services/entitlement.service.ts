@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Plan, IPlan } from '../models/Plan';
 import { AddonPlan, IAddonPlan } from '../models/AddonPlan';
 import { Subscription, ISubscription, IPlanSnapshot, IQueuedPlan } from '../models/Subscription';
@@ -538,7 +539,7 @@ export async function applyEntitlement(params: ApplyEntitlementParams): Promise<
       ...(gstinVal ? { gstin: gstinVal } : {}),
     };
   };
-  const txnId = customTxnId || providerPaymentId || providerOrderId || `txn_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const txnId = customTxnId || providerPaymentId || providerOrderId || `txn_${Date.now()}_${crypto.randomBytes(3).toString('hex').slice(0, 5)}`;
 
   // ══════════════════════════════════════════════════════════════════════
   // GUARD #3: DEDUPLICATION / IDEMPOTENCY CHECK

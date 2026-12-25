@@ -1,6 +1,12 @@
 import { Config } from '../models/Config';
 import { SUPPORTED_LANG_CODES, SUPPORTED_LANGUAGES_CONFIG, normalizeLangCode } from '../utils/lang';
-import { cacheService } from './cache.service';
+import { cacheService, getRedisClient } from './cache.service';
+
+export const SERVER_ONLY_CONFIG_KEYS = new Set<string>([
+  'testPlanEmails',
+]);
+
+const CONFIG_INVALIDATE_CHANNEL = 'config:invalidate';
 
 export const DEFAULT_OPTIONS = {
   // GST-ready (dormant now, config-driven)
@@ -477,6 +483,37 @@ export class ConfigService {
   };
   private static TTL_MS = 10000; // 10s L1 cache backed by shared Redis L2
   private static schemaSyncAttempted = false;
+  private static invalidationSubInitialized = false;
+
+  static clearLocalCache(): void {
+    this.cachedConfigByPlatform = { app: null, web: null };
+    this.localizedCache.clear();
+    this.lastFetchByPlatform = { app: 0, web: 0 };
+  }
+
+  static ensureInvalidationSubscriber(): void {
+    if (this.invalidationSubInitialized) return;
+    const redis = getRedisClient();
+    if (!redis || redis.status !== 'ready') return;
+    this.invalidationSubInitialized = true;
+    try {
+      const sub = redis.duplicate();
+      sub.on('error', () => {
+        // Non-blocking: ignore transient pub/sub disconnect warnings
+      });
+      sub.subscribe(CONFIG_INVALIDATE_CHANNEL).catch(() => {
+        this.invalidationSubInitialized = false;
+        try { sub.disconnect(); } catch {}
+      });
+      sub.on('message', (channel: string) => {
+        if (channel === CONFIG_INVALIDATE_CHANNEL) {
+          this.clearLocalCache();
+        }
+      });
+    } catch {
+      this.invalidationSubInitialized = false;
+    }
+  }
 
   static async getMergedOptions(platform: 'app' | 'web' = 'app'): Promise<Record<string, any>> {
     const resolvedPlatform: 'app' | 'web' = platform === 'web' ? 'web' : 'app';
@@ -766,10 +803,17 @@ export class ConfigService {
       update,
       { upsert: true, new: true }
     );
-    this.cachedConfigByPlatform = { app: null, web: null };
-    this.localizedCache.clear();
-    this.lastFetchByPlatform = { app: 0, web: 0 };
+    this.clearLocalCache();
     await cacheService.del(['config:merged:app', 'config:merged:web']);
+    try {
+      const redis = getRedisClient();
+      if (redis && redis.status === 'ready') {
+        this.ensureInvalidationSubscriber();
+        await redis.publish(CONFIG_INVALIDATE_CHANNEL, JSON.stringify({ key, ts: Date.now() }));
+      }
+    } catch {
+      // Fail gracefully if Redis pub/sub is offline
+    }
   }
 
   /**

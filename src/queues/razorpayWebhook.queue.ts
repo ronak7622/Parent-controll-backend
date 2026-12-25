@@ -10,6 +10,7 @@ import {
   revokeRazorpayOrderEntitlement,
 } from '../services/razorpayEntitlement.service';
 import { sendNotificationFromOrders } from '../services/paymentNotification.service';
+import { buildBullMqConnectionOptions } from './bullmqConnection';
 
 interface RazorpayWebhookJobData {
   webhookEventDocId?: string;
@@ -21,10 +22,7 @@ interface RazorpayWebhookJobData {
 let webhookQueue: Queue<RazorpayWebhookJobData> | null = null;
 let webhookWorker: Worker<RazorpayWebhookJobData> | null = null;
 
-const connection = {
-  url: config.redisUri,
-  maxRetriesPerRequest: null,
-};
+const connection = buildBullMqConnectionOptions();
 
 const buildPaymentOrderFilter = (paymentId?: string, orderId?: string) => {
   if (paymentId && orderId) {
@@ -495,6 +493,17 @@ export async function initRazorpayWebhookQueue(): Promise<void> {
     console.log('[RazorpayWebhookQueue] Initialized BullMQ worker (concurrency: 20).');
   } catch (err: any) {
     console.warn('[RazorpayWebhookQueue] Failed to initialize BullMQ:', err?.message);
+    webhookQueue = null;
+  }
+}
+
+export async function closeRazorpayWebhookQueue(): Promise<void> {
+  if (webhookWorker) {
+    await webhookWorker.close().catch(() => {});
+    webhookWorker = null;
+  }
+  if (webhookQueue) {
+    await webhookQueue.close().catch(() => {});
     webhookQueue = null;
   }
 }

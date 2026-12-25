@@ -120,6 +120,24 @@ export const encryptText = (text?: string | null, deviceId?: string): string => 
   }
 };
 
+// Rate-limited warning tracker so decrypt failures are observable without flooding logs
+const decryptWarnState: Record<string, { lastLoggedAt: number; suppressed: number }> = {};
+const DECRYPT_WARN_INTERVAL_MS = 10_000;
+function logDecryptWarning(kind: string, message: string, detail?: string): void {
+  const now = Date.now();
+  const state = decryptWarnState[kind] || { lastLoggedAt: 0, suppressed: 0 };
+  if (now - state.lastLoggedAt < DECRYPT_WARN_INTERVAL_MS) {
+    state.suppressed += 1;
+    decryptWarnState[kind] = state;
+    return;
+  }
+  const suppressedNote = state.suppressed > 0 ? ` (+${state.suppressed} suppressed)` : '';
+  state.lastLoggedAt = now;
+  state.suppressed = 0;
+  decryptWarnState[kind] = state;
+  console.warn(`[CRYPTO-WARN] ${message}${suppressedNote}${detail ? `: ${detail}` : ''}`);
+}
+
 /**
  * Tier 1 Content: Randomized AES-256-GCM Decryption
  * Returns original text if not encrypted (transparent legacy fallback).
@@ -130,14 +148,17 @@ export const decryptText = (cipherText?: string | null, deviceId?: string): stri
 
   try {
     const parts = cipherText.split(':');
-    if (parts.length !== 5) return cipherText;
+    if (parts.length !== 5) {
+      logDecryptWarning('decryptText:malformed', 'decryptText encountered malformed enc:v1: payload; returning raw value');
+      return cipherText;
+    }
     const [, , ivHex, tagHex, dataHex] = parts;
     const dek = getDeviceDek(deviceId);
     const decipher = crypto.createDecipheriv('aes-256-gcm', dek, Buffer.from(ivHex, 'hex'));
     decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
     return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
   } catch (error) {
-    console.warn('[CRYPTO-WARN] decryptDeterministic failed; returning raw value');
+    logDecryptWarning('decryptText:failed', 'decryptText failed (invalid key or tampered ciphertext); returning raw value', (error as Error)?.message || 'unknown');
     return cipherText;
   }
 };
@@ -175,13 +196,16 @@ export const decryptDeterministic = (cipherText?: string | null, deviceId?: stri
 
   try {
     const parts = cipherText.split(':');
-    if (parts.length !== 4) return cipherText;
+    if (parts.length !== 4) {
+      logDecryptWarning('decryptDet:malformed', 'decryptDeterministic encountered malformed enc:det: payload; returning raw value');
+      return cipherText;
+    }
     const [, , ivHex, dataHex] = parts;
     const dek = getDeviceDek(deviceId);
     const decipher = crypto.createDecipheriv('aes-256-cbc', dek, Buffer.from(ivHex, 'hex'));
     return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
   } catch (error) {
-    console.warn('[CRYPTO-WARN] decryptDeterministic failed; returning raw value');
+    logDecryptWarning('decryptDet:failed', 'decryptDeterministic failed; returning raw value', (error as Error)?.message || 'unknown');
     return cipherText;
   }
 };
@@ -228,6 +252,34 @@ export const verifySecret = (secret: string, stored: string): boolean => {
     const computed = crypto.scryptSync(trimmed, salt, 32).toString('hex');
     return crypto.timingSafeEqual(Buffer.from(computed, 'hex'), Buffer.from(originalHash, 'hex'));
   } catch (error) {
+    return false;
+  }
+};
+
+/**
+ * Non-blocking async scrypt verification (prevents event loop stalls at high concurrency).
+ */
+export const verifySecretAsync = async (secret: string, stored: string): Promise<boolean> => {
+  if (!secret || !stored) return false;
+  const trimmed = secret.trim();
+  if (!stored.startsWith('scrypt:')) {
+    const a = Buffer.from(trimmed, 'utf8');
+    const b = Buffer.from(stored.trim(), 'utf8');
+    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  try {
+    const parts = stored.split(':');
+    if (parts.length !== 3) return false;
+    const [, salt, originalHash] = parts;
+    const computedBuf = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(trimmed, salt, 32, (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey);
+      });
+    });
+    const expectedBuf = Buffer.from(originalHash, 'hex');
+    return computedBuf.length === expectedBuf.length && crypto.timingSafeEqual(computedBuf, expectedBuf);
+  } catch {
     return false;
   }
 };

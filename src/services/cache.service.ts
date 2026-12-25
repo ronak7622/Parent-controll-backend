@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import Redis from 'ioredis';
 import { config } from '../config/env';
 
@@ -64,7 +65,7 @@ export const cacheService = {
   ): Promise<{ executed: boolean; result?: T }> {
     const redis = getRedisClient();
     const fullKey = `cron:lock:${lockKey}`;
-    const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(4).toString('hex').slice(0, 6)}`;
 
     if (redis && redis.status === 'ready') {
       let acquired = false;
@@ -126,13 +127,15 @@ export const cacheService = {
     }
   },
 
-  async set(key: string, value: any, ttlSeconds: number = 300): Promise<void> {
+  async set(key: string, value: any, ttlSeconds: number = 300): Promise<boolean> {
     const redis = getRedisClient();
-    if (!redis) return;
+    if (!redis || redis.status !== 'ready') return false;
     try {
       await redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+      return true;
     } catch (err) {
       // Non-blocking catch
+      return false;
     }
   },
 

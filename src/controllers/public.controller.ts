@@ -3,6 +3,8 @@ import { normalizeLangCode } from '../utils/lang';
 import { Review } from '../models/Review';
 import { Faq } from '../models/Faq';
 import { User } from '../models/User';
+import { Order } from '../models/Order';
+import { Subscription } from '../models/Subscription';
 import { resolveClientCountryCode, formatCountryDisplayName } from '../utils/geoRegion';
 
 let reviewsSeeded = false;
@@ -494,7 +496,44 @@ export const createReview = async (req: Request, res: Response) => {
     const displayName =
       inputName ||
       user?.name?.trim() ||
-      (user?.email ? user.email.split('@')[0] : 'Verified Parent');
+      (user?.email ? user.email.split('@')[0] : 'Parent');
+
+    const [paidOrder, paidSub] = await Promise.all([
+      Order.exists({
+        parentUserId: String(parentUserId),
+        status: { $in: ['completed', 'paid', 'success', 'queued'] },
+      }),
+      Subscription.exists({
+        parentUserId: String(parentUserId),
+        isTrial: { $ne: true },
+        'planSnapshot.type': { $ne: 'trial' },
+      }),
+    ]);
+    const isVerified = Boolean(paidOrder || paidSub);
+
+    const existing = await Review.findOne({ userId: String(parentUserId) });
+    if (existing) {
+      existing.name = displayName.slice(0, 80);
+      existing.location = location.slice(0, 80);
+      existing.rating = Math.round(rating);
+      existing.text = text.slice(0, 1200);
+      existing.isVerified = isVerified;
+      existing.isApproved = true;
+      await existing.save();
+      return res.status(200).json({
+        success: true,
+        updated: true,
+        review: {
+          id: String(existing._id),
+          name: existing.name,
+          location: existing.location,
+          rating: existing.rating,
+          text: existing.text,
+          isVerified: existing.isVerified,
+          createdAt: existing.createdAt,
+        },
+      });
+    }
 
     const review = await Review.create({
       userId: String(parentUserId),
@@ -502,7 +541,7 @@ export const createReview = async (req: Request, res: Response) => {
       location: location.slice(0, 80),
       rating: Math.round(rating),
       text: text.slice(0, 1200),
-      isVerified: true,
+      isVerified,
       isApproved: true,
     });
 

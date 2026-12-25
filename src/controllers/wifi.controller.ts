@@ -28,7 +28,8 @@ export const ingestWifiLog = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'deviceId and eventType are required' });
     }
 
-    if (await checkQuotaBlocked(deviceId)) {
+    const isBatchInternal = Boolean((req as any).__internalBatchCall);
+    if (!isBatchInternal && await checkQuotaBlocked(deviceId)) {
       return res.status(403).json({
         success: false,
         code: 'SUBSCRIPTION_INACTIVE',
@@ -263,7 +264,8 @@ export const getWifiHistory = async (req: Request, res: Response) => {
         totalWifiDurationSeconds += dur;
 
         const eventTime = logObj.startTime ? new Date(logObj.startTime) : new Date(logObj.timestamp);
-        const hour = eventTime.getHours();
+        const tzOffsetMin = resolveTzOffsetMinutes(req);
+        const hour = new Date(eventTime.getTime() + tzOffsetMin * 60_000).getUTCHours();
 
         if (hour >= 6 && hour < 12) {
           morningSeconds += dur;
@@ -410,17 +412,19 @@ export const ingestWifiLogsBatch = async (req: Request, res: Response) => {
         message: 'Subscription inactive or storage full. Upload rejected.',
       });
     }
-    const sorted = [...events].sort((a: any, b: any) => ((a?.timestamp || 0) - (b?.timestamp || 0)));
+    const MAX_BATCH = 500;
+    const bounded = events.slice(0, MAX_BATCH);
+    const sorted = [...bounded].sort((a: any, b: any) => ((a?.timestamp || 0) - (b?.timestamp || 0)));
     let processed = 0;
     for (const ev of sorted) {
       try {
-        await ingestWifiLog({ body: { deviceId, ...ev } } as any, makeNoopRes());
+        await ingestWifiLog({ body: { deviceId, ...ev }, __internalBatchCall: true } as any, makeNoopRes());
         processed++;
       } catch (e: any) {
         console.error('[WIFI-BATCH] event error:', e?.message);
       }
     }
-    return res.status(200).json({ success: true, processed });
+    return res.status(200).json({ success: true, processed, truncated: events.length > MAX_BATCH });
   } catch (error: any) {
     console.error('[WIFI-BATCH] Ingestion error:', error);
     return res.status(500).json({ success: false, message: error.message });

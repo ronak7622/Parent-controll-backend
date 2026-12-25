@@ -7,7 +7,8 @@ async function clearAllDb() {
     process.exit(1);
   }
   const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017/child_protect_db';
-  console.log('Connecting to MongoDB:', uri);
+  const redactedUri = uri.replace(/:\/\/([^:@/]+):([^@/]+)@/, '://***:***@');
+  console.log('Connecting to MongoDB:', redactedUri);
   await mongoose.connect(uri);
 
   const db = mongoose.connection.db;

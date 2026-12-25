@@ -9,15 +9,26 @@ try {
   }
 } catch (_) {}
 
+let isShuttingDown = false;
+let reconnectTimer: NodeJS.Timeout | null = null;
+
+export const markDatabaseShuttingDown = (): void => {
+  isShuttingDown = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+};
+
 export const connectDatabase = async (throwOnError = false): Promise<void> => {
-  if (mongoose.connection.readyState === 1) return;
+  if (isShuttingDown || mongoose.connection.readyState === 1) return;
 
   try {
     const targetUri = config.mongoUri.replace('localhost', '127.0.0.1');
     const maskedUri = targetUri.replace(/:([^@]+)@/, ':****@');
     console.log(`[DATABASE] Connecting to MongoDB (${maskedUri})...`);
     const parsedMaxPool = Number(process.env.DB_MAX_POOL_SIZE);
-    const maxPoolSize = Number.isFinite(parsedMaxPool) && parsedMaxPool >= 5 ? Math.floor(parsedMaxPool) : 100;
+    const maxPoolSize = Number.isFinite(parsedMaxPool) && parsedMaxPool >= 5 ? Math.floor(parsedMaxPool) : 25;
     const parsedMinPool = Number(process.env.DB_MIN_POOL_SIZE);
     const minPoolSize = Number.isFinite(parsedMinPool) && parsedMinPool >= 1 ? Math.floor(parsedMinPool) : 10;
     await mongoose.connect(targetUri, {
@@ -36,8 +47,14 @@ export const connectDatabase = async (throwOnError = false): Promise<void> => {
 };
 
 mongoose.connection.on('disconnected', () => {
+  if (isShuttingDown) return;
   console.warn('[DATABASE] MongoDB disconnected! Attempting reconnect...');
-  setTimeout(() => connectDatabase(), 3000);
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (!isShuttingDown) connectDatabase();
+  }, 3000);
+  reconnectTimer.unref?.();
 });
 
 mongoose.connection.on('error', (err) => {

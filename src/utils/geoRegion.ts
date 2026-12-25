@@ -49,13 +49,19 @@ function headerValues(val: string | string[] | undefined): string[] {
  * Extracts the best client public IP from Express + reverse-proxy headers (Caddy, Cloudflare, Nginx, ALB).
  */
 export function extractClientIp(req: Request): string | null {
-  const candidates: string[] = [
-    ...headerValues(req.headers['cf-connecting-ip']),
-    ...headerValues(req.headers['x-real-ip']),
-    ...headerValues(req.headers['x-forwarded-for']),
-    ...headerValues(req.ip),
-    ...headerValues(req.socket?.remoteAddress),
-  ];
+  const trustProxyHeaders = process.env.TRUST_EDGE_COUNTRY_HEADERS === 'true' || process.env.NODE_ENV !== 'production';
+  const candidates: string[] = trustProxyHeaders
+    ? [
+        ...headerValues(req.headers['cf-connecting-ip']),
+        ...headerValues(req.headers['x-real-ip']),
+        ...headerValues(req.headers['x-forwarded-for']),
+        ...headerValues(req.ip),
+        ...headerValues(req.socket?.remoteAddress),
+      ]
+    : [
+        ...headerValues(req.ip),
+        ...headerValues(req.socket?.remoteAddress),
+      ];
 
   for (const ip of candidates) {
     if (!isPrivateOrLoopbackIp(ip)) {
@@ -87,12 +93,15 @@ export function resolveClientCountryCode(req: Request, explicitOverride?: string
     return overrideRaw;
   }
 
-  const headerCountryCandidates = [
-    req.headers['cf-ipcountry'],
-    req.headers['x-vercel-ip-country'],
-    req.headers['cloudfront-viewer-country'],
-    ...(!isProdPublic ? [req.headers['x-country-code']] : []),
-  ];
+  const trustEdgeCountry = process.env.TRUST_EDGE_COUNTRY_HEADERS === 'true' || !isProdPublic;
+  const headerCountryCandidates = trustEdgeCountry
+    ? [
+        req.headers['cf-ipcountry'],
+        req.headers['x-vercel-ip-country'],
+        req.headers['cloudfront-viewer-country'],
+        ...(!isProdPublic ? [req.headers['x-country-code']] : []),
+      ]
+    : [];
   for (const rawHeader of headerCountryCandidates) {
     const code = String(Array.isArray(rawHeader) ? rawHeader[0] : rawHeader || '')
       .trim()

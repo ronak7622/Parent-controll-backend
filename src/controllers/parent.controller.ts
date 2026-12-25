@@ -42,11 +42,19 @@ import { bulkDeleteMediaFromR2, deleteMediaFromR2, generatePresignedGetUrl } fro
 import { decryptText, decryptDeterministic, encryptDeterministic } from '../utils/crypto.utils';
 import { Subscription } from '../models/Subscription';
 import { checkQuotaBlocked } from './ingest.controller';
+const getSafeRequestBaseUrl = (req: AuthRequest | any): string => {
+  const configuredBase = (process.env.PUBLIC_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configuredBase) return configuredBase;
+  const rawProto = String((req.headers?.['x-forwarded-proto'] as string) || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  const rawHost = String(req.get?.('host') || 'localhost:5000').trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'api.childprotect.info';
+  return `${proto}://${safeHost}`;
+};
+
 const buildAppIconUrl = (req: AuthRequest | any, packageName: string): string => {
   if (!packageName) return '';
-  const proto = (req.headers?.['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
-  const host = req.get?.('host') || 'localhost:5000';
-  return `${proto}://${host}/api/parent/apps/icon/${encodeURIComponent(packageName)}`;
+  return `${getSafeRequestBaseUrl(req)}/api/parent/apps/icon/${encodeURIComponent(packageName)}`;
 };
 
 import { config } from '../config/env';
@@ -569,8 +577,7 @@ export const getCapturedMedia = async (req: AuthRequest, res: Response) => {
     });
     const items = pageRes.docs;
 
-    const host = req.get('host') || 'localhost:5000';
-    const baseUrl = `${req.protocol}://${host}`;
+    const baseUrl = getSafeRequestBaseUrl(req);
     const cdnBase = (config.cdnPublicDomain || config.r2.publicDomain || 'https://media.childprotect.info').replace(/\/+$/, '');
 
     const normalizeUrl = (raw: string): string => {
@@ -834,10 +841,9 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
 
     const searchStr = search ? (search as string).trim() : '';
 
-    // Support optional pagination while maintaining backward compatibility.
-    // Note: Contact fields are encrypted in MongoDB, so when `search` is provided
-    // we must decrypt all device contacts first, filter in memory, and then paginate.
-    let contactsQuery = Contact.find(query).sort({ name: 1 });
+    // Note: Contact fields use randomized AES-256-GCM encryption in MongoDB.
+    // Sort by deterministic `_id` for stable pagination (never sort on randomized ciphertext!).
+    let contactsQuery = Contact.find(query).sort({ _id: 1 });
     let total = 0;
     let pageNum = 1;
     let limitNum = 0;
@@ -857,7 +863,7 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
       contactsQuery = contactsQuery.limit(2000);
     }
 
-    const contacts = await contactsQuery;
+    const contacts = await contactsQuery.lean();
     if (!total && !searchStr) total = contacts.length;
 
     const targetDev = await Device.findOne({ deviceId: { $in: [deviceId, targetDeviceId] } });
@@ -872,46 +878,37 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
       return c.length >= 7 ? c.slice(-10) : c;
     }));
 
-    const sanitizedContacts = await Promise.all(
-      contacts.map(async (c: any) => {
-        const obj = c.toObject ? c.toObject() : c;
-        const decPhone = decryptDeterministic(obj.phoneNumber, targetDeviceId);
-        const decName = decryptText(obj.name, targetDeviceId);
-        const decFirstName = decryptText(obj.firstName, targetDeviceId);
-        const decMiddleName = decryptText(obj.middleName, targetDeviceId);
-        const decLastName = decryptText(obj.lastName, targetDeviceId);
-        const decNickname = decryptText(obj.nickname, targetDeviceId);
-        const decAddPhone = (obj.additionalPhoneNumbers || []).map((p: string) => decryptDeterministic(p, targetDeviceId));
-        const decEmails = (obj.emails || []).map((e: string) => decryptDeterministic(e, targetDeviceId));
-        const decNotes = decryptText(obj.notes, targetDeviceId);
+    const sanitizedContacts = contacts.map((obj: any) => {
+      const decPhone = decryptDeterministic(obj.phoneNumber, targetDeviceId);
+      const decName = decryptText(obj.name, targetDeviceId);
+      const decFirstName = decryptText(obj.firstName, targetDeviceId);
+      const decMiddleName = decryptText(obj.middleName, targetDeviceId);
+      const decLastName = decryptText(obj.lastName, targetDeviceId);
+      const decNickname = decryptText(obj.nickname, targetDeviceId);
+      const decAddPhone = (obj.additionalPhoneNumbers || []).map((p: string) => decryptDeterministic(p, targetDeviceId));
+      const decEmails = (obj.emails || []).map((e: string) => decryptDeterministic(e, targetDeviceId));
+      const decNotes = decryptText(obj.notes, targetDeviceId);
 
-        let photoUriVal = obj.photoUri || '';
-        if (obj.photoKey) {
-          photoUriVal = await generatePresignedGetUrl(obj.photoKey, 900);
-        }
-        delete obj.photoKey;
-
-        const clean = (decPhone || '').replace(/[^0-9]/g, '');
-        const last10 = clean.length >= 7 ? clean.slice(-10) : clean;
-        const isIncomingBlocked = (clean.length >= 7 && blockedIncomingSet.has(last10)) || !!obj.isBlocked;
-        const isOutgoingBlocked = (clean.length >= 7 && blockedOutgoingSet.has(last10)) || !!obj.isOutgoingBlocked;
-        return {
-          ...obj,
-          name: decName,
-          firstName: decFirstName,
-          middleName: decMiddleName,
-          lastName: decLastName,
-          nickname: decNickname,
-          phoneNumber: decPhone,
-          additionalPhoneNumbers: decAddPhone,
-          emails: decEmails,
-          notes: decNotes,
-          photoUri: photoUriVal,
-          isBlocked: isIncomingBlocked,
-          isOutgoingBlocked,
-        };
-      })
-    );
+      const clean = (decPhone || '').replace(/[^0-9]/g, '');
+      const last10 = clean.length >= 7 ? clean.slice(-10) : clean;
+      const isIncomingBlocked = (clean.length >= 7 && blockedIncomingSet.has(last10)) || !!obj.isBlocked;
+      const isOutgoingBlocked = (clean.length >= 7 && blockedOutgoingSet.has(last10)) || !!obj.isOutgoingBlocked;
+      return {
+        ...obj,
+        name: decName,
+        firstName: decFirstName,
+        middleName: decMiddleName,
+        lastName: decLastName,
+        nickname: decNickname,
+        phoneNumber: decPhone,
+        additionalPhoneNumbers: decAddPhone,
+        emails: decEmails,
+        notes: decNotes,
+        photoUri: obj.photoUri || '',
+        isBlocked: isIncomingBlocked,
+        isOutgoingBlocked,
+      };
+    });
 
     let finalContacts = sanitizedContacts;
     if (searchStr) {
@@ -941,6 +938,16 @@ export const getContacts = async (req: AuthRequest, res: Response) => {
         finalContacts = finalContacts.slice(skip, skip + limitNum);
       }
     }
+
+    // Lazy-sign photo URLs ONLY for the returned page
+    await Promise.all(
+      finalContacts.map(async (c: any) => {
+        if (c.photoKey) {
+          c.photoUri = await generatePresignedGetUrl(c.photoKey, 900);
+        }
+        delete c.photoKey;
+      })
+    );
 
     return res.json({
       success: true,
@@ -1334,12 +1341,19 @@ export const blockPhoneNumber = async (req: AuthRequest, res: Response) => {
     const encPhone = encryptDeterministic(phoneNumber, targetDeviceId);
     const phoneMatchClauses = buildPhoneMatchClauses(phoneNumber, targetDeviceId);
 
-    // 1. Add to Device.blockedPhoneNumbers
+    // 1. Add to Device.blockedPhoneNumbers (scoped to authenticated parent for defense in depth)
+    const parentUserId = req.user?.userId;
     const device = await Device.findOneAndUpdate(
-      { $or: [{ deviceId }, { deviceId: targetDeviceId }] },
+      {
+        $or: [{ deviceId }, { deviceId: targetDeviceId }],
+        ...(parentUserId ? { parentUserId } : {}),
+      },
       { $addToSet: { blockedPhoneNumbers: encPhone } },
       { new: true }
     );
+    if (!device) {
+      return res.status(404).json({ success: false, message: 'Device not found' });
+    }
 
     // 2. Update Contact if exists
     await Contact.updateMany(
@@ -2082,7 +2096,7 @@ export const getCallRecordingContacts = async (req: AuthRequest, res: Response) 
     CallRecording.find({
       deviceId: { $in: [deviceId, targetDeviceId] },
       $or: [{ phoneNumber: /%/ }, { contactName: /\+/ }],
-    }).then(async (records) => {
+    }).limit(500).then(async (records) => {
       for (const rec of records) {
         let changed = false;
         if (rec.phoneNumber && (rec.phoneNumber.includes('%') || rec.phoneNumber.startsWith('%2B'))) {
@@ -2264,8 +2278,7 @@ export const getCallRecordings = async (req: AuthRequest, res: Response) => {
     });
     const recordings = pageRes.docs;
 
-    const host = req.get('host') || 'localhost:5000';
-    const baseUrl = `${req.protocol}://${host}`;
+    const baseUrl = getSafeRequestBaseUrl(req);
 
     const resolvePhotoUri = await buildContactPhotoLookup([deviceId, targetDeviceId], targetDeviceId);
 
@@ -2305,9 +2318,20 @@ export const streamCallRecording = async (req: AuthRequest, res: Response) => {
     }
 
     if (recording.audioUrl.startsWith('/uploads')) {
-      const filePath = path.join(__dirname, '../../public', recording.audioUrl);
-      if (fs.existsSync(filePath)) {
-        return res.sendFile(filePath);
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(404).json({ success: false, message: 'Recording not found' });
+      }
+      const relativeUploadPath = recording.audioUrl.replace(/^\/uploads\/?/, '');
+      if (relativeUploadPath.includes('\0') || relativeUploadPath.includes('..')) {
+        return res.status(400).json({ success: false, message: 'Invalid recording path' });
+      }
+      const uploadsRoot = path.resolve(__dirname, '../../public/uploads');
+      const resolvedPath = path.resolve(uploadsRoot, relativeUploadPath);
+      if (!resolvedPath.startsWith(uploadsRoot + path.sep)) {
+        return res.status(403).json({ success: false, message: 'Forbidden recording path' });
+      }
+      if (fs.existsSync(resolvedPath)) {
+        return res.sendFile(resolvedPath);
       }
     }
 
@@ -2324,7 +2348,26 @@ export const streamCallRecording = async (req: AuthRequest, res: Response) => {
       return res.send(buffer);
     }
 
-    return res.redirect(recording.audioUrl);
+    if (/^https?:\/\//i.test(recording.audioUrl)) {
+      let parsedHost = '';
+      try {
+        parsedHost = new URL(recording.audioUrl).hostname.toLowerCase();
+      } catch {
+        return res.status(400).json({ success: false, message: 'Invalid recording URL' });
+      }
+      const isAllowedMediaHost =
+        parsedHost.endsWith('.r2.cloudflarestorage.com') ||
+        parsedHost === 'media.childprotect.info' ||
+        parsedHost === 'media.childprotect.app';
+      if (!isAllowedMediaHost) {
+        return res.status(400).json({ success: false, message: 'Recording host is not allowed' });
+      }
+    }
+    const signedUrl = await generatePresignedGetUrl(recording.audioUrl, 900);
+    if (!signedUrl) {
+      return res.status(404).json({ success: false, message: 'Recording not found' });
+    }
+    return res.redirect(signedUrl);
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -2368,7 +2411,7 @@ export const deleteCallRecording = async (req: AuthRequest, res: Response) => {
 export const deleteCallRecordingsBatch = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const rawIds: any[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const rawIds: any[] = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 500) : [];
     const validIds = rawIds.map((x) => String(x).trim()).filter((x) => mongoose.isValidObjectId(x));
     if (validIds.length === 0) {
       return res.status(400).json({ success: false, message: 'ids[] is required' });
@@ -3569,6 +3612,9 @@ export const getNotificationsForApp = async (req: AuthRequest, res: Response) =>
 export const getNotificationDetail = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId, id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid notification id' });
+    }
 
     const doc = await ChildNotification.findOneAndUpdate(
       { _id: id, deviceId },
@@ -3607,6 +3653,9 @@ export const getNotificationDetail = async (req: AuthRequest, res: Response) => 
 export const deleteNotification = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId, id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid notification id' });
+    }
     const deleted = await ChildNotification.findOneAndDelete({ _id: id, deviceId });
     if (!deleted) {
       return res.status(404).json({ success: false, message: 'Notification not found' });
@@ -3623,7 +3672,7 @@ export const deleteNotification = async (req: AuthRequest, res: Response) => {
 export const deleteNotificationsBatch = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
-    const rawIds: any[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const rawIds: any[] = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 500) : [];
     const validIds = rawIds.map((x) => String(x).trim()).filter((x) => mongoose.isValidObjectId(x));
     if (validIds.length === 0) {
       return res.status(400).json({ success: false, message: 'ids[] is required' });
@@ -4731,7 +4780,14 @@ export const getChatStorageBreakdown = async (req: AuthRequest, res: Response) =
 export const getAppIcon = async (req: any, res: Response) => {
   try {
     const { packageName } = req.params;
-    if (!packageName) return res.status(400).send('Package name is required');
+    if (
+      !packageName ||
+      typeof packageName !== 'string' ||
+      packageName.length > 200 ||
+      !/^[a-zA-Z0-9._-]+$/.test(packageName)
+    ) {
+      return res.status(400).send('Invalid package name');
+    }
     const cached = await AppIconCache.findOne({ packageName }).lean();
     if (!cached || !cached.iconData) {
       return res.status(404).send('Icon not found');

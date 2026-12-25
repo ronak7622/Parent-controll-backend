@@ -9,6 +9,7 @@ export const getPrometheusMetrics = async (req: Request, res: Response) => {
     res.set('Content-Type', register.contentType);
     res.end(await register.metrics());
   } catch (err: any) {
-    res.status(500).end(err.message);
+    console.error('[Metrics] Failed to collect metrics:', err?.message || err);
+    res.status(500).end(process.env.NODE_ENV === 'production' ? 'Internal Server Error' : (err?.message || 'Error'));
   }
 };

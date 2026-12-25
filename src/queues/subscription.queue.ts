@@ -1,4 +1,5 @@
 import { Queue, Worker, Job } from 'bullmq';
+import mongoose from 'mongoose';
 import { config } from '../config/env';
 import { Subscription } from '../models/Subscription';
 import { Device } from '../models/Device';
@@ -6,17 +7,16 @@ import { User } from '../models/User';
 import { sendFcmTopicNotification, sendLocalizedFcmTopicNotification } from '../services/fcm.service';
 import { formatRelativeDateTimeForNotification } from '../config/notificationTemplates';
 import { StorageAccountingService } from '../services/StorageAccountingService';
-import { cacheService } from '../services/cache.service';
+import { cacheService, getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { SubscriptionJob } from '../jobs/SubscriptionJob';
+import { buildBullMqConnectionOptions } from './bullmqConnection';
 
 let subscriptionQueue: Queue | null = null;
 let subscriptionWorker: Worker | null = null;
+let fallbackInterval: NodeJS.Timeout | null = null;
 
-const connection = {
-  url: config.redisUri,
-  maxRetriesPerRequest: null,
-};
+const connection = buildBullMqConnectionOptions();
 
 const processSubscriptionJobs = async () => {
   await cacheService.withDistributedLock('subscription_scan', 55_000, async () => {
@@ -535,7 +535,17 @@ const processSubscriptionJobs = async () => {
     try {
       const targetVersion = targetChildVersion;
       const updateIntervalMin = Number(options.childAppNeedToUpdateIntervalForNotification) || 1440;
-      const outdatedCursor = Device.find({
+      const redisClient = getRedisClient();
+      const cursorKey = 'sub:outdated_child_scan_cursor';
+      let lastCursorId: string | null = null;
+      if (redisClient && redisClient.status === 'ready') {
+        try {
+          lastCursorId = await redisClient.get(cursorKey);
+        } catch {
+          lastCursorId = null;
+        }
+      }
+      const outdatedQuery: any = {
         parentUserId: { $exists: true, $ne: null },
         isPaired: { $ne: false },
         isSetupComplete: true,
@@ -545,15 +555,24 @@ const processSubscriptionJobs = async () => {
           { appVersionCode: { $exists: false } },
           { appVersionCode: null },
         ],
-      })
-        .select('deviceId deviceName parentUserId appVersionCode appVersionName childAppUpdateNotifiedAt')
+      };
+      if (lastCursorId && /^[0-9a-fA-F]{24}$/.test(lastCursorId)) {
+        outdatedQuery._id = { $gt: new mongoose.Types.ObjectId(lastCursorId) };
+      }
+      const outdatedCursor = Device.find(outdatedQuery)
+        .select('_id deviceId deviceName parentUserId appVersionCode appVersionName childAppUpdateNotifiedAt')
+        .sort({ _id: 1 })
         .limit(1000)
         .lean()
         .cursor({ batchSize: 200 });
 
       const outdatedByParent = new Map<string, any[]>();
       const parentActiveCache = new Map<string, boolean>();
+      let scannedCount = 0;
+      let maxSeenId: string | null = null;
       for await (const dev of outdatedCursor as AsyncIterable<any>) {
+        scannedCount++;
+        maxSeenId = String(dev._id);
         const pId = String(dev.parentUserId);
         let isActive = parentActiveCache.get(pId);
         if (typeof isActive === 'undefined') {
@@ -570,7 +589,26 @@ const processSubscriptionJobs = async () => {
         outdatedByParent.get(pId)!.push(dev);
       }
 
+      if (redisClient && redisClient.status === 'ready') {
+        try {
+          if (scannedCount >= 1000 && maxSeenId) {
+            await redisClient.set(cursorKey, maxSeenId, 'EX', 86400);
+          } else {
+            await redisClient.del(cursorKey);
+          }
+        } catch {
+          // non-fatal cursor update
+        }
+      }
+
       if (outdatedByParent.size > 0) {
+        const parentIds = Array.from(outdatedByParent.keys());
+        const parentUsers = await User.find({ _id: { $in: parentIds } })
+          .select('languageCode timezone timeZone')
+          .lean();
+        const parentUserMap = new Map<string, any>(
+          parentUsers.map((u: any) => [String(u._id), u])
+        );
 
         for (const [parentUserId, pOutdatedList] of outdatedByParent.entries()) {
           const dueOutdated = pOutdatedList.filter((dev) => {
@@ -579,7 +617,7 @@ const processSubscriptionJobs = async () => {
           });
 
           if (dueOutdated.length > 0) {
-            const parentUser = await User.findById(parentUserId).select('languageCode timezone timeZone').lean();
+            const parentUser = parentUserMap.get(parentUserId);
             const lang = parentUser?.languageCode || 'en';
             const parentTopic = `parent_${parentUserId}`;
             const versionName = options.childAppVersionName || `v${targetVersion}`;
@@ -653,9 +691,11 @@ const processSubscriptionJobs = async () => {
 export const initSubscriptionQueue = async () => {
   if (!config.redisUri) {
     console.warn('[SUBSCRIPTION-QUEUE-WARN] REDIS_URI not configured. Running in-memory interval fallback (60s).');
-    setInterval(async () => {
-      await processSubscriptionJobs().catch((e) => console.error('[SUBSCRIPTION-CRON-FALLBACK-ERR]', e?.message));
-    }, 60000);
+    if (!fallbackInterval) {
+      fallbackInterval = setInterval(async () => {
+        await processSubscriptionJobs().catch((e) => console.error('[SUBSCRIPTION-CRON-FALLBACK-ERR]', e?.message));
+      }, 60000);
+    }
     return;
   }
 
@@ -695,5 +735,20 @@ export const initSubscriptionQueue = async () => {
     console.log(`[SUBSCRIPTION-QUEUE] Job Scheduler initialized. Interval: ${scanMs}ms`);
   } catch (err: any) {
     console.warn('[SUBSCRIPTION-QUEUE-ERROR] Failed to initialize subscription queue:', err.message);
+  }
+};
+
+export const closeSubscriptionQueue = async (): Promise<void> => {
+  if (fallbackInterval) {
+    clearInterval(fallbackInterval);
+    fallbackInterval = null;
+  }
+  if (subscriptionWorker) {
+    await subscriptionWorker.close().catch(() => {});
+    subscriptionWorker = null;
+  }
+  if (subscriptionQueue) {
+    await subscriptionQueue.close().catch(() => {});
+    subscriptionQueue = null;
   }
 };

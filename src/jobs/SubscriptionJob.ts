@@ -22,7 +22,7 @@ export class SubscriptionJob {
    * Run Subscription Expiry, Queued Plan Activation & Grace State Machine (Paginating 10M safe scan)
    */
   static async processSubscriptionLifecycle(): Promise<void> {
-    await cacheService.withDistributedLock('subscription_lifecycle', 55_000, async () => {
+    await cacheService.withDistributedLock('subscription_lifecycle', 180_000, async () => {
     const now = new Date();
     try {
       const getGraceMs = (sub: any) => {
@@ -102,7 +102,7 @@ export class SubscriptionJob {
       const postGraceSubs = await Subscription.find({
         $or: [
           { status: 'grace', graceEndsAt: { $lte: now } },
-          { status: 'expired', $or: [{ addonStorageBytes: { $gt: 0 } }, { addonLiveMinutesPool: { $gt: 0 } }] },
+          { status: 'expired', $or: [{ addonStorageBytes: { $gt: 0 } }, { addonLiveMinutesPool: { $gt: 0 } }, { addonLiveSecondsPool: { $gt: 0 } }] },
         ],
       }).limit(500);
 

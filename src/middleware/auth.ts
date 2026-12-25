@@ -16,11 +16,25 @@ export interface AuthRequest extends Request {
 
 export const authenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction) => {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  let token: string | undefined;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.split(' ')[1];
+  } else if (typeof req.headers.cookie === 'string') {
+    const cookieMatch = req.headers.cookie
+      .split(';')
+      .map((c) => c.trim())
+      .find((c) => c.startsWith('parent_auth_session='));
+    if (cookieMatch) {
+      try {
+        token = decodeURIComponent(cookieMatch.slice('parent_auth_session='.length));
+      } catch {
+        token = undefined;
+      }
+    }
+  }
+  if (!token) {
     return res.status(401).json({ success: false, message: 'Authorization token missing or invalid' });
   }
-
-  const token = authHeader.split(' ')[1];
   try {
     const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as {
       userId?: string;
@@ -30,7 +44,7 @@ export const authenticateJwt = async (req: AuthRequest, res: Response, next: Nex
       email?: string;
       firebaseUid?: string;
     };
-    if (decoded.kind === 'device' || !decoded.userId || !decoded.sessionId) {
+    if (decoded.kind === 'device' || decoded.kind === 'refresh' || !decoded.userId || !decoded.sessionId) {
       return res.status(401).json({ success: false, message: 'Invalid parent authentication token' });
     }
     req.user = { ...decoded, userId: decoded.userId };
@@ -175,7 +189,8 @@ export const authenticateDevice = async (req: DeviceAuthRequest, res: Response, 
     }
 
     const checkTargetId = async (candidate: unknown): Promise<boolean> => {
-      if (!candidate || typeof candidate !== 'string') return true;
+      if (candidate === undefined || candidate === null || candidate === '') return true;
+      if (typeof candidate !== 'string') return false;
       const trimmed = candidate.trim();
       if (!trimmed || trimmed === req.deviceId) return true;
       if (mongoose.isValidObjectId(trimmed)) {
@@ -236,16 +251,52 @@ export const authenticateDevice = async (req: DeviceAuthRequest, res: Response, 
   }
 };
 
-export const optionalAuthenticateJwt = (req: AuthRequest, res: Response, next: NextFunction) => {
+export const optionalAuthenticateJwt = async (req: AuthRequest, res: Response, next: NextFunction) => {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
     try {
-      const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as { userId?: string; kind?: string; phoneNumber?: string };
-      if (decoded.kind !== 'device' && decoded.userId) {
-        req.user = { userId: decoded.userId, phoneNumber: decoded.phoneNumber };
+      const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as {
+        userId?: string;
+        sessionId?: string;
+        kind?: string;
+        phoneNumber?: string;
+      };
+      if (decoded.kind !== 'device' && decoded.kind !== 'refresh' && decoded.userId) {
+        let isValidSession = true;
+        if (decoded.sessionId) {
+          let activeSessionId: string | null = null;
+          try {
+            activeSessionId = await cacheService.get<string>(`user_session_${decoded.userId}`);
+          } catch (_) {}
+
+          if (activeSessionId === null) {
+            try {
+              const dbUser: any = await User.findById(decoded.userId).select('currentSessionId').lean();
+              if (!dbUser || !dbUser.currentSessionId) {
+                isValidSession = false;
+              } else {
+                activeSessionId = String(dbUser.currentSessionId);
+                await cacheService.set(`user_session_${decoded.userId}`, activeSessionId, 86400);
+              }
+            } catch (_) {
+              isValidSession = false;
+            }
+          }
+
+          if (activeSessionId && activeSessionId !== decoded.sessionId) {
+            isValidSession = false;
+          }
+        }
+        if (isValidSession) {
+          req.user = { userId: decoded.userId, sessionId: decoded.sessionId, phoneNumber: decoded.phoneNumber };
+        } else {
+          req.user = undefined;
+        }
       }
-    } catch (_: any) {}
+    } catch (_: any) {
+      req.user = undefined;
+    }
   }
   next();
 };

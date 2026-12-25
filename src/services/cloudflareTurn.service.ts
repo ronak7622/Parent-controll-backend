@@ -22,18 +22,26 @@ export async function getCloudflareTurnIceServers(): Promise<IceServer[]> {
   if (cached && cached.expiresAt > now) return cached.servers;
 
   try {
-    const ttl = 86400; // 24h
-    const resp = await fetch(
-      `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ ttl }),
-      }
-    );
+    const ttl = 86400; // 24h credential validity
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    let resp: Response;
+    try {
+      resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl }),
+          signal: controller.signal,
+        }
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
     if (!resp.ok) {
       console.warn('[CloudflareTURN] generate failed:', resp.status, await resp.text());
       return cached?.servers || [];
@@ -43,7 +51,7 @@ export async function getCloudflareTurnIceServers(): Promise<IceServer[]> {
     const servers: IceServer[] = ice
       ? [{ urls: ice.urls, username: ice.username, credential: ice.credential }]
       : [];
-    cached = { servers, expiresAt: now + (ttl - 3600) * 1000 }; // cache until 1h before expiry
+    cached = { servers, expiresAt: now + 3600 * 1000 }; // cache for 1h
     console.log('[CloudflareTURN] credentials generated, urls:', JSON.stringify(ice?.urls));
     return servers;
   } catch (err: any) {

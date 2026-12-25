@@ -113,7 +113,11 @@ export const uploadDirectBuffer = async (
     if (config.env === 'production') {
       throw new Error('[R2-CONFIG-ERROR] Cloudflare R2 credentials are missing in production. Local disk fallback is disabled.');
     }
-    const targetPath = path.join(__dirname, '../../public/uploads', cleanKey);
+    const uploadsRoot = path.resolve(__dirname, '../../public/uploads');
+    const targetPath = path.resolve(uploadsRoot, cleanKey);
+    if (!targetPath.startsWith(uploadsRoot + path.sep)) {
+      throw new Error('Invalid upload key path');
+    }
     const targetDir = path.dirname(targetPath);
     if (!fs.existsSync(targetDir)) {
       fs.mkdirSync(targetDir, { recursive: true });
@@ -130,6 +134,68 @@ export const uploadDirectBuffer = async (
   });
   await sendPutWithRetry(command);
   return cleanKey;
+};
+
+/**
+ * Stream a readable file stream directly to R2 without buffering the full payload in Node.js heap.
+ */
+export const uploadDirectStream = async (
+  stream: fs.ReadStream,
+  contentLength: number,
+  key: string,
+  mimeType: string = 'application/octet-stream',
+  tmpFilePath?: string
+): Promise<string> => {
+  const cleanKey = key.replace(/^\/+/, '');
+  if (isDummyKey()) {
+    if (config.env === 'production') {
+      throw new Error('[R2-CONFIG-ERROR] Cloudflare R2 credentials are missing in production. Local disk fallback is disabled.');
+    }
+    const uploadsRoot = path.resolve(__dirname, '../../public/uploads');
+    const targetPath = path.resolve(uploadsRoot, cleanKey);
+    if (!targetPath.startsWith(uploadsRoot + path.sep)) {
+      throw new Error('Invalid upload key path');
+    }
+    const targetDir = path.dirname(targetPath);
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
+    await new Promise<void>((resolve, reject) => {
+      const ws = fs.createWriteStream(targetPath);
+      stream.pipe(ws);
+      ws.on('finish', resolve);
+      ws.on('error', reject);
+      stream.on('error', reject);
+    });
+    return cleanKey;
+  }
+
+  const delaysMs = tmpFilePath ? [300, 1000] : [];
+  let lastError: any;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    const bodyStream = attempt === 0 ? stream : fs.createReadStream(tmpFilePath!);
+    try {
+      const command = new PutObjectCommand({
+        Bucket: config.r2.bucketName,
+        Key: cleanKey,
+        Body: bodyStream,
+        ContentLength: contentLength,
+        ContentType: mimeType,
+      });
+      await s3Client.send(command);
+      recordR2Success();
+      return cleanKey;
+    } catch (err: any) {
+      lastError = err;
+      bodyStream.destroy();
+      if (attempt < delaysMs.length) {
+        await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
+      }
+    }
+  }
+  const msg = `R2 stream upload failed after retries: ${lastError?.message || 'Unknown error'}`;
+  recordR2Failure('PutObjectStream', msg);
+  throw new R2UploadError(msg);
 };
 
 /**
@@ -190,7 +256,7 @@ export const generatePresignedGetUrl = async (
   if (!objectKey || typeof objectKey !== 'string') return '';
   const trimmed = objectKey.trim();
   if (trimmed.startsWith('/uploads/') || trimmed.startsWith('http://localhost') || trimmed.startsWith('http://127.0.0.1')) {
-    return trimmed;
+    return config.env === 'production' && trimmed.startsWith('/uploads/') ? '' : trimmed;
   }
 
   // Extract clean object key from any existing full domain URL
@@ -215,7 +281,10 @@ export const generatePresignedGetUrl = async (
     });
     return await getSignedUrl(s3Client, command, { expiresIn: expiresInSeconds });
   } catch (error: any) {
-    console.warn('[PRESIGNED-GET-ERROR] Failed to sign GET URL, fallback to raw key:', error.message);
+    console.warn('[PRESIGNED-GET-ERROR] Failed to sign GET URL:', error.message);
+    if (config.env === 'production') {
+      return '';
+    }
     if (config.cdnPublicDomain && !config.cdnPublicDomain.startsWith('http://your_')) {
       return `${config.cdnPublicDomain}/${cleanKey}`;
     }

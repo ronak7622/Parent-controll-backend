@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
@@ -11,10 +12,24 @@ import { getISTDateString } from './parent.controller';
 import { getDayBounds, resolveTzOffsetMinutes } from '../utils/date.utils';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { DeletedRecording } from '../models/DeletedRecording';
-import { deleteMediaFromR2, bulkDeleteMediaFromR2, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, uploadDirectBuffer, isR2Configured } from '../services/r2.service';
+import { deleteMediaFromR2, bulkDeleteMediaFromR2, generatePresignedPutUrl, generatePresignedGetUrl, headObjectSizeR2, uploadDirectStream, isR2Configured } from '../services/r2.service';
 import { config } from '../config/env';
 import { findWithCursorOrPage, buildCursorPaginationMeta } from '../dal/db.dal';
-import { checkQuotaBlocked } from './ingest.controller';
+import { checkQuotaBlocked, extractNormalizedR2Key } from './ingest.controller';
+
+const isOwnedRecordingObject = (urlOrKey: string, deviceId: string): boolean => {
+  const key = extractNormalizedR2Key(urlOrKey);
+  if (!key || !deviceId) return false;
+  const escapedId = deviceId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const typedRecordingRegex = new RegExp(`^recordings/[a-z0-9_-]+/${escapedId}/`);
+  return (
+    key.startsWith(`recordings/${deviceId}/`) ||
+    key.startsWith(`recordings/thumbs/${deviceId}/`) ||
+    typedRecordingRegex.test(key) ||
+    key.startsWith(`media/${deviceId}/`) ||
+    key.startsWith(`screenshots/${deviceId}/`)
+  );
+};
 
 // Format duration helper
 const formatDuration = (seconds: number): string => {
@@ -359,6 +374,11 @@ export const getActiveRecordingStatus = async (req: Request, res: Response) => {
         endedAt: { $gte: new Date(Date.now() - 30 * 1000) },
       }).sort({ endedAt: -1 });
 
+      const signedRecentMediaUrl =
+        recentCompleted?.mediaUrl && recentCompleted.mediaUrl.trim().length > 0
+          ? await generatePresignedGetUrl(recentCompleted.mediaUrl, 900)
+          : recentCompleted?.mediaUrl;
+
       return res.json({
         success: true,
         hasActiveRecording: false,
@@ -367,7 +387,7 @@ export const getActiveRecordingStatus = async (req: Request, res: Response) => {
               sessionId: recentCompleted.sessionId,
               recordingType: recentCompleted.recordingType,
               durationSeconds: recentCompleted.durationSeconds,
-              mediaUrl: recentCompleted.mediaUrl,
+              mediaUrl: signedRecentMediaUrl,
               completedAt: recentCompleted.endedAt,
             }
           : null,
@@ -557,6 +577,9 @@ export const deleteRecordings = async (req: Request, res: Response) => {
     }
 
     if (recordingId) {
+      if (!mongoose.isValidObjectId(String(recordingId))) {
+        return res.status(400).json({ success: false, message: 'Invalid recordingId' });
+      }
       const { count, freedBytes } = await purge({ _id: recordingId, deviceId });
       return res.json({ success: true, count, freedBytes, bytesFreed: freedBytes, message: 'Recording deleted successfully' });
     }
@@ -589,6 +612,8 @@ export const deleteRecordings = async (req: Request, res: Response) => {
   }
 };
 
+const ALLOWED_RECORDING_EXTENSIONS = new Set(['aac', 'mp4', 'm4a', 'webm', 'ogg', 'mp3', 'wav', 'webp', 'jpg', 'jpeg', 'png']);
+
 /**
  * POST /api/ingest/recording/presigned-url
  * Child app requests pre-signed direct upload storage endpoint
@@ -606,14 +631,27 @@ export const getRecordingPresignedUrl = async (req: Request, res: Response) => {
       });
     }
 
+    const safeExt = String(extension || 'aac').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!ALLOWED_RECORDING_EXTENSIONS.has(safeExt)) {
+      return res.status(400).json({ success: false, message: 'Unsupported recording file extension' });
+    }
+    const safeType = String(recordingType || 'audio').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'audio';
+
     const rawId = sessionId || idempotencyKey || '';
     const safeId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
     const fileId = safeId || uuidv4();
-    const key = `recordings/${recordingType}/${deviceId}/${fileId}.${extension}`;
+    const key = `recordings/${safeType}/${deviceId}/${fileId}.${safeExt}`;
     const contentType =
-      extension === 'mp4' ? 'video/mp4'
-      : extension === 'aac' ? 'audio/aac'
-      : extension === 'm4a' ? 'audio/mp4'
+      safeExt === 'mp4' ? 'video/mp4'
+      : safeExt === 'aac' ? 'audio/aac'
+      : safeExt === 'm4a' ? 'audio/mp4'
+      : safeExt === 'webm' ? 'video/webm'
+      : safeExt === 'ogg' ? 'audio/ogg'
+      : safeExt === 'mp3' ? 'audio/mpeg'
+      : safeExt === 'wav' ? 'audio/wav'
+      : safeExt === 'webp' ? 'image/webp'
+      : safeExt === 'jpg' || safeExt === 'jpeg' ? 'image/jpeg'
+      : safeExt === 'png' ? 'image/png'
       : 'application/octet-stream';
 
     // Direct-to-R2 presigned PUT (zero-egress, 10M-scalable). generatePresignedPutUrl
@@ -656,12 +694,14 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
     }
 
     const cleanKey = key.replace(/^\/+/, '').replace(/\\/g, '/');
+    const safeDevRegex = new RegExp(`^recordings/[a-z0-9_-]+/${authDeviceId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`);
     if (
       cleanKey.includes('..') ||
       cleanKey.includes('\0') ||
       !(
         cleanKey.startsWith(`recordings/${authDeviceId}/`) ||
         cleanKey.startsWith(`recordings/thumbs/${authDeviceId}/`) ||
+        safeDevRegex.test(cleanKey) ||
         cleanKey.startsWith(`media/${authDeviceId}/`) ||
         cleanKey.startsWith(`screenshots/${authDeviceId}/`) ||
         cleanKey.startsWith(`${authDeviceId}/`)
@@ -669,56 +709,104 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
     ) {
       return res.status(403).json({ success: false, message: 'Invalid or unauthorized upload key' });
     }
+    const uploadExt = path.extname(cleanKey).toLowerCase().replace(/^\./, '');
+    if (!ALLOWED_RECORDING_EXTENSIONS.has(uploadExt)) {
+      return res.status(400).json({ success: false, message: 'Unsupported recording file extension' });
+    }
+    if (await checkQuotaBlocked(authDeviceId)) {
+      return res.status(403).json({
+        success: false,
+        uploadBlocked: true,
+        message: 'Storage quota exceeded or subscription not active. Recording upload blocked.',
+      });
+    }
     if (isR2Configured()) {
       const maxUploadBytes = 50 * 1024 * 1024; // 50 MB safety cap
-      const chunks: Buffer[] = [];
+      const tmpFilePath = path.join(os.tmpdir(), `cp_rec_${uuidv4()}.tmp`);
+      const writeStream = fs.createWriteStream(tmpFilePath);
       let totalBytes = 0;
       let abortedForSize = false;
+      let cleanedUp = false;
+      const cleanupTmp = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        fs.unlink(tmpFilePath, () => {});
+      };
+      const onIncompleteAbort = () => {
+        if (res.writableEnded) return;
+        abortedForSize = true;
+        writeStream.destroy();
+        cleanupTmp();
+      };
+      req.once('aborted', onIncompleteAbort);
+      res.once('close', onIncompleteAbort);
+
       req.on('data', (chunk: Buffer) => {
         if (abortedForSize) return;
         totalBytes += chunk.length;
         if (totalBytes > maxUploadBytes) {
           abortedForSize = true;
+          writeStream.destroy();
+          cleanupTmp();
           if (!res.headersSent) {
             res.status(413).json({ success: false, message: 'Upload exceeds 50MB size limit' });
           }
           req.destroy();
           return;
         }
-        chunks.push(chunk);
-      });
-      req.on('end', async () => {
-        if (abortedForSize) return;
-        try {
-          const buffer = Buffer.concat(chunks);
-          const ext = path.extname(cleanKey).toLowerCase();
-          const mimeType =
-            ext === '.mp4' ? 'video/mp4'
-            : ext === '.aac' ? 'audio/aac'
-            : ext === '.m4a' ? 'audio/mp4'
-            : ext === '.webp' ? 'image/webp'
-            : 'application/octet-stream';
-          await uploadDirectBuffer(buffer, cleanKey, mimeType);
-          const publicBase = config.cdnPublicDomain
-            ? config.cdnPublicDomain.replace(/\/+$/, '')
-            : `https://${config.r2.bucketName}.${config.r2.accountId}.r2.cloudflarestorage.com`;
-          const cdnUrl = `${publicBase}/${cleanKey}`;
-          console.log(`[RECORDING-DIRECT-UPLOAD-R2-SUCCESS] Uploaded ${buffer.length} bytes to R2 key=${cleanKey}`);
-          return res.json({
-            success: true,
-            message: 'File uploaded successfully to R2',
-            key: cleanKey,
-            url: cdnUrl,
-            cdnUrl,
-          });
-        } catch (err: any) {
-          console.error('[RECORDING-DIRECT-UPLOAD-R2-ERROR]', err);
-          return res.status(500).json({ success: false, message: err?.message || 'R2 upload failed' });
+        if (!writeStream.write(chunk)) {
+          req.pause();
+          writeStream.once('drain', () => req.resume());
         }
       });
+      req.on('end', () => {
+        if (abortedForSize) return;
+        writeStream.end(async () => {
+          try {
+            const ext = path.extname(cleanKey).toLowerCase();
+            const mimeType =
+              ext === '.mp4' ? 'video/mp4'
+              : ext === '.aac' ? 'audio/aac'
+              : ext === '.m4a' ? 'audio/mp4'
+              : ext === '.webp' ? 'image/webp'
+              : ext === '.webm' ? 'video/webm'
+              : ext === '.ogg' ? 'audio/ogg'
+              : ext === '.mp3' ? 'audio/mpeg'
+              : ext === '.wav' ? 'audio/wav'
+              : 'application/octet-stream';
+            const readStream = fs.createReadStream(tmpFilePath);
+            await uploadDirectStream(readStream, totalBytes, cleanKey, mimeType, tmpFilePath);
+            const publicBase = config.cdnPublicDomain
+              ? config.cdnPublicDomain.replace(/\/+$/, '')
+              : `https://${config.r2.bucketName}.${config.r2.accountId}.r2.cloudflarestorage.com`;
+            const cdnUrl = `${publicBase}/${cleanKey}`;
+            console.log(`[RECORDING-DIRECT-UPLOAD-R2-SUCCESS] Streamed ${totalBytes} bytes to R2 key=${cleanKey}`);
+            if (!res.headersSent) {
+              return res.json({
+                success: true,
+                message: 'File uploaded successfully to R2',
+                key: cleanKey,
+                url: cdnUrl,
+                cdnUrl,
+              });
+            }
+          } catch (err: any) {
+            console.error('[RECORDING-DIRECT-UPLOAD-R2-ERROR]', err);
+            if (!res.headersSent) {
+              return res.status(500).json({ success: false, message: err?.message || 'R2 upload failed' });
+            }
+          } finally {
+            cleanupTmp();
+          }
+        });
+      });
       req.on('error', (err) => {
+        writeStream.destroy();
+        cleanupTmp();
         console.error('[RECORDING-DIRECT-UPLOAD-STREAM-ERROR]', err);
-        return res.status(500).json({ success: false, message: err.message });
+        if (!res.headersSent) {
+          return res.status(500).json({ success: false, message: err.message });
+        }
       });
       return;
     }
@@ -744,6 +832,14 @@ export const uploadRecordingDirect = async (req: Request, res: Response) => {
     const writeStream = fs.createWriteStream(targetPath);
     let localBytes = 0;
     let localAborted = false;
+    const onLocalIncompleteAbort = () => {
+      if (res.writableEnded) return;
+      localAborted = true;
+      writeStream.destroy();
+      fs.unlink(targetPath, () => {});
+    };
+    req.once('aborted', onLocalIncompleteAbort);
+    res.once('close', onLocalIncompleteAbort);
     req.on('data', (chunk: Buffer) => {
       if (localAborted) return;
       localBytes += chunk.length;
@@ -800,11 +896,22 @@ export const completeRecording = async (req: Request, res: Response) => {
       triggerSource = 'schedule',
     } = req.body;
 
-    if (!deviceId || !sessionId) {
+    const effectiveDeviceId = (req as any).deviceId || deviceId;
+    if (!effectiveDeviceId || !sessionId) {
       return res.status(400).json({ success: false, message: 'Missing required completion parameters' });
     }
+    if ((req as any).deviceId && deviceId && String((req as any).deviceId) !== String(deviceId)) {
+      return res.status(403).json({ success: false, message: 'Device mismatch for recording completion' });
+    }
 
-    if (await checkQuotaBlocked(deviceId)) {
+    if (mediaUrl && mediaUrl.trim().length > 0 && !isOwnedRecordingObject(mediaUrl, effectiveDeviceId)) {
+      return res.status(403).json({ success: false, message: 'Invalid mediaUrl for this device' });
+    }
+    if (thumbnailUrl && thumbnailUrl.trim().length > 0 && !isOwnedRecordingObject(thumbnailUrl, effectiveDeviceId)) {
+      return res.status(403).json({ success: false, message: 'Invalid thumbnailUrl for this device' });
+    }
+
+    if (await checkQuotaBlocked(effectiveDeviceId)) {
       return res.status(403).json({
         success: false,
         uploadBlocked: true,
@@ -838,18 +945,24 @@ export const completeRecording = async (req: Request, res: Response) => {
 
     // Tombstone guard: if the parent already deleted this recording, a late /
     // retried child completion must NOT resurrect it (was reappearing with current time).
-    const tombstoned = await DeletedRecording.exists({ sessionId });
+    const tombstoned = await DeletedRecording.exists({ sessionId, deviceId: effectiveDeviceId });
     if (tombstoned) {
       console.log(`[RECORDING-COMPLETE] Ignored resurrect attempt for deleted session ${sessionId}`);
       return res.json({ success: true, deleted: true, message: 'Recording was deleted by parent; ignored.' });
     }
 
-    // Upsert recording document with idempotency on sessionId
+    // Cross-tenant session guard: prevent overwriting another device's recording sessionId
+    const existingOtherDevice = await Recording.findOne({ sessionId }).select('deviceId').lean();
+    if (existingOtherDevice && String(existingOtherDevice.deviceId) !== String(effectiveDeviceId)) {
+      return res.status(403).json({ success: false, message: 'Recording session belongs to another device' });
+    }
+
+    // Upsert recording document with idempotency on sessionId scoped to deviceId
     const recording = await Recording.findOneAndUpdate(
-      { sessionId },
+      { sessionId, deviceId: effectiveDeviceId },
       {
         $set: {
-          deviceId,
+          deviceId: effectiveDeviceId,
           recordingType: recordingType || 'audio',
           triggerSource: triggerSource || 'schedule',
           status: finalStatus,
@@ -867,20 +980,20 @@ export const completeRecording = async (req: Request, res: Response) => {
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
-    console.log(`[RECORDING-COMPLETE] Recording (${recording.recordingType}) status=${finalStatus} for device ${deviceId}: ${mediaUrl}`);
+    console.log(`[RECORDING-COMPLETE] Recording (${recording.recordingType}) status=${finalStatus} for device ${effectiveDeviceId}: ${mediaUrl}`);
 
     if (isCompleted && numSize > 0) {
-      const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
+      const parentUserId = await StorageAccountingService.resolveParentUserId(effectiveDeviceId);
       if (parentUserId) {
         const cat = (recording.recordingType === 'video' || recording.recordingType === 'screen') ? 'video' : 'audio';
-        StorageAccountingService.updateStorage(parentUserId, deviceId, cat, numSize).catch(() => {});
+        StorageAccountingService.updateStorage(parentUserId, effectiveDeviceId, cat, numSize).catch(() => {});
       }
     }
 
     // Emit real-time socket signal to parent room so parent live views update immediately
     try {
-      getSignalingIo()?.to(deviceId).emit('recording-completed', {
-        deviceId,
+      getSignalingIo()?.to(effectiveDeviceId).emit('recording-completed', {
+        deviceId: effectiveDeviceId,
         sessionId: recording.sessionId,
         recordingType: recording.recordingType,
         status: finalStatus,
@@ -892,7 +1005,7 @@ export const completeRecording = async (req: Request, res: Response) => {
 
     // Trigger server-side Firebase push notification to Parent only when completed with > 0s duration
     if (finalStatus === 'completed' && (recording.durationSeconds || 0) > 0) {
-      const device = await Device.findOne({ deviceId });
+      const device = await Device.findOne({ deviceId: effectiveDeviceId });
       if (device && device.parentUserId) {
         const typeLabel =
           recording.recordingType === 'audio'

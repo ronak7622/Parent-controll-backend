@@ -20,7 +20,7 @@ import { AppBlockRule } from '../models/AppBlockRule';
 import { Contact } from '../models/Contact';
 import { ScheduleConfig } from '../models/ScheduleConfig';
 import { DeletedRecording } from '../models/DeletedRecording';
-import { ConfigService } from '../services/ConfigService';
+import { ConfigService, SERVER_ONLY_CONFIG_KEYS } from '../services/ConfigService';
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { StorageDeleteService } from '../services/StorageDeleteService';
 import { LiveUsageService } from '../services/LiveUsageService';
@@ -34,6 +34,10 @@ import { activateQueuedPlanTransition, resolvePlanLocalizedFields, sendPlanPurch
 import { PLAN_NAMES_I18N, ADDON_NAMES_I18N, localizeFeatureItem } from '../config/plansI18n';
 import { SUPPORTED_LANG_CODES, normalizeLangCode } from '../utils/lang';
 import { config } from '../config/env';
+import jwt from 'jsonwebtoken';
+
+let plansSeedInitialized = false;
+let plansSeedPromise: Promise<void> | null = null;
 
 /**
  * Permanently records a parent user, phone number, and/or device ID into TrialLedger
@@ -90,14 +94,39 @@ export const getOptionsConfig = async (req: Request, res: Response) => {
     const lang = normalizeLangCode(rawLang);
     const platformRaw = (req.query.platform || req.headers['x-platform'] || '').toString().toLowerCase().trim();
     const resolvedPlatform: 'app' | 'web' = platformRaw === 'web' ? 'web' : 'app';
-    const options = await ConfigService.getLocalizedOptions(lang, resolvedPlatform);
-    try {
-      const turn = await getCloudflareTurnIceServers();
-      if (turn.length > 0) {
-        const stun = (options.iceServers || []).filter((s: any) => String(s.urls).startsWith('stun:'));
-        options.iceServers = [...stun, ...turn];
+    const rawOptions = await ConfigService.getLocalizedOptions(lang, resolvedPlatform);
+    const options: Record<string, any> = { ...rawOptions };
+    for (const key of SERVER_ONLY_CONFIG_KEYS) {
+      delete options[key];
+    }
+    // Security: Only attach paid Cloudflare TURN relay credentials for authenticated parent/device requests.
+    // Unauthenticated callers still receive all public config options and STUN servers.
+    let isAuthorizedForTurn = Boolean((req as any).user?.userId || (req as any).deviceId);
+    if (!isAuthorizedForTurn) {
+      const authHeader = String(req.headers.authorization || '');
+      if (authHeader.startsWith('Bearer ')) {
+        const token = authHeader.slice(7).trim();
+        try {
+          const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as any;
+          if (decoded?.userId || (decoded?.kind === 'device' && decoded?.deviceId)) {
+            isAuthorizedForTurn = true;
+          }
+        } catch {
+          isAuthorizedForTurn = false;
+        }
       }
-    } catch (_) {}
+    }
+    if (isAuthorizedForTurn) {
+      try {
+        const turn = await getCloudflareTurnIceServers();
+        if (turn.length > 0) {
+          const stun = (options.iceServers || []).filter((s: any) => String(s.urls).startsWith('stun:'));
+          options.iceServers = [...stun, ...turn];
+        }
+      } catch (_) {}
+    } else if (Array.isArray(options.iceServers)) {
+      options.iceServers = options.iceServers.filter((s: any) => String(s.urls || '').startsWith('stun:'));
+    }
     return res.json({ success: true, options });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err?.message });
@@ -119,16 +148,17 @@ export const getPlans = async (req: Request, res: Response) => {
     const isApp = platformQuery === 'app' || platformQuery === 'android' || platformQuery === 'ios';
     const resolvedPlatform: 'web' | 'app' = isApp ? 'app' : 'web';
 
-    // Lazy migration check: ensure docs have webPriceByRegion & appPriceByRegion
-    const unmigratedPlan = await Plan.findOne({ webPriceByRegion: { $exists: false } }).lean();
-    if (unmigratedPlan) {
-      await runPricingMigration().catch((e) => console.warn('[PricingMigration] Lazy migration error:', e));
-    }
-
-    // Seed default plans if DB empty or trial plan needs field update
-    const trialPlanExists = await Plan.findOne({ planId: 'plan_1_day_trial' });
-    if (!trialPlanExists || trialPlanExists.planDurationValueInMinute === undefined) {
-      const LANGS = SUPPORTED_LANG_CODES;
+    // Single-flight migration & default plan/addon seeding check (runs at most once per process)
+    if (!plansSeedInitialized) {
+      if (!plansSeedPromise) {
+        plansSeedPromise = (async () => {
+          const unmigratedPlan = await Plan.findOne({ webPriceByRegion: { $exists: false } }).lean();
+          if (unmigratedPlan) {
+            await runPricingMigration().catch((e) => console.warn('[PricingMigration] Lazy migration error:', e));
+          }
+          const trialPlanExists = await Plan.findOne({ planId: 'plan_1_day_trial' }).lean();
+          if (!trialPlanExists || (trialPlanExists as any).planDurationValueInMinute === undefined) {
+            const LANGS = SUPPORTED_LANG_CODES;
       const makeFeatures = (deviceText: string, storageText: string) => [
         'No ads',
         deviceText,
@@ -357,16 +387,27 @@ export const getPlans = async (req: Request, res: Response) => {
         },
       ]);
     }
+          plansSeedInitialized = true;
+        })().finally(() => {
+          plansSeedPromise = null;
+        });
+      }
+      await plansSeedPromise;
+    }
 
     const plans = await Plan.find({ isActive: true }).sort({ sortOrder: 1 }).lean();
     const addons = await AddonPlan.find({ isActive: true }).lean();
 
-    const rawDeviceId = req.headers['x-device-id'] || req.headers['device-id'] || req.headers['x-device-uuid'] || req.query.deviceId || req.body?.deviceId || '';
+    // Only trust verified authenticated identity (req.user); never unauthenticated query/body
+    const authUser = (req as any).user;
+    const rawDeviceId = authUser
+      ? (authUser.deviceId || req.headers['x-device-id'] || req.headers['device-id'] || req.headers['x-device-uuid'] || '')
+      : '';
     const deviceId = (typeof rawDeviceId === 'string' ? rawDeviceId : Array.isArray(rawDeviceId) ? rawDeviceId[0] : '').trim();
 
-    let phone = String((req as any).user?.phoneNumber || (req as any).user?.phone || req.query.phoneNumber || req.body?.phoneNumber || '').trim();
-    let email = String((req as any).user?.email || req.query.email || req.body?.email || '').trim().toLowerCase();
-    const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id || (req.query.parentUserId as string);
+    let phone = String(authUser?.phoneNumber || authUser?.phone || '').trim();
+    let email = String(authUser?.email || '').trim().toLowerCase();
+    const parentUserId = authUser?.userId || authUser?.id || authUser?._id;
 
     if ((!phone || !email) && parentUserId && mongoose.isValidObjectId(parentUserId)) {
       const u = await User.findById(parentUserId).lean();
@@ -393,13 +434,11 @@ export const getPlans = async (req: Request, res: Response) => {
       });
       if (existingLedger) {
         trialUsed = true;
-        // Permanently link current identifiers in TrialLedger
-        recordTrialOrPlanUsage(parentUserId, phone, deviceId, email).catch(() => {});
       }
     }
 
     // If not found in ledger yet, but parent already has or had a subscription or order,
-    // mark trial as used and backfill into TrialLedger immediately:
+    // mark trial as used (read-only: never write to TrialLedger from GET /api/plans):
     if (!trialUsed) {
       const parentUserIdsToCheck: string[] = [];
       if (parentUserId) parentUserIdsToCheck.push(parentUserId);
@@ -417,7 +456,6 @@ export const getPlans = async (req: Request, res: Response) => {
         ]);
         if (existingSub || existingOrder) {
           trialUsed = true;
-          recordTrialOrPlanUsage(parentUserId, phone, deviceId, email).catch(() => {});
         }
       }
     }
@@ -781,9 +819,10 @@ export const activateTrial = async (req: Request, res: Response) => {
       });
     }
 
-    const phoneInput = req.body.phoneNumber || (req as any).user?.phoneNumber || user?.phoneNumber || '';
+    // Use only verified authenticated DB identity for TrialLedger (never trust req.body email/phoneNumber)
+    const phoneInput = user?.phoneNumber || (req as any).user?.phoneNumber || '';
     const phoneNumber = (phoneInput || '').trim();
-    const emailInput = req.body.email || (req as any).user?.email || user?.email || '';
+    const emailInput = user?.email || (req as any).user?.email || '';
     const email = (emailInput || '').trim().toLowerCase();
     const normEmail = email ? normalizeEmail(email) : '';
     const rawDevId = req.headers['x-device-id'] || req.headers['device-id'] || req.headers['x-device-uuid'] || req.body?.deviceId || '';
@@ -2498,7 +2537,7 @@ export const deleteAccount = async (req: Request, res: Response) => {
     const parentUserId = (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id;
     if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-    console.warn(`[DELETE-ACCOUNT] Starting permanent data & account wipe for parent: ${parentUserId}`);
+    console.warn(`[DELETE-ACCOUNT] Starting permanent data & account wipe for parent hash=${hashId(parentUserId)}`);
 
     // Resolve user record to get phone number, email, firebaseUid, and Mongo ObjectId
     const user = await User.findById(parentUserId) || ((req as any).user?.phoneNumber ? await User.findOne({ phoneNumber: (req as any).user.phoneNumber }) : null);
@@ -2562,7 +2601,7 @@ export const deleteAccount = async (req: Request, res: Response) => {
     });
 
     const deviceIds = Array.from(new Set(devices.map((d) => d.deviceId).filter(Boolean)));
-    console.log(`[DELETE-ACCOUNT] Found ${devices.length} devices (${deviceIds.join(', ')}) for parent ${parentUserId}`);
+    console.log(`[DELETE-ACCOUNT] Found ${devices.length} devices for parent hash=${hashId(parentUserId)}`);
 
     // 2. Erase each device data and signal child
     for (const dev of devices) {
@@ -2594,7 +2633,7 @@ export const deleteAccount = async (req: Request, res: Response) => {
           ]);
         } catch (_) {}
       } catch (err: any) {
-        console.error(`[DELETE-ACCOUNT-DEVICE-ERROR] ${dev.deviceId}: ${err?.message}`);
+        console.error(`[DELETE-ACCOUNT-DEVICE-ERROR] hash=${hashId(dev.deviceId)}: ${err?.message}`);
       }
     }
 
@@ -2727,7 +2766,12 @@ export const deleteAccount = async (req: Request, res: Response) => {
         ],
       }),
       ...allParentUserIdsToWipe.flatMap((uid) => [
-        cacheService.set(`user_session_${uid}`, 'revoked', 365 * 86400).catch(() => {}),
+        cacheService
+          .set(`user_session_${uid}`, 'revoked', 365 * 86400)
+          .then((ok) => {
+            if (!ok) return cacheService.del(`user_session_${uid}`);
+          })
+          .catch(() => cacheService.del(`user_session_${uid}`).catch(() => {})),
         cacheService.del(`user_exists_${uid}`).catch(() => {}),
         StorageAccountingService.invalidateCache(uid).catch(() => {}),
       ]),
@@ -2741,7 +2785,7 @@ export const deleteAccount = async (req: Request, res: Response) => {
       ],
     });
 
-    console.warn(`[DELETE-ACCOUNT] Permanently wiped all account, device, storage, purchase and user data for: ${parentUserId}`);
+    console.warn(`[DELETE-ACCOUNT] Permanently wiped all account, device, storage, purchase and user data for parent hash=${hashId(parentUserId)}`);
 
     return res.json({
       success: true,
@@ -2804,7 +2848,13 @@ export const updateAutoDeleteConfig = async (req: Request, res: Response) => {
     const { deviceId, isEnabled, minutesOption, daysOption, categoriesSelected, deviceIdsSelected, selectedDeviceIds } = req.body;
     const configOpts = await ConfigService.getMergedOptions();
     const defaultMins = configOpts?.defaultAutoDeleteMinutes || 10080;
-    const mins = minutesOption || (daysOption ? daysOption * 1440 : defaultMins);
+    const rawMins = minutesOption !== undefined && minutesOption !== null && minutesOption !== ''
+      ? Number(minutesOption)
+      : (daysOption !== undefined && daysOption !== null && daysOption !== '' ? Number(daysOption) * 1440 : Number(defaultMins));
+    if (!Number.isFinite(rawMins) || rawMins <= 0 || rawMins > 5256000) {
+      return res.status(400).json({ success: false, message: 'Invalid auto-delete duration. Must be a positive number of minutes (max 10 years).' });
+    }
+    const mins = Math.round(rawMins);
     const targetDeviceIds = deviceIdsSelected || selectedDeviceIds;
 
     let user = await User.findById(parentUserId);

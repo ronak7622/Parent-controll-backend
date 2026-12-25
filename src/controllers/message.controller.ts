@@ -81,6 +81,8 @@ export const ingestMessages = async (req: Request, res: Response) => {
       }
     }
     const seenInBatch = new Set<string>();
+    const MAX_BATCH_DECODED_IMAGE_BYTES = 10 * 1024 * 1024;
+    let totalDecodedImageBytes = 0;
 
     const ops: any[] = [];
     for (const m of validMessages) {
@@ -107,7 +109,8 @@ export const ingestMessages = async (req: Request, res: Response) => {
         try {
           const cleanB64 = m.imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
           const buf = Buffer.from(cleanB64, 'base64');
-          if (buf.length > 0 && buf.length <= 10 * 1024 * 1024) {
+          if (buf.length > 0 && buf.length <= MAX_BATCH_DECODED_IMAGE_BYTES && totalDecodedImageBytes + buf.length <= MAX_BATCH_DECODED_IMAGE_BYTES) {
+            totalDecodedImageBytes += buf.length;
             const msgHash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
             imageKey = await uploadDirectBuffer(buf, `messages/${deviceId}/${msgHash}.jpg`, 'image/jpeg');
             imageSizeBytes = buf.length;
@@ -121,7 +124,8 @@ export const ingestMessages = async (req: Request, res: Response) => {
         try {
           const cleanB64 = m.contactPhotoBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
           const buf = Buffer.from(cleanB64, 'base64');
-          if (buf.length > 0 && buf.length <= 10 * 1024 * 1024) {
+          if (buf.length > 0 && buf.length <= MAX_BATCH_DECODED_IMAGE_BYTES && totalDecodedImageBytes + buf.length <= MAX_BATCH_DECODED_IMAGE_BYTES) {
+            totalDecodedImageBytes += buf.length;
             const photoHash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
             contactPhotoKey = await uploadDirectBuffer(buf, `contact-photos/${deviceId}/${photoHash}.jpg`, 'image/jpeg');
             contactPhotoSizeBytes = buf.length;

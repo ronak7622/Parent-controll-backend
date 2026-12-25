@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { mediaRateLimiter, ingestRateLimiter, pairingAttemptRateLimiter, failedOrderRateLimiter } from '../middleware/rateLimiter';
+import { cacheService } from '../services/cache.service';
+import { mediaRateLimiter, ingestRateLimiter, pairingAttemptRateLimiter, pairingFallbackRateLimiter, failedOrderRateLimiter, geocodeRateLimiter } from '../middleware/rateLimiter';
 import { getPublicReviews, createReview, getPublicFaqs } from '../controllers/public.controller';
 import {
   getPublicBlogs,
@@ -13,10 +14,12 @@ import {
 import {
   authenticateFirebase,
   authRateLimiter,
+  authFallbackRateLimiter,
   updateUserLanguage,
   updateUserTimezone,
   updateParentFcmToken,
   logout,
+  refreshSession,
   validateEmailAddress,
 } from '../controllers/auth.controller';
 import {
@@ -213,12 +216,6 @@ import { DrivingTrip } from '../models/DrivingTrip';
 import { LocationLog } from '../models/LocationLog';
 import { KeyboardLog } from '../models/KeyboardLog';
 import { getRemoteConfig, getPermissionCatalog } from '../controllers/config.controller';
-import {
-  getStorageStatus,
-  purchasePlan,
-  purchaseStorageAddon,
-  updateAutoDeleteSettings,
-} from '../controllers/storage.controller';
 import recordingRoutes from './recording.routes';
 
 const router = Router();
@@ -228,6 +225,42 @@ router.use('/', recordingRoutes);
 router.get('/config/remote', getRemoteConfig);
 router.get('/config/options', getOptionsConfig);
 router.get('/config/permission-catalog', getPermissionCatalog);
+
+// Cached Reverse Geocoding Proxy (prevents direct client calls to public Nominatim at scale)
+router.get('/geocode/reverse', authenticateJwt, geocodeRateLimiter, async (req: any, res: any) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon ?? req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      return res.status(400).json({ success: false, message: 'Valid lat and lon are required' });
+    }
+    const cellLat = lat.toFixed(4);
+    const cellLon = lon.toFixed(4);
+    const cacheKey = `geocode:rev:${cellLat}:${cellLon}`;
+    const cached = await cacheService.get<any>(cacheKey);
+    if (cached) {
+      return res.json({ success: true, cached: true, data: cached });
+    }
+    const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(cellLat)}&lon=${encodeURIComponent(cellLon)}&zoom=18&addressdetails=1`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const upstream = await fetch(url, {
+      headers: {
+        'User-Agent': 'ChildProtectBackend/1.0 (+https://childprotect.info)',
+        'Accept-Language': 'en',
+      },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+    if (!upstream.ok) {
+      return res.status(upstream.status).json({ success: false, message: 'Geocoding upstream error' });
+    }
+    const data = await upstream.json();
+    await cacheService.set(cacheKey, data, 7 * 24 * 3600).catch(() => {});
+    return res.json({ success: true, cached: false, data });
+  } catch (err: any) {
+    return res.status(502).json({ success: false, message: err?.message || 'Reverse geocode failed' });
+  }
+});
 
 // Public Reviews, Multi-language FAQs & Blogs
 router.get('/reviews', optionalAuthenticateJwt, getPublicReviews);
@@ -251,7 +284,7 @@ router.post('/payment/razorpay/fail', authenticateJwt, failRazorpayPayment);
 router.post('/payment/razorpay/check-pending', authenticateJwt, checkPendingRazorpayOrders);
 router.post('/payment/razorpay/webhook', handleRazorpayWebhook);
 router.post('/payment/google/verify', authenticateJwt, verifyGooglePayment);
-router.post('/payment/google/pending', authenticateJwt, recordGooglePendingPurchase);
+router.post('/payment/google/pending', authenticateJwt, failedOrderRateLimiter, recordGooglePendingPurchase);
 router.post('/payment/google/failed', authenticateJwt, failedOrderRateLimiter, recordGoogleFailedPurchase);
 router.post('/payment/google/webhook', handleGooglePlayWebhook);
 
@@ -280,8 +313,9 @@ router.post('/parent/auto-delete-settings', authenticateJwt, updateAutoDeleteCon
 // ===================================
 // 1. Auth Routes (Parent App & Web - Unified Firebase Gateway)
 // ===================================
-router.post('/auth/firebase', authRateLimiter, authenticateFirebase);
-router.post('/auth/validate-email', authRateLimiter, validateEmailAddress);
+router.post('/auth/firebase', authFallbackRateLimiter, authRateLimiter, authenticateFirebase);
+router.post('/auth/validate-email', authFallbackRateLimiter, authRateLimiter, validateEmailAddress);
+router.post('/auth/refresh', authFallbackRateLimiter, authRateLimiter, refreshSession);
 router.post('/auth/logout', authenticateJwt, logout);
 router.post('/user/language', authenticateJwt, updateUserLanguage);
 router.put('/user/language', authenticateJwt, updateUserLanguage);
@@ -294,11 +328,11 @@ router.put('/user/fcm-token', authenticateJwt, updateParentFcmToken);
 // 2. Device Pairing & Management Routes
 // ===================================
 router.post('/device/pair-code', authenticateJwt, generatePairingCode);
-router.get('/device/pair-status/:code', optionalAuthenticateJwt, pairingAttemptRateLimiter, checkPairingStatus);
-router.post('/parent/pair-device', authenticateJwt, pairingAttemptRateLimiter, pairDeviceWithCode);
-router.post('/device/pair', pairingAttemptRateLimiter, pairChildDevice);
-router.post('/device/complete-setup', pairingAttemptRateLimiter, completeChildSetup);
-router.get('/device/setup-status/:code', optionalAuthenticateJwt, pairingAttemptRateLimiter, checkSetupStatus);
+router.get('/device/pair-status/:code', optionalAuthenticateJwt, pairingFallbackRateLimiter, pairingAttemptRateLimiter, checkPairingStatus);
+router.post('/parent/pair-device', authenticateJwt, pairingFallbackRateLimiter, pairingAttemptRateLimiter, pairDeviceWithCode);
+router.post('/device/pair', pairingFallbackRateLimiter, pairingAttemptRateLimiter, pairChildDevice);
+router.post('/device/complete-setup', pairingFallbackRateLimiter, pairingAttemptRateLimiter, completeChildSetup);
+router.get('/device/setup-status/:code', optionalAuthenticateJwt, pairingFallbackRateLimiter, pairingAttemptRateLimiter, checkSetupStatus);
 router.get('/parent/devices', authenticateJwt, getParentDevices);
 router.get('/device/list', authenticateJwt, getParentDevices);
 router.get('/parent/device/:deviceId', authenticateJwt, verifyDeviceOwnership, getDeviceDetails);
@@ -314,16 +348,16 @@ router.post('/parent/device/:deviceId/request-screenshot', authenticateJwt, veri
 router.post('/device/:deviceId/request-screenshot', authenticateJwt, verifyDeviceOwnership, sendRemoteCommand);
 router.put('/parent/device/:deviceId/protection', authenticateJwt, verifyDeviceOwnership, updateDeviceProtection);
 router.post('/parent/device/:deviceId/protection', authenticateJwt, verifyDeviceOwnership, updateDeviceProtection);
-router.post('/device/verify-secret-code', pairingAttemptRateLimiter, authenticateDevice, verifyChildSecretCode);
-router.post('/parent/device/:deviceId/disconnect', authenticateJwt, verifyDeviceOwnership, disconnectDevice);
+router.post('/device/verify-secret-code', pairingFallbackRateLimiter, pairingAttemptRateLimiter, authenticateDevice, verifyChildSecretCode);
+router.post('/parent/device/:deviceId/disconnect', pairingFallbackRateLimiter, pairingAttemptRateLimiter, authenticateJwt, verifyDeviceOwnership, disconnectDevice);
 router.post('/parent/device/:deviceId/clear-all-data', authenticateJwt, verifyDeviceOwnership, clearAllDeviceData);
 router.delete('/parent/device/:deviceId/clear-all-data', authenticateJwt, verifyDeviceOwnership, clearAllDeviceData);
 router.get('/parent/device/:deviceId/text-storage-breakdown', authenticateJwt, verifyDeviceOwnership, getTextStorageBreakdown);
 router.post('/parent/device/:deviceId/clear-text-category', authenticateJwt, verifyDeviceOwnership, clearTextCategoryData);
 router.post('/device/:deviceId/report-removed', authenticateDevice, reportAppRemoved);
 router.post('/device/report-removed', authenticateDevice, reportAppRemoved);
-router.post('/device/unpair', authenticateDevice, disconnectDevice);
-router.delete('/device/:deviceId', authenticateJwt, verifyDeviceOwnership, disconnectDevice);
+router.post('/device/unpair', pairingFallbackRateLimiter, pairingAttemptRateLimiter, authenticateDevice, disconnectDevice);
+router.delete('/device/:deviceId', pairingFallbackRateLimiter, pairingAttemptRateLimiter, authenticateJwt, verifyDeviceOwnership, disconnectDevice);
 router.get('/parent/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, getScheduleConfig);
 router.post('/parent/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, updateScheduleConfig);
 router.put('/parent/device/:deviceId/schedule-config', authenticateJwt, verifyDeviceOwnership, updateScheduleConfig);

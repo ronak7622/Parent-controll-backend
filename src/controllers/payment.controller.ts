@@ -191,7 +191,7 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
         });
       }
 
-      const receipt = `rcpt_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const receipt = `rcpt_${Date.now()}_${crypto.randomBytes(3).toString('hex').slice(0, 4)}`;
       const normRegion = region === 'IN_INR' ? 'IN_INR' : 'OTHER_USD';
       const priceSource = (addon as any).webPriceByRegion || (addon as any).priceByRegion || {};
       const basePrice = normRegion === 'IN_INR' ? (priceSource.IN_INR ?? 99) : (priceSource.OTHER_USD ?? priceSource.HIGH_USD ?? 3.99);
@@ -321,7 +321,7 @@ export const createRazorpayPayment = async (req: Request, res: Response) => {
     const effectivePlanPrice = price;
 
     const totalCombinedPrice = Math.round((effectivePlanPrice + storagePrice + livePrice) * 100) / 100;
-    const receipt = `rcpt_plan_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const receipt = `rcpt_plan_${Date.now()}_${crypto.randomBytes(3).toString('hex').slice(0, 4)}`;
     const { amount, currency: rzpCurrency } = getAmountInSmallestUnit(totalCombinedPrice, region);
 
     // Create a one-time Razorpay Order (MANUAL renewal / one-time purchase with bundled addons)
@@ -1161,6 +1161,7 @@ async function fulfillGooglePlayPlanPurchase(params: {
           latestSubscription = addonRes.subscription;
         } catch (aErr: any) {
           console.error('[GooglePlay Combo] Bundled addon applyEntitlement failed:', aErr?.stack || aErr?.message);
+          throw aErr;
         }
       }
     }
@@ -1465,7 +1466,7 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
     if (!parentUserId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
     const { productId, purchaseToken, type, region, currencyCode } = req.body;
-    if (!productId || !purchaseToken) {
+    if (typeof productId !== 'string' || !productId.trim() || typeof purchaseToken !== 'string' || !purchaseToken.trim()) {
       return res.status(400).json({ success: false, message: 'productId and purchaseToken are required' });
     }
 
@@ -1482,6 +1483,18 @@ export const recordGooglePendingPurchase = async (req: Request, res: Response) =
         });
       }
       return res.json({ success: true, order: existing, alreadyRecorded: true });
+    }
+
+    // Verify purchaseToken with Google Play before reserving it on an Order
+    if (isGooglePlayConfigured()) {
+      const verification = await verifyProductPurchase(productId, purchaseToken, { skipAcknowledge: true });
+      if (verification.purchaseState !== 0 && verification.purchaseState !== 2) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_PURCHASE_TOKEN',
+          message: 'Unable to verify pending Google Play purchase token.',
+        });
+      }
     }
 
     const mapped = mapGoogleProductIdToInternal(productId);
@@ -1662,7 +1675,7 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
 
     const now = new Date();
     const cleanReason = typeof errorReason === 'string' ? errorReason.trim().slice(0, 200) : 'Google Play payment declined';
-    const mainFailedTxnId = `txn_gplay_failed_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const mainFailedTxnId = `txn_gplay_failed_${Date.now()}_${crypto.randomBytes(3).toString('hex').slice(0, 5)}`;
 
     const order = await Order.create({
       parentUserId,
@@ -1830,12 +1843,24 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
       notification = JSON.parse(decodedStr);
     } catch (parseErr) {
       console.error('[GooglePlay Webhook] Failed to decode Pub/Sub data base64:', parseErr);
+      if (webhookDocId) {
+        await WebhookEvent.updateOne(
+          { _id: webhookDocId },
+          { $set: { status: 'failed', lastError: 'Payload parse error' } }
+        ).catch(() => {});
+      }
       return res.status(200).json({ success: false, message: 'Payload parse error' });
     }
 
     // 4. Handle test notifications (sent by Play Console when setting up Pub/Sub)
     if (notification.testNotification) {
       console.log('[GooglePlay Webhook] Received Play Console testNotification');
+      if (webhookDocId) {
+        await WebhookEvent.updateOne(
+          { _id: webhookDocId },
+          { $set: { status: 'processed', processedAt: new Date() } }
+        ).catch(() => {});
+      }
       return res.status(200).json({ success: true, test: true });
     }
 
@@ -1937,7 +1962,7 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
           });
 
           if (!existingOrder) {
-            const verification = await verifyProductPurchase(sku, purchaseToken);
+            const verification = await verifyProductPurchase(sku, purchaseToken, { skipAcknowledge: true });
             if (verification.valid && verification.consumptionState !== 1) {
               const pendingOrder =
                 (await Order.findOne({

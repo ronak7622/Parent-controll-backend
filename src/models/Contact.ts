@@ -59,7 +59,6 @@ const ContactSchema = new Schema<IContact>(
   { timestamps: true }
 );
 
-ContactSchema.index({ deviceId: 1, name: 1 });
 ContactSchema.index({ deviceId: 1, phoneNumber: 1 });
 ContactSchema.index({ deviceId: 1, isBlocked: 1 });
 

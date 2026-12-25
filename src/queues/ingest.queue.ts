@@ -14,14 +14,15 @@ import { KeyboardLog } from '../models/KeyboardLog';
 import { WifiLog } from '../models/wifi-log.model';
 import { InternetLog } from '../models/internet-log.model';
 import { encryptText, encryptDeterministic } from '../utils/crypto.utils';
+import { buildBullMqConnectionOptions } from './bullmqConnection';
 
 let ingestQueue: Queue | null = null;
 let ingestWorker: Worker | null = null;
 
-const connection = {
-  url: config.redisUri,
-  maxRetriesPerRequest: null,
-};
+const connection = buildBullMqConnectionOptions();
+
+const isAlreadyEncrypted = (val: unknown): boolean =>
+  typeof val === 'string' && (val.startsWith('enc:v1:') || val.startsWith('enc:det:'));
 
 const processJobPayload = async (jobType: string, payload: any) => {
   if (!payload || !Array.isArray(payload.docs) || payload.docs.length === 0) {
@@ -34,7 +35,10 @@ const processJobPayload = async (jobType: string, payload: any) => {
       case 'browser_history': {
         const ops = docs.map((d: any) => ({
           updateOne: {
-            filter: { deviceId: d.deviceId, timestamp: d.timestamp, url: d.url },
+            // Never filter on randomized AES-256-GCM `url`; use sessionId or deterministic `domain`.
+            filter: d.sessionId
+              ? { deviceId: d.deviceId, sessionId: d.sessionId }
+              : { deviceId: d.deviceId, timestamp: d.timestamp, domain: d.domain },
             update: { $set: d },
             upsert: true,
           },
@@ -43,13 +47,21 @@ const processJobPayload = async (jobType: string, payload: any) => {
         break;
       }
       case 'youtube_history': {
-        const ops = docs.map((d: any) => ({
-          updateOne: {
-            filter: { deviceId: d.deviceId, timestamp: d.timestamp, title: d.title },
-            update: { $set: d },
-            upsert: true,
-          },
-        }));
+        const ops = docs.map((d: any) => {
+          const hasRandomizedTitle = typeof d.title === 'string' && d.title.startsWith('enc:v1:');
+          const filter = hasRandomizedTitle
+            ? (d.videoId
+                ? { deviceId: d.deviceId, timestamp: d.timestamp, videoId: d.videoId }
+                : { deviceId: d.deviceId, timestamp: d.timestamp })
+            : { deviceId: d.deviceId, timestamp: d.timestamp, title: d.title };
+          return {
+            updateOne: {
+              filter,
+              update: { $set: d },
+              upsert: true,
+            },
+          };
+        });
         await YouTubeHistory.bulkWrite(ops, { ordered: false });
         break;
       }
@@ -91,14 +103,13 @@ const processJobPayload = async (jobType: string, payload: any) => {
       case 'notifications': {
         const ops = docs.map((d: any) => ({
           updateOne: {
+            // Aligned with ChildNotification index & inline ingest (never filter on randomized encrypted title/body).
             filter: {
               deviceId: d.deviceId,
               packageName: d.packageName,
               timestamp: d.timestamp,
-              title: d.title,
-              body: d.body,
             },
-            update: { $set: d },
+            update: { $setOnInsert: d },
             upsert: true,
           },
         }));
@@ -146,13 +157,13 @@ const processJobPayload = async (jobType: string, payload: any) => {
       case 'wifi_logs': {
         const ops = docs.map((d: any) => {
           const enc = { ...d };
-          if (enc.ssid) enc.ssid = encryptDeterministic(enc.ssid, enc.deviceId);
-          if (enc.bssid) enc.bssid = encryptDeterministic(enc.bssid, enc.deviceId);
-          if (enc.ipAddress) enc.ipAddress = encryptText(enc.ipAddress, enc.deviceId);
-          if (enc.locationName) enc.locationName = encryptText(enc.locationName, enc.deviceId);
-          if (enc.locationAddress) enc.locationAddress = encryptText(enc.locationAddress, enc.deviceId);
-          if (enc.latitude != null) enc.latitude = encryptText(String(enc.latitude), enc.deviceId);
-          if (enc.longitude != null) enc.longitude = encryptText(String(enc.longitude), enc.deviceId);
+          if (enc.ssid && !isAlreadyEncrypted(enc.ssid)) enc.ssid = encryptDeterministic(enc.ssid, enc.deviceId);
+          if (enc.bssid && !isAlreadyEncrypted(enc.bssid)) enc.bssid = encryptDeterministic(enc.bssid, enc.deviceId);
+          if (enc.ipAddress && !isAlreadyEncrypted(enc.ipAddress)) enc.ipAddress = encryptText(enc.ipAddress, enc.deviceId);
+          if (enc.locationName && !isAlreadyEncrypted(enc.locationName)) enc.locationName = encryptText(enc.locationName, enc.deviceId);
+          if (enc.locationAddress && !isAlreadyEncrypted(enc.locationAddress)) enc.locationAddress = encryptText(enc.locationAddress, enc.deviceId);
+          if (enc.latitude != null && !isAlreadyEncrypted(enc.latitude)) enc.latitude = encryptText(String(enc.latitude), enc.deviceId);
+          if (enc.longitude != null && !isAlreadyEncrypted(enc.longitude)) enc.longitude = encryptText(String(enc.longitude), enc.deviceId);
           return {
             updateOne: {
               filter: { deviceId: enc.deviceId, timestamp: enc.timestamp, ssid: enc.ssid },
@@ -167,9 +178,9 @@ const processJobPayload = async (jobType: string, payload: any) => {
       case 'internet_logs': {
         const ops = docs.map((d: any) => {
           const enc = { ...d };
-          if (enc.locationAddress) enc.locationAddress = encryptText(enc.locationAddress, enc.deviceId);
-          if (enc.latitude != null) enc.latitude = encryptText(String(enc.latitude), enc.deviceId);
-          if (enc.longitude != null) enc.longitude = encryptText(String(enc.longitude), enc.deviceId);
+          if (enc.locationAddress && !isAlreadyEncrypted(enc.locationAddress)) enc.locationAddress = encryptText(enc.locationAddress, enc.deviceId);
+          if (enc.latitude != null && !isAlreadyEncrypted(enc.latitude)) enc.latitude = encryptText(String(enc.latitude), enc.deviceId);
+          if (enc.longitude != null && !isAlreadyEncrypted(enc.longitude)) enc.longitude = encryptText(String(enc.longitude), enc.deviceId);
           return {
             updateOne: {
               filter: { deviceId: enc.deviceId, timestamp: enc.timestamp, sessionId: enc.sessionId || enc.timestamp },
@@ -259,10 +270,25 @@ export const enqueueIngestJob = async (jobType: string, payload: any): Promise<b
   }
 
   try {
-    await ingestQueue.add(jobType, { jobType, payload }, { removeOnComplete: true, attempts: 3 });
+    await ingestQueue.add(
+      jobType,
+      { jobType, payload },
+      { removeOnComplete: true, removeOnFail: 1000, attempts: 3 }
+    );
     return true;
   } catch (err: any) {
     console.warn('[BULLMQ-ENQUEUE-WARN] Enqueue failed, falling back to inline:', err.message);
     return false;
+  }
+};
+
+export const closeIngestQueue = async (): Promise<void> => {
+  if (ingestWorker) {
+    await ingestWorker.close().catch(() => {});
+    ingestWorker = null;
+  }
+  if (ingestQueue) {
+    await ingestQueue.close().catch(() => {});
+    ingestQueue = null;
   }
 };

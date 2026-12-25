@@ -360,7 +360,7 @@ export function isDeviceFresh(
 export function enrichDeviceWithOnlineStatus<T extends Record<string, any>>(
   dev: T,
   thresholdSeconds: number = 150
-): T & {
+): Omit<T, 'fcmToken'> & {
   isOnline: boolean;
   appRemoved: boolean;
   lastSeen?: any;
@@ -418,14 +418,11 @@ export function enrichDeviceWithOnlineStatus<T extends Record<string, any>>(
     secCode = (rawPairing && String(rawPairing).trim().length > 0) ? String(rawPairing).trim() : '';
   }
 
-  // Self-heal database: if secretCode was empty or had legacy scrypt hash, store deterministic encrypted PIN
-  if (secCode.length > 0 && dev._id && (!dev.secretCode || dev.secretCode.startsWith('scrypt:'))) {
-    const encSecret = encryptDeterministic(secCode, dev.deviceId);
-    Device.updateOne({ _id: dev._id }, { $set: { secretCode: encSecret } }).catch(() => {});
-  }
+  // Do NOT downgrade legacy one-way scrypt hashes back into reversible encrypted ciphertext.
+  const { fcmToken: _omittedFcmToken, ...safeDev } = dev;
 
   return {
-    ...dev,
+    ...safeDev,
     pairingCode: rawPairing,
     browserBlacklist: Array.isArray(dev.browserBlacklist) ? dev.browserBlacklist.map((b: string) => decryptDeterministic(b, dev.deviceId) || b) : dev.browserBlacklist,
     browserWhitelist: Array.isArray(dev.browserWhitelist) ? dev.browserWhitelist.map((w: string) => decryptDeterministic(w, dev.deviceId) || w) : dev.browserWhitelist,

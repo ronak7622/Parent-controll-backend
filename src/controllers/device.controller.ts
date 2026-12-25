@@ -1,5 +1,5 @@
 import { hashId } from '../utils/privacy';
-import { hashSecret, verifySecret, encryptText, decryptText, encryptDeterministic, decryptDeterministic } from '../utils/crypto.utils';
+import { hashSecret, verifySecret, verifySecretAsync, encryptText, decryptText, encryptDeterministic, decryptDeterministic } from '../utils/crypto.utils';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Response } from 'express';
@@ -53,6 +53,67 @@ const resolveEventTime = (localTime?: string, deviceTz?: string): string => {
   }
 };
 
+// Per-code pairing brute-force protection (works across IP rotation via Redis, with in-memory fallback)
+const PAIRING_CODE_MAX_FAILS = 10;
+const PAIRING_CODE_FAIL_WINDOW_SEC = 15 * 60;
+const localPairingFailMap = new Map<string, { count: number; resetAt: number }>();
+const LOCAL_PAIRING_FAIL_MAX_ENTRIES = 10_000;
+
+const incrementFailCounter = async (key: string, windowSec: number): Promise<number> => {
+  try {
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+      const count = await redis.incr(key);
+      if (count === 1) {
+        await redis.expire(key, windowSec);
+      }
+      return count;
+    }
+  } catch {}
+  const now = Date.now();
+  const entry = localPairingFailMap.get(key);
+  if (!entry || now >= entry.resetAt) {
+    if (localPairingFailMap.size >= LOCAL_PAIRING_FAIL_MAX_ENTRIES) {
+      for (const [k, v] of localPairingFailMap.entries()) {
+        if (now >= v.resetAt) localPairingFailMap.delete(k);
+        if (localPairingFailMap.size < LOCAL_PAIRING_FAIL_MAX_ENTRIES) break;
+      }
+      if (localPairingFailMap.size >= LOCAL_PAIRING_FAIL_MAX_ENTRIES) {
+        const oldestKey = localPairingFailMap.keys().next().value;
+        if (oldestKey !== undefined) localPairingFailMap.delete(oldestKey);
+      }
+    }
+    localPairingFailMap.set(key, { count: 1, resetAt: now + windowSec * 1000 });
+    return 1;
+  }
+  entry.count += 1;
+  return entry.count;
+};
+
+const getFailCounter = async (key: string): Promise<number> => {
+  try {
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+      const val = await redis.get(key);
+      return val ? Number(val) || 0 : 0;
+    }
+  } catch {}
+  const entry = localPairingFailMap.get(key);
+  if (!entry || Date.now() >= entry.resetAt) return 0;
+  return entry.count;
+};
+
+const isPairingLookupLocked = async (code: string): Promise<boolean> => {
+  const codeHash = crypto.createHash('sha256').update(code.trim()).digest('hex').slice(0, 16);
+  const codeFails = await getFailCounter(`pairing:code:fails:${codeHash}`);
+  return codeFails >= PAIRING_CODE_MAX_FAILS;
+};
+
+const recordPairingLookupFailure = async (code: string): Promise<void> => {
+  const codeHash = crypto.createHash('sha256').update(code.trim()).digest('hex').slice(0, 16);
+  await incrementFailCounter(`pairing:code:fails:${codeHash}`, PAIRING_CODE_FAIL_WINDOW_SEC);
+};
+
 /**
  * Generate/Register 6-digit Pairing Code for Child device
  */
@@ -82,7 +143,7 @@ export const generatePairingCode = async (req: any, res: Response) => {
         {
           pairingCode: encCode,
           pairingCodeExpiresAt,
-          isPaired: false,
+          reconnectSetupPending: true,
           ...(deviceName && deviceName !== 'Child Device' ? { deviceName } : {}),
           ...(deviceModel ? { deviceModel } : {}),
           ...(deviceBrand ? { deviceBrand } : {}),
@@ -124,7 +185,7 @@ export const generatePairingCode = async (req: any, res: Response) => {
           deviceId: { $regex: /^session_/ },
         });
       }
-      const targetDeviceId = `session_${code}`;
+      const targetDeviceId = `session_${crypto.randomUUID()}`;
       await Device.findOneAndUpdate(
         {
           pairingCode: { $in: [code, encCode] },
@@ -174,6 +235,14 @@ export const checkPairingStatus = async (req: any, res: Response) => {
       return res.status(400).json({ success: false, message: 'Invalid pairing code' });
     }
     const isAuthenticatedParent = Boolean(req.user?.userId);
+    if (!isAuthenticatedParent && (await isPairingLookupLocked(code))) {
+      return res.status(429).json({
+        success: false,
+        isPaired: false,
+        isSetupComplete: false,
+        message: 'Too many invalid pairing lookup attempts. Please wait and try again.',
+      });
+    }
     const encCode = encryptDeterministic(code, 'system_pairing');
     const devices = await Device.find({
       $or: [
@@ -210,8 +279,16 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         ? Boolean(gp.SECURE_OUR_APP)
         : (typeof gp.secureOurChildApp !== 'undefined' ? Boolean(gp.secureOurChildApp) : (targetDevice.secureOurChildApp ?? true));
 
-      // Security hardening: never issue a deviceToken on unauthenticated GET /device/pair-status/:code.
+      // Security hardening: never issue a deviceToken or disclose device metadata on unauthenticated GET /device/pair-status/:code.
       // Device tokens are issued only via authenticated POST /device/pair and POST /device/setup-complete.
+      if (!isAuthenticatedParent) {
+        return res.json({
+          success: true,
+          isPaired: true,
+          isSetupComplete: !!targetDevice.isSetupComplete,
+        });
+      }
+
       return res.json({
         success: true,
         isPaired: true,
@@ -225,6 +302,10 @@ export const checkPairingStatus = async (req: any, res: Response) => {
         parentUid: targetDevice.parentUserId ? targetDevice.parentUserId.toString() : 'parent',
         grantedPermissions: gp,
       });
+    }
+
+    if (!isAuthenticatedParent) {
+      await recordPairingLookupFailure(code);
     }
 
     return res.json({
@@ -245,7 +326,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
     const { deviceId, code, secretCode, secureOurChildApp, isAppHidden, deviceName, appVersionCode, appVersionName, languageCode } = req.body;
     const targetId = deviceId || code;
 
-    if (!targetId) {
+    if (typeof targetId !== 'string' || !targetId.trim()) {
       return res.status(400).json({ success: false, message: 'deviceId is required' });
     }
 
@@ -274,14 +355,23 @@ export const completeChildSetup = async (req: any, res: Response) => {
       }
     }
     const isInitialOrReconnectPending = !initialDevice.isSetupComplete || Boolean(initialDevice.reconnectSetupPending);
+    const trimmedCode = typeof code === 'string' ? code.trim() : '';
+    if (!isAuthorizedSetupCaller && trimmedCode && await isPairingLookupLocked(trimmedCode)) {
+      return res.status(429).json({ success: false, message: 'Too many invalid pairing attempts. Please try again later.' });
+    }
     const hasMatchingCode = Boolean(
-      code &&
+      trimmedCode &&
+      initialDevice.isPaired === true &&
       initialDevice.pairingCode &&
-      (String(code).trim() === initialDevice.pairingCode ||
-        encryptDeterministic(String(code).trim(), 'system_pairing') === initialDevice.pairingCode) &&
-      (!initialDevice.pairingCodeExpiresAt || initialDevice.pairingCodeExpiresAt.getTime() >= Date.now())
+      (trimmedCode === initialDevice.pairingCode ||
+        encryptDeterministic(trimmedCode, 'system_pairing') === initialDevice.pairingCode) &&
+      initialDevice.pairingCodeExpiresAt &&
+      initialDevice.pairingCodeExpiresAt.getTime() >= Date.now()
     );
     if (!isAuthorizedSetupCaller && !(isInitialOrReconnectPending && hasMatchingCode)) {
+      if (trimmedCode) {
+        await recordPairingLookupFailure(trimmedCode);
+      }
       return res.status(401).json({ success: false, message: 'Device authorization required for setup completion' });
     }
 
@@ -293,7 +383,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
       isSetupComplete: true,
       reconnectSetupPending: false,
       isPaired: true,
-      pairingCodeExpiresAt: new Date(Date.now() + 60 * 1000),
+      pairingCodeExpiresAt: new Date(0),
       appRemoved: false,
       appRemovedAt: null,
       appRemovedNotifiedAt: null,
@@ -320,14 +410,14 @@ export const completeChildSetup = async (req: any, res: Response) => {
     if (typeof appVersionName !== 'undefined') updateFields.appVersionName = String(appVersionName).trim();
     if (languageCode) updateFields.languageCode = String(languageCode).trim().toLowerCase();
 
-    await Device.updateMany(
-      { $or: queryFilters },
+    await Device.updateOne(
+      { _id: initialDevice._id },
       { $set: updateFields }
     );
 
-    const updatedDevice = await Device.findOne({ deviceId: targetId }) || initialDevice;
+    const updatedDevice = await Device.findById(initialDevice._id) || initialDevice;
 
-    console.log(`[SETUP-COMPLETE] Permissions setup completed for device ${updatedDevice.deviceId}`);
+    console.log(`[SETUP-COMPLETE] Permissions setup completed for device ${hashId(updatedDevice.deviceId)}`);
 
     // Real-time broadcast to signaling server so parent app is notified immediately
     try {
@@ -354,7 +444,7 @@ export const completeChildSetup = async (req: any, res: Response) => {
     const deviceToken = jwt.sign(
       { deviceId: updatedDevice.deviceId, kind: 'device' },
       config.jwtSecret,
-      { expiresIn: '3650d' }
+      { expiresIn: (process.env.JWT_DEVICE_TTL || '365d').trim() as any }
     );
 
     const options = await ConfigService.getMergedOptions();
@@ -393,6 +483,14 @@ export const checkSetupStatus = async (req: any, res: Response) => {
       return res.status(400).json({ success: false, message: 'Invalid pairing code' });
     }
     const parentUserId = req.user?.userId;
+    if (!parentUserId && (await isPairingLookupLocked(code))) {
+      return res.status(429).json({
+        success: false,
+        isPaired: false,
+        isSetupComplete: false,
+        message: 'Too many invalid pairing lookup attempts. Please wait and try again.',
+      });
+    }
 
     const encCode = encryptDeterministic(code, 'system_pairing');
     const isObjId = mongoose.isValidObjectId(code);
@@ -411,15 +509,7 @@ export const checkSetupStatus = async (req: any, res: Response) => {
       const isComplete = devices.some(d => d.isSetupComplete === true && !d.reconnectSetupPending);
       const isPaired = devices.some(d => d.isPaired === true);
 
-      if (parentUserId) {
-        for (const dev of devices) {
-          if (!dev.parentUserId && dev.deviceId?.startsWith('session_')) {
-            dev.parentUserId = parentUserId as any;
-            await dev.save();
-          }
-        }
-      }
-
+      // Read-only endpoint: never mutate or claim device ownership inside GET /device/setup-status/:code.
       // Unauthenticated callers receive only minimal pairing/setup state to prevent metadata disclosure.
       if (!parentUserId) {
         return res.json({
@@ -453,6 +543,10 @@ export const checkSetupStatus = async (req: any, res: Response) => {
       });
     }
 
+    if (!parentUserId) {
+      await recordPairingLookupFailure(code);
+    }
+
     return res.json({
       success: false,
       isPaired: false,
@@ -476,6 +570,12 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'Pairing code is required' });
     }
     const normalizedCode = code.trim();
+    if (await isPairingLookupLocked(normalizedCode)) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many invalid pairing attempts. Please wait and try again.',
+      });
+    }
 
     const encCode = encryptDeterministic(normalizedCode, 'system_pairing');
     const device = await Device.findOne({
@@ -483,6 +583,7 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
     });
 
     if (!device) {
+      await recordPairingLookupFailure(normalizedCode);
       return res.status(400).json({ success: false, message: 'Invalid or expired pairing code.' });
     }
     if (device.pairingCodeExpiresAt && device.pairingCodeExpiresAt.getTime() < Date.now()) {
@@ -495,7 +596,14 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
     // Device Limit Enforcement Check
     if (parentUserId) {
       const { Subscription } = require('../models/Subscription');
-      const sub = await Subscription.findOne({ parentUserId, status: { $in: ['active', 'trial', 'grace'] } });
+      const now = new Date();
+      const sub = await Subscription.findOne({
+        parentUserId,
+        $or: [
+          { status: { $in: ['active', 'trial'] }, expireAt: { $gt: now } },
+          { status: 'grace', graceEndsAt: { $gt: now } },
+        ],
+      }).lean();
       const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
       const existingPairedCount = await Device.countDocuments({
         parentUserId,
@@ -529,15 +637,26 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
       updateFields.secretCode = encryptDeterministic(fallbackPin, device.deviceId);
     }
 
-    // Atomic claim prevents concurrent requests from claiming the same pairing code
+    // Atomic claim prevents concurrent requests from claiming the same or just-expired pairing code
     const claimedDevice = await Device.findOneAndUpdate(
       {
         _id: device._id,
         pairingCode: device.pairingCode,
-        $or: [
-          { isPaired: { $ne: true } },
-          { isSetupComplete: { $ne: true } },
-          { reconnectSetupPending: true },
+        $and: [
+          {
+            $or: [
+              { isPaired: { $ne: true } },
+              { isSetupComplete: { $ne: true } },
+              { reconnectSetupPending: true },
+            ],
+          },
+          {
+            $or: [
+              { pairingCodeExpiresAt: null },
+              { pairingCodeExpiresAt: { $exists: false } },
+              { pairingCodeExpiresAt: { $gt: new Date() } },
+            ],
+          },
         ],
       },
       { $set: updateFields },
@@ -550,7 +669,14 @@ export const pairDeviceWithCode = async (req: AuthRequest, res: Response) => {
     // Post-claim atomic device limit re-check to prevent concurrent pairings from exceeding plan quota
     if (parentUserId) {
       const { Subscription } = require('../models/Subscription');
-      const sub = await Subscription.findOne({ parentUserId, status: { $in: ['active', 'trial', 'grace'] } });
+      const now = new Date();
+      const sub = await Subscription.findOne({
+        parentUserId,
+        $or: [
+          { status: { $in: ['active', 'trial'] }, expireAt: { $gt: now } },
+          { status: 'grace', graceEndsAt: { $gt: now } },
+        ],
+      }).lean();
       const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
       const totalPairedAfterClaim = await Device.countDocuments({
         parentUserId,
@@ -626,7 +752,9 @@ export const pairChildDevice = async (req: any, res: Response) => {
         } catch {}
       }
     }
-    let targetParentUserId = parentUserId;
+    // Security: never trust client-supplied req.body.parentUserId on no-code path.
+    // Ownership transfers require a verified pairing code.
+    let targetParentUserId: any = null;
 
     const defaultDevName = `${deviceBrand || ''} ${deviceModel || ''}`.trim();
     const finalDevName = deviceName && deviceName !== 'Child Device' ? deviceName : (defaultDevName.length > 0 ? defaultDevName : 'Child Device');
@@ -654,6 +782,12 @@ export const pairChildDevice = async (req: any, res: Response) => {
         });
       }
     } else {
+      if (await isPairingLookupLocked(inputCode)) {
+        return res.status(429).json({
+          success: false,
+          message: 'Too many invalid pairing attempts. Please wait and try again.',
+        });
+      }
       const encInputCode = encryptDeterministic(inputCode, 'system_pairing');
       codeRecord = await Device.findOne({
         pairingCode: { $in: [inputCode, encInputCode] },
@@ -677,6 +811,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
           targetParentUserId = codeRecord.parentUserId;
         }
       } else {
+        await recordPairingLookupFailure(inputCode);
         // If child specified a code that does not exist in backend, return 400
         return res.status(400).json({ success: false, message: 'Invalid or expired pairing code. Please check the code and ensure parent is connected.' });
       }
@@ -684,12 +819,55 @@ export const pairChildDevice = async (req: any, res: Response) => {
 
     // Now look for existing device by REAL deviceId
     let device: any = await Device.findOne({ deviceId });
+    const isCodeReconnect = Boolean(codeRecord && device && codeRecord._id.toString() === device._id.toString());
+    const priorCodeRecordIsPaired = Boolean(codeRecord?.isPaired);
+
+    // Device Limit Enforcement Check BEFORE consuming/deleting temporary codeRecord session doc
+    if (targetParentUserId) {
+      const { Subscription } = require('../models/Subscription');
+      const now = new Date();
+      const sub = await Subscription.findOne({
+        parentUserId: targetParentUserId,
+        $or: [
+          { status: { $in: ['active', 'trial'] }, expireAt: { $gt: now } },
+          { status: 'grace', graceEndsAt: { $gt: now } },
+        ],
+      }).lean();
+      const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
+      const existingPairedCount = await Device.countDocuments({
+        parentUserId: targetParentUserId,
+        isPaired: true,
+        deviceId: { $ne: device ? device.deviceId : deviceId },
+      });
+      if (existingPairedCount >= deviceLimit) {
+        return res.status(403).json({
+          success: false,
+          message: `Device connection limit reached (${deviceLimit} device max for your current subscription plan). Please upgrade your plan to pair more devices.`,
+        });
+      }
+    }
 
     if (!device) {
-      // First-time pairing:
+      // First-time pairing: atomically claim the session document so concurrent requests cannot double-claim
       if (codeRecord && codeRecord.deviceId && codeRecord.deviceId.startsWith('session_')) {
-        device = codeRecord;
-        device.deviceId = deviceId;
+        const claimed = await Device.findOneAndUpdate(
+          {
+            _id: codeRecord._id,
+            deviceId: codeRecord.deviceId,
+            pairingCode: codeRecord.pairingCode,
+            $or: [
+              { isPaired: { $ne: true } },
+              { isSetupComplete: { $ne: true } },
+              { reconnectSetupPending: true },
+            ],
+          },
+          { $set: { deviceId, isPaired: true, lastSeenAt: new Date() } },
+          { new: true }
+        );
+        if (!claimed) {
+          return res.status(400).json({ success: false, message: 'This pairing code has already been used. Please generate a new pairing code.' });
+        }
+        device = claimed;
       } else {
         device = new Device({
           deviceId,
@@ -700,31 +878,30 @@ export const pairChildDevice = async (req: any, res: Response) => {
     } else {
       // Re-pairing or reconnecting existing device:
       // ALL OLD DATA (calls, sms, notifications, location, media, usage) is tied to this deviceId and remains 100% INTACT!
-      // If there was a separate temporary codeRecord session document, delete it to prevent duplicate keys
+      // If there was a separate temporary codeRecord session document, atomically consume/delete it
       if (codeRecord && codeRecord._id.toString() !== device._id.toString()) {
-        try {
-          await Device.deleteOne({ _id: codeRecord._id });
-        } catch (delErr) {
-          console.warn('[PAIRING] Failed cleaning up temporary session document:', delErr);
+        const delRes = await Device.deleteOne({ _id: codeRecord._id, pairingCode: codeRecord.pairingCode });
+        if (!delRes.deletedCount) {
+          return res.status(400).json({ success: false, message: 'This pairing code has already been used. Please generate a new pairing code.' });
         }
-      }
-    }
-
-    // Device Limit Enforcement Check (matches pairDeviceWithCode)
-    if (targetParentUserId) {
-      const { Subscription } = require('../models/Subscription');
-      const sub = await Subscription.findOne({ parentUserId: targetParentUserId, status: { $in: ['active', 'trial', 'grace'] } });
-      const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
-      const existingPairedCount = await Device.countDocuments({
-        parentUserId: targetParentUserId,
-        isPaired: true,
-        deviceId: { $ne: device.deviceId },
-      });
-      if (existingPairedCount >= deviceLimit) {
-        return res.status(403).json({
-          success: false,
-          message: `Device connection limit reached (${deviceLimit} device max for your current subscription plan). Please upgrade your plan to pair more devices.`,
-        });
+      } else if (isCodeReconnect) {
+        const claimed = await Device.findOneAndUpdate(
+          {
+            _id: codeRecord._id,
+            pairingCode: codeRecord.pairingCode,
+            $or: [
+              { isPaired: { $ne: true } },
+              { isSetupComplete: { $ne: true } },
+              { reconnectSetupPending: true },
+            ],
+          },
+          { $set: { lastSeenAt: new Date() } },
+          { new: true }
+        );
+        if (!claimed) {
+          return res.status(400).json({ success: false, message: 'This pairing code has already been used. Please generate a new pairing code.' });
+        }
+        device = claimed;
       }
     }
 
@@ -732,6 +909,13 @@ export const pairChildDevice = async (req: any, res: Response) => {
     const newParentUserId = targetParentUserId ? targetParentUserId.toString() : null;
 
     if (previousParentUserId && newParentUserId && previousParentUserId !== newParentUserId) {
+      // Security: prevent cross-account hijack of an already-paired device via another parent's session_* code.
+      if (device.isPaired && codeRecord && codeRecord.deviceId && codeRecord.deviceId.startsWith('session_')) {
+        return res.status(403).json({
+          success: false,
+          message: 'This device is already paired to another account. Please unpair it from the original account first.',
+        });
+      }
       console.log(`[PAIRING-OWNERSHIP-TRANSFER] Device hash=${hashId(deviceId)} transferred from parent hash=${hashId(previousParentUserId)} to parent hash=${hashId(newParentUserId)}. Archiving historical records for prior parent.`);
       await archiveDeviceDataForPreviousParent(deviceId, previousParentUserId);
     }
@@ -786,7 +970,14 @@ export const pairChildDevice = async (req: any, res: Response) => {
     // Post-save atomic device limit re-check to prevent concurrent pairings from exceeding plan quota
     if (targetParentUserId) {
       const { Subscription } = require('../models/Subscription');
-      const sub = await Subscription.findOne({ parentUserId: targetParentUserId, status: { $in: ['active', 'trial', 'grace'] } });
+      const now = new Date();
+      const sub = await Subscription.findOne({
+        parentUserId: targetParentUserId,
+        $or: [
+          { status: { $in: ['active', 'trial'] }, expireAt: { $gt: now } },
+          { status: 'grace', graceEndsAt: { $gt: now } },
+        ],
+      }).lean();
       const deviceLimit = sub?.planSnapshot?.deviceLimit || 1;
       const totalPairedAfterSave = await Device.countDocuments({
         parentUserId: targetParentUserId,
@@ -797,8 +988,8 @@ export const pairChildDevice = async (req: any, res: Response) => {
           { _id: device._id, parentUserId: targetParentUserId },
           {
             $set: {
-              isPaired: false,
-              isOnline: false,
+              isPaired: priorCodeRecordIsPaired,
+              ...(!priorCodeRecordIsPaired ? { isOnline: false } : {}),
               ...(previousParentUserId ? { parentUserId: previousParentUserId } : { parentUserId: null }),
             },
           }
@@ -816,7 +1007,7 @@ export const pairChildDevice = async (req: any, res: Response) => {
     const deviceToken = jwt.sign(
       { deviceId: device.deviceId, kind: 'device' },
       config.jwtSecret,
-      { expiresIn: '3650d' }
+      { expiresIn: (process.env.JWT_DEVICE_TTL || '365d').trim() as any }
     );
 
     const deviceData = device.toObject();
@@ -867,7 +1058,7 @@ export const getParentDevices = async (req: AuthRequest, res: Response) => {
       parentUserId,
       deviceId: { $not: /^session_/ }
     })
-    .select('-installedApps')
+    .select('-installedApps -fcmToken -secretCode -pairingCode')
     .sort({ updatedAt: -1 });
 
     const realDevices = rawDevices.filter(d => !d.deviceId.startsWith('session_'));
@@ -963,63 +1154,109 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       updates.isLocationEnabled = locVal;
     }
 
-    const effectiveDevId = deviceId.replace(/^session_/, '');
+    const cleanId = deviceId.replace(/^session_/, '');
+    const isObjId = mongoose.isValidObjectId(deviceId);
+    const parentIdForFilter = req.user?.userId;
+    const filter = {
+      $or: [
+        { deviceId },
+        { pairingCode: deviceId },
+        { pairingCode: cleanId },
+        ...(isObjId ? [{ _id: deviceId }] : [])
+      ],
+      ...(parentIdForFilter ? { parentUserId: parentIdForFilter } : {})
+    };
 
+    const existingDevice = await Device.findOne(filter).select('deviceId').lean();
+    if (!existingDevice) {
+      return res.status(404).json({ success: false, message: 'Device not found.' });
+    }
+    const targetDeviceId = (existingDevice as any).deviceId || cleanId;
+
+    const addBlacklistEntries: string[] = [];
     if (updates.addBlacklist) {
-      mongoUpdate['$addToSet'] = mongoUpdate['$addToSet'] || {};
-      mongoUpdate['$addToSet']['browserBlacklist'] = encryptDeterministic(String(updates.addBlacklist), effectiveDevId);
+      addBlacklistEntries.push(encryptDeterministic(String(updates.addBlacklist), targetDeviceId));
       delete updates.addBlacklist;
     }
     if (updates.addBlacklistUrls && Array.isArray(updates.addBlacklistUrls)) {
-      mongoUpdate['$addToSet'] = mongoUpdate['$addToSet'] || {};
-      mongoUpdate['$addToSet']['browserBlacklist'] = { $each: updates.addBlacklistUrls.map((u: string) => encryptDeterministic(String(u), effectiveDevId)) };
+      for (const u of updates.addBlacklistUrls) {
+        addBlacklistEntries.push(encryptDeterministic(String(u), targetDeviceId));
+      }
       delete updates.addBlacklistUrls;
     }
+    if (addBlacklistEntries.length > 0) {
+      mongoUpdate['$addToSet'] = mongoUpdate['$addToSet'] || {};
+      mongoUpdate['$addToSet']['browserBlacklist'] =
+        addBlacklistEntries.length === 1 ? addBlacklistEntries[0] : { $each: addBlacklistEntries };
+    }
     if (updates.removeBlacklist) {
-      const encRm = encryptDeterministic(String(updates.removeBlacklist), effectiveDevId);
+      const encRm = encryptDeterministic(String(updates.removeBlacklist), targetDeviceId);
       mongoUpdate['$pull'] = mongoUpdate['$pull'] || {};
       mongoUpdate['$pull']['browserBlacklist'] = { $in: [updates.removeBlacklist, encRm] };
       delete updates.removeBlacklist;
     }
+
+    const addWhitelistEntries: string[] = [];
     if (updates.addWhitelist) {
-      mongoUpdate['$addToSet'] = mongoUpdate['$addToSet'] || {};
-      mongoUpdate['$addToSet']['browserWhitelist'] = encryptDeterministic(String(updates.addWhitelist), effectiveDevId);
+      addWhitelistEntries.push(encryptDeterministic(String(updates.addWhitelist), targetDeviceId));
       delete updates.addWhitelist;
     }
     if (updates.addWhitelistUrls && Array.isArray(updates.addWhitelistUrls)) {
-      mongoUpdate['$addToSet'] = mongoUpdate['$addToSet'] || {};
-      mongoUpdate['$addToSet']['browserWhitelist'] = { $each: updates.addWhitelistUrls.map((u: string) => encryptDeterministic(String(u), effectiveDevId)) };
+      for (const u of updates.addWhitelistUrls) {
+        addWhitelistEntries.push(encryptDeterministic(String(u), targetDeviceId));
+      }
       delete updates.addWhitelistUrls;
     }
+    if (addWhitelistEntries.length > 0) {
+      mongoUpdate['$addToSet'] = mongoUpdate['$addToSet'] || {};
+      mongoUpdate['$addToSet']['browserWhitelist'] =
+        addWhitelistEntries.length === 1 ? addWhitelistEntries[0] : { $each: addWhitelistEntries };
+    }
     if (updates.removeWhitelist) {
-      const encRm = encryptDeterministic(String(updates.removeWhitelist), effectiveDevId);
+      const encRm = encryptDeterministic(String(updates.removeWhitelist), targetDeviceId);
       mongoUpdate['$pull'] = mongoUpdate['$pull'] || {};
       mongoUpdate['$pull']['browserWhitelist'] = { $in: [updates.removeWhitelist, encRm] };
       delete updates.removeWhitelist;
     }
     if (Array.isArray(updates.blockedPhoneNumbers)) {
-      updates.blockedPhoneNumbers = updates.blockedPhoneNumbers.map((p: string) => encryptDeterministic(String(p), effectiveDevId));
+      updates.blockedPhoneNumbers = updates.blockedPhoneNumbers.map((p: string) => encryptDeterministic(String(p), targetDeviceId));
     }
     if (Array.isArray(updates.blockedOutgoingPhoneNumbers)) {
-      updates.blockedOutgoingPhoneNumbers = updates.blockedOutgoingPhoneNumbers.map((p: string) => encryptDeterministic(String(p), effectiveDevId));
+      updates.blockedOutgoingPhoneNumbers = updates.blockedOutgoingPhoneNumbers.map((p: string) => encryptDeterministic(String(p), targetDeviceId));
     }
     if (Array.isArray(updates.callRecordingSelectedNumbers)) {
-      updates.callRecordingSelectedNumbers = updates.callRecordingSelectedNumbers.map((p: string) => encryptDeterministic(String(p), effectiveDevId));
+      updates.callRecordingSelectedNumbers = updates.callRecordingSelectedNumbers.map((p: string) => encryptDeterministic(String(p), targetDeviceId));
     }
     if (Array.isArray(updates.youtubeBlockedKeywords)) {
-      updates.youtubeBlockedKeywords = updates.youtubeBlockedKeywords.map((k: string) => encryptDeterministic(String(k), effectiveDevId));
+      updates.youtubeBlockedKeywords = updates.youtubeBlockedKeywords.map((k: string) => encryptDeterministic(String(k), targetDeviceId));
     }
     if (Array.isArray(updates.browserBlacklist)) {
-      updates.browserBlacklist = updates.browserBlacklist.map((u: string) => encryptDeterministic(String(u), effectiveDevId));
+      updates.browserBlacklist = updates.browserBlacklist.map((u: string) => encryptDeterministic(String(u), targetDeviceId));
+      if (mongoUpdate['$addToSet']) {
+        delete mongoUpdate['$addToSet']['browserBlacklist'];
+        if (Object.keys(mongoUpdate['$addToSet']).length === 0) delete mongoUpdate['$addToSet'];
+      }
+      if (mongoUpdate['$pull']) {
+        delete mongoUpdate['$pull']['browserBlacklist'];
+        if (Object.keys(mongoUpdate['$pull']).length === 0) delete mongoUpdate['$pull'];
+      }
     }
     if (Array.isArray(updates.browserWhitelist)) {
-      updates.browserWhitelist = updates.browserWhitelist.map((u: string) => encryptDeterministic(String(u), effectiveDevId));
+      updates.browserWhitelist = updates.browserWhitelist.map((u: string) => encryptDeterministic(String(u), targetDeviceId));
+      if (mongoUpdate['$addToSet']) {
+        delete mongoUpdate['$addToSet']['browserWhitelist'];
+        if (Object.keys(mongoUpdate['$addToSet']).length === 0) delete mongoUpdate['$addToSet'];
+      }
+      if (mongoUpdate['$pull']) {
+        delete mongoUpdate['$pull']['browserWhitelist'];
+        if (Object.keys(mongoUpdate['$pull']).length === 0) delete mongoUpdate['$pull'];
+      }
     }
     if (Array.isArray(updates.monitoredKeywords)) {
-      updates.monitoredKeywords = updates.monitoredKeywords.map((k: string) => encryptDeterministic(String(k), effectiveDevId));
+      updates.monitoredKeywords = updates.monitoredKeywords.map((k: string) => encryptDeterministic(String(k), targetDeviceId));
     }
     if (updates.fcmToken) {
-      updates.fcmToken = encryptText(String(updates.fcmToken), effectiveDevId);
+      updates.fcmToken = encryptText(String(updates.fcmToken), targetDeviceId);
       updates.fcmUnregisteredAt = null;
     }
     if (updates.lastSeenAt || updates.isOnline) {
@@ -1029,17 +1266,6 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
     if (Object.keys(updates).length > 0) {
       mongoUpdate['$set'] = updates;
     }
-
-    const cleanId = deviceId.replace(/^session_/, '');
-    const isObjId = mongoose.isValidObjectId(deviceId);
-    const filter = {
-      $or: [
-        { deviceId },
-        { pairingCode: deviceId },
-        { pairingCode: cleanId },
-        ...(isObjId ? [{ _id: deviceId }] : [])
-      ]
-    };
 
     const device = await Device.findOneAndUpdate(
       filter,
@@ -1121,10 +1347,15 @@ export const updateDeviceSettings = async (req: AuthRequest, res: Response) => {
       cacheService.keys.deviceRules(device.deviceId),
     ]);
 
+    const deviceResponse = typeof device.toObject === 'function' ? device.toObject() : { ...device };
+    delete (deviceResponse as any).fcmToken;
+    delete (deviceResponse as any).secretCode;
+    delete (deviceResponse as any).pairingCode;
+    delete (deviceResponse as any).installedApps;
     return res.json({
       success: true,
       message: 'Device restrictions updated successfully.',
-      device,
+      device: deviceResponse,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -1138,7 +1369,9 @@ export const sendRemoteCommand = async (req: AuthRequest, res: Response) => {
   try {
     const { deviceId } = req.params;
     const { command, actionType } = req.body || {};
-    const targetCommand = command || actionType || 'TAKE_SCREENSHOT';
+    const targetCommand = typeof (command || actionType) === 'string' && (command || actionType).trim().length > 0
+      ? (command || actionType).trim()
+      : 'TAKE_SCREENSHOT';
 
     const isObjId = mongoose.isValidObjectId(deviceId);
     const device = await Device.findOne({ $or: [{ deviceId }, ...(isObjId ? [{ _id: deviceId }] : [])] });
@@ -1146,12 +1379,31 @@ export const sendRemoteCommand = async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ success: false, message: 'Device not found.' });
     }
 
-    // Emit via Socket.io signaling
-    getSignalingIo()?.to(device.deviceId).emit('remote-command', { command: targetCommand, deviceId: device.deviceId, ...(req.body || {}) });
+    // Build sanitized payload: strip prototype-pollution keys and bound key count/value size
+    // while preserving all legitimate command fields for child clients.
+    const safePayload: Record<string, any> = {};
+    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+      const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', '$where', 'deviceId', 'command']);
+      let count = 0;
+      for (const [k, v] of Object.entries(req.body)) {
+        if (count >= 30) break;
+        if (FORBIDDEN_KEYS.has(k) || k.startsWith('$')) continue;
+        try {
+          const serialized = JSON.stringify(v);
+          if (serialized && serialized.length <= 16384) {
+            safePayload[k] = v;
+            count++;
+          }
+        } catch {
+          // skip unserializable values
+        }
+      }
+    }
+    getSignalingIo()?.to(device.deviceId).emit('remote-command', { ...safePayload, command: targetCommand, deviceId: device.deviceId });
 
     if (device.fcmToken) {
       const rawFcmToken = decryptText(device.fcmToken, device.deviceId);
-      await sendFcmDataCommand(rawFcmToken, targetCommand, { action: targetCommand, ...(req.body || {}) });
+      await sendFcmDataCommand(rawFcmToken, targetCommand, { ...safePayload, action: targetCommand });
     }
 
     return res.json({
@@ -1181,9 +1433,26 @@ export const disconnectDevice = async (req: any, res: Response) => {
     const targetId = device?.deviceId || deviceId;
 
     const isParentCall = Boolean(req.user?.userId);
-    const { secretCode } = req.body;
-    if (isParentCall && device && device.isSetupComplete && device.secretCode && device.secretCode.trim().length > 0) {
-      const trimmedSecret = secretCode ? String(secretCode).trim() : '';
+    const { secretCode } = req.body || {};
+
+    // CRITICAL: Require Secret Protection Code for BOTH parent AND child-initiated unpair/erase
+    // so a compromised child device token can never permanently wipe monitoring data without the PIN.
+    if (!isParentCall && !device) {
+      return res.status(404).json({ success: false, message: 'Device not found.' });
+    }
+    if (device && device.isSetupComplete && device.secretCode && device.secretCode.trim().length > 0) {
+      const now = new Date();
+      if (device.secretCodeBlockedUntil && device.secretCodeBlockedUntil > now) {
+        const remainingMs = device.secretCodeBlockedUntil.getTime() - now.getTime();
+        const remainingHours = Math.ceil(remainingMs / (1000 * 60 * 60));
+        return res.status(429).json({
+          success: false,
+          isBlocked: true,
+          blockedUntil: device.secretCodeBlockedUntil,
+          message: `Maximum attempts limit reached. Blocked for ${remainingHours} hour(s). Try again later.`,
+        });
+      }
+      const trimmedSecret = typeof secretCode === 'string' ? secretCode.trim() : '';
       const decryptedExpected = decryptDeterministic(device.secretCode, targetId) || device.secretCode;
       const bufProvided = Buffer.from(trimmedSecret, 'utf8');
       const bufExpected = Buffer.from(decryptedExpected, 'utf8');
@@ -1192,13 +1461,44 @@ export const disconnectDevice = async (req: any, res: Response) => {
         bufProvided.length === bufExpected.length &&
         crypto.timingSafeEqual(bufProvided, bufExpected);
       const isValid = isPlainMatch
-        || (device.secretCode.startsWith('scrypt:') && verifySecret(trimmedSecret, device.secretCode));
+        || (device.secretCode.startsWith('scrypt:') && await verifySecretAsync(trimmedSecret, device.secretCode));
       if (!isValid) {
-        return res.status(400).json({
+        const options = await ConfigService.getMergedOptions();
+        const maxAttempts = Number(options.childDeviceSecretCodeMaxAttempt) > 0 ? Number(options.childDeviceSecretCodeMaxAttempt) : 5;
+        const incDoc = await Device.findOneAndUpdate(
+          { _id: device._id },
+          { $inc: { failedSecretCodeAttempts: 1 } },
+          { new: true }
+        );
+        const newAttempts = incDoc?.failedSecretCodeAttempts || ((device.failedSecretCodeAttempts || 0) + 1);
+        if (newAttempts >= maxAttempts) {
+          const blockedUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+          await Device.updateOne({ _id: device._id }, { $set: { secretCodeBlockedUntil: blockedUntil } });
+          return res.status(429).json({
+            success: false,
+            isBlocked: true,
+            blockedUntil,
+            message: 'Maximum attempts limit reached. Blocked for 24 hours.',
+          });
+        }
+        return res.status(isParentCall ? 400 : 403).json({
           success: false,
+          remainingAttempts: maxAttempts - newAttempts,
           message: 'Incorrect 6-digit Secret Protection Code. Device disconnect cancelled.',
         });
       }
+      if (device.failedSecretCodeAttempts || device.secretCodeBlockedUntil) {
+        await Device.updateOne(
+          { _id: device._id },
+          { $set: { failedSecretCodeAttempts: 0, secretCodeBlockedUntil: null } }
+        );
+      }
+    } else if (!isParentCall) {
+      // Child token may not permanently erase all monitoring data when no secretCode is configured
+      return res.status(403).json({
+        success: false,
+        message: 'Only the parent account can permanently disconnect this device and erase its data.',
+      });
     }
 
     const parentUserId = (device?.parentUserId || (req as any).user?.userId || (req as any).user?.id || (req as any).user?._id)?.toString();
@@ -1253,7 +1553,7 @@ export const disconnectDevice = async (req: any, res: Response) => {
       cacheService.keys.deviceInfo(targetId),
     ]);
 
-    console.log(`[DISCONNECT-PURGE-SUCCESS] Device ${targetId}: all data + R2 media erased, storage recalculated.`);
+    console.log(`[DISCONNECT-PURGE-SUCCESS] Device hash=${hashId(targetId)}: all data + R2 media erased, storage recalculated.`);
 
     return res.json({
       success: true,
@@ -1271,7 +1571,10 @@ export const getDeviceDetails = async (req: any, res: Response) => {
   try {
     const { deviceId } = req.params;
     const isObjId = mongoose.isValidObjectId(deviceId);
-    const device = await Device.findOne({ $or: [{ deviceId }, ...(isObjId ? [{ _id: deviceId }] : [])] }).lean();
+    const device = await Device.findOne(
+      { $or: [{ deviceId }, ...(isObjId ? [{ _id: deviceId }] : [])] },
+      { fcmToken: 0, secretCode: 0, pairingCode: 0, installedApps: 0 }
+    ).lean();
     if (!device) {
       return res.status(404).json({ success: false, message: 'Device not found' });
     }
@@ -1627,6 +1930,8 @@ export const updateDeviceProtection = async (req: AuthRequest, res: Response) =>
 
     if (secretCode) {
       device.secretCode = encryptDeterministic(String(secretCode).trim(), device.deviceId);
+      device.failedSecretCodeAttempts = 0;
+      device.secretCodeBlockedUntil = null as any;
     }
     if (deviceName && String(deviceName).trim().length > 0) {
       device.deviceName = String(deviceName).trim();
@@ -1722,8 +2027,6 @@ export const updateDeviceProtection = async (req: AuthRequest, res: Response) =>
         device.isAppHidden = isHidingRequested;
       }
     }
-    device.failedSecretCodeAttempts = 0;
-    device.secretCodeBlockedUntil = null as any;
     await device.save();
 
     if (device.deviceName && device.pairingCode && String(device.pairingCode).trim().length > 0 && device.parentUserId) {
@@ -1823,7 +2126,7 @@ export const verifyChildSecretCode = async (req: any, res: Response) => {
       return a.length === b.length && crypto.timingSafeEqual(a, b);
     })();
     const isMatch = safePinMatch
-      || (device.secretCode && device.secretCode.startsWith('scrypt:') && verifySecret(trimmedInput, device.secretCode));
+      || (device.secretCode && device.secretCode.startsWith('scrypt:') && await verifySecretAsync(trimmedInput, device.secretCode));
 
     if (isMatch) {
       await Device.updateOne(
@@ -2079,7 +2382,7 @@ export const confirmDeviceAppRemoved = async (targetDeviceId: string, reason: st
       }
     } catch (_) {}
 
-    console.log(`[APP-REMOVED] Confirmed removal for device ${activeDevice.deviceId} (reason: ${reason})`);
+    console.log(`[APP-REMOVED] Confirmed removal for device hash=${hashId(activeDevice.deviceId)} (reason: ${reason})`);
     return activeDevice;
   } catch (err: any) {
     console.error('[CONFIRM-REMOVED-ERROR]', err?.message);
@@ -2097,7 +2400,7 @@ const lastFcmPresenceCheckMs = new Map<string, number>();
  * - If Device Admin is disabled and silent for >= 90s, confirm app removal.
  */
 export const processPendingAppRemovals = async () => {
-  await cacheService.withDistributedLock('pending_app_removals', 55_000, async () => {
+  await cacheService.withDistributedLock('pending_app_removals', 180_000, async () => {
     try {
       const now = Date.now();
     const twoMinutesAgo = new Date(now - 2 * 60 * 1000);
@@ -2108,7 +2411,15 @@ export const processPendingAppRemovals = async () => {
 
     // Find paired devices that have completed initial setup and are not marked removed yet,
     // where admin/critical permissions are off OR device has been silent >= 2 minutes with an FCM token.
-    const candidates = await Device.find({
+    // Use a Redis-persisted _id cursor to avoid re-scanning the same first 500 offline devices and starving others.
+    const redisForCursor = getRedisClient();
+    const CURSOR_KEY = 'pending_app_removals:cursor_id';
+    let lastCursorId: string | null = null;
+    if (redisForCursor && redisForCursor.status === 'ready') {
+      lastCursorId = await redisForCursor.get(CURSOR_KEY).catch(() => null);
+    }
+
+    const baseQuery: any = {
       appRemoved: { $ne: true },
       isPaired: { $ne: false },
       isSetupComplete: true,
@@ -2122,9 +2433,24 @@ export const processPendingAppRemovals = async () => {
           lastSeenAt: { $lt: twoMinutesAgo },
         },
       ],
-    }).limit(500);
+    };
+    if (lastCursorId && /^[a-f\d]{24}$/i.test(lastCursorId)) {
+      baseQuery._id = { $gt: lastCursorId };
+    }
 
-    for (const dev of candidates) {
+    const BATCH_LIMIT = 500;
+    const candidates = await Device.find(baseQuery).sort({ _id: 1 }).limit(BATCH_LIMIT);
+
+    if (redisForCursor && redisForCursor.status === 'ready') {
+      if (candidates.length === BATCH_LIMIT) {
+        const nextCursor = String(candidates[candidates.length - 1]._id);
+        await redisForCursor.set(CURSOR_KEY, nextCursor, 'EX', 3600).catch(() => {});
+      } else {
+        await redisForCursor.del(CURSOR_KEY).catch(() => {});
+      }
+    }
+
+    const processCandidate = async (dev: any) => {
       // If child device re-enabled Device Admin and Accessibility, clear stale warning flags
       if (dev.grantedPermissions?.DEVICE_ADMIN === true && dev.grantedPermissions?.ACCESSIBILITY === true) {
         if (dev.adminDisabledPendingRemoval || dev.criticalPermissionsOff) {
@@ -2149,7 +2475,7 @@ export const processPendingAppRemovals = async () => {
         if (dev.fcmUnregisteredAt) {
           await Device.updateOne({ _id: dev._id }, { $set: { fcmUnregisteredAt: null } }).catch(() => {});
         }
-        continue;
+        return;
       }
 
       // 2. Check silence duration: how long has it been since last activity?
@@ -2165,11 +2491,11 @@ export const processPendingAppRemovals = async () => {
 
       // For normal silent devices (not admin-disabled), require >= 120s silence before FCM dryRun check
       if (!isAdminDisabled && silenceDurationSec < 120) {
-        continue;
+        return;
       }
       // If active data arrived within the last 60 seconds, wait for next periodic scan
       if (silenceDurationSec < 60) {
-        continue;
+        return;
       }
 
       // 3. Proactively validate FCM token against Google FCM registry.
@@ -2211,11 +2537,11 @@ export const processPendingAppRemovals = async () => {
               if (isFcmUnregistered) {
                 fcmConfirmedInstalled = false;
                 if (isAdminDisabled || dev.grantedPermissions?.DEVICE_ADMIN !== true) {
-                  console.log(`[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED via FCM token registry check.`);
+                  console.log(`[VERIFY-REMOVAL] Device ${hashId(dev.deviceId)} confirmed UNINSTALLED via FCM token registry check.`);
                   await confirmDeviceAppRemoved(dev.deviceId, 'FCM_UNREGISTERED');
-                  continue;
+                  return;
                 } else {
-                  console.log(`[VERIFY-REMOVAL-SKIP] Device ${dev.deviceId} has DEVICE_ADMIN=true; cleared stale FCM token without marking appRemoved.`);
+                  console.log(`[VERIFY-REMOVAL-SKIP] Device ${hashId(dev.deviceId)} has DEVICE_ADMIN=true; cleared stale FCM token without marking appRemoved.`);
                 }
               }
             }
@@ -2233,10 +2559,10 @@ export const processPendingAppRemovals = async () => {
         (silenceDurationSec >= 90 || adminDisabledDurationSec >= 90)
       ) {
         console.log(
-          `[VERIFY-REMOVAL] Device ${dev.deviceId} (${dev.deviceName}) confirmed UNINSTALLED (Device Admin disabled, no valid FCM token, silent for ${Math.round(silenceDurationSec)}s).`
+          `[VERIFY-REMOVAL] Device hash=${hashId(dev.deviceId)} confirmed UNINSTALLED (Device Admin disabled, no valid FCM token, silent for ${Math.round(silenceDurationSec)}s).`
         );
         await confirmDeviceAppRemoved(dev.deviceId, 'ADMIN_DISABLED_UNINSTALLED');
-        continue;
+        return;
       }
 
       // Keep DEVICE_ADMIN=true devices strictly offline/silent even if FCM token was stale/rotated;
@@ -2244,6 +2570,11 @@ export const processPendingAppRemovals = async () => {
       if (fcmUnregMs > 0 && dev.grantedPermissions?.DEVICE_ADMIN === true && !isAdminDisabled) {
         await Device.updateOne({ _id: dev._id }, { $set: { fcmUnregisteredAt: null } }).catch(() => {});
       }
+    };
+
+    const CONCURRENCY = 25;
+    for (let i = 0; i < candidates.length; i += CONCURRENCY) {
+      await Promise.allSettled(candidates.slice(i, i + CONCURRENCY).map(processCandidate));
     }
     } catch (err: any) {
       console.error('[PROCESS-PENDING-REMOVALS-ERROR]', err?.message);
@@ -2328,9 +2659,9 @@ export const reportAppRemoved = async (req: any, res: Response) => {
         processPendingAppRemovals().catch((err: any) =>
           console.error('[PROACTIVE-REMOVAL-VERIFY-ERROR]', err?.message)
         );
-      }, 65000);
+      }, 65000).unref();
 
-      console.log(`[ADMIN-DISABLED] Deactivated Device Admin for ${updatedDevice.deviceId}. Flagged criticalPermissionsOff. Awaiting removal verification.`);
+      console.log(`[ADMIN-DISABLED] Deactivated Device Admin for hash=${hashId(updatedDevice.deviceId)}. Flagged criticalPermissionsOff. Awaiting removal verification.`);
       return res.json({
         success: true,
         message: 'Device admin deactivation recorded. Pending removal verification.',

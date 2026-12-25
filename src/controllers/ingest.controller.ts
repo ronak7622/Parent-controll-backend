@@ -50,18 +50,33 @@ import { getDateStringInTimeZone, parseNaiveDateInTimeZone } from '../utils/date
 import { StorageAccountingService } from '../services/StorageAccountingService';
 import { Subscription } from '../models/Subscription';
 import { ConfigService } from '../services/ConfigService';
+import { cacheService } from '../services/cache.service';
 
 export const checkQuotaBlocked = async (deviceId: string): Promise<boolean> => {
   try {
-    const parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
-
+    const parentCacheKey = `quota:parent:${deviceId}`;
+    let parentUserId: string | null = await cacheService.get<string>(parentCacheKey).catch(() => null);
+    if (!parentUserId) {
+      parentUserId = await StorageAccountingService.resolveParentUserId(deviceId);
+      if (parentUserId) {
+        await cacheService.set(parentCacheKey, parentUserId, 60).catch(() => {});
+      }
+    }
 
     if (!parentUserId) return false;
-    const sub = await Subscription.findOne({ parentUserId });
+    const subCacheKey = `quota:sub:${parentUserId}`;
+    let sub: any = await cacheService.get<any>(subCacheKey).catch(() => null);
+    if (!sub) {
+      const dbSub = await Subscription.findOne({ parentUserId }).lean();
+      sub = dbSub || { __missing: true };
+      await cacheService.set(subCacheKey, sub, 30).catch(() => {});
+    }
+    if (sub.__missing) sub = null;
     // Block uploads if no subscription, expired, or in grace period (grace is local only)
     if (!sub || (sub.status !== 'active' && sub.status !== 'trial')) return true;
     const now = new Date();
-    if (sub.expireAt && sub.expireAt.getTime() <= now.getTime()) {
+    const expireAtMs = sub.expireAt ? new Date(sub.expireAt).getTime() : 0;
+    if (expireAtMs > 0 && expireAtMs <= now.getTime()) {
       if (sub.queuedPlan && sub.queuedPlan.planSnapshot) {
         // Queued advance plan will be activated
       } else {
@@ -538,7 +553,7 @@ export const ingestBrowserHistory = async (req: Request, res: Response) => {
     if (plainDocs.length > 0) {
       const ops = plainDocs.map((d: any) => ({
         updateOne: {
-          filter: { deviceId: d.deviceId, timestamp: d.timestamp, url: d.url },
+          filter: { deviceId: d.deviceId, timestamp: d.timestamp, domain: d.domain },
           update: { $set: d },
           upsert: true,
         },
@@ -836,7 +851,7 @@ export const ingestYouTubeSession = async (req: Request, res: Response) => {
  */
 export const uploadCapturedMedia = async (req: Request, res: Response) => {
   try {
-    const deviceId = req.body.deviceId;
+    const deviceId = (req as any).deviceId || req.body.deviceId;
     const type = req.body.type || 'screenshot';
     const captureType = req.body.captureType || 'manual';
     const imageBase64 = req.body.imageBase64 || req.body.base64Image;
@@ -844,8 +859,20 @@ export const uploadCapturedMedia = async (req: Request, res: Response) => {
     const packageName = req.body.packageName;
     const appName = req.body.appName;
 
-    if (!deviceId || !imageBase64) {
+    if (!deviceId || typeof imageBase64 !== 'string' || imageBase64.length === 0) {
       return res.status(400).json({ success: false, message: 'Missing required media parameters (deviceId, imageBase64)' });
+    }
+    if (
+      typeof deviceId !== 'string' ||
+      deviceId.includes('/') ||
+      deviceId.includes('\\') ||
+      deviceId.includes('..') ||
+      deviceId.includes('\0')
+    ) {
+      return res.status(400).json({ success: false, message: 'Invalid deviceId' });
+    }
+    if (typeof type !== 'string' || !ALLOWED_CAPTURE_TYPES.has(type)) {
+      return res.status(400).json({ success: false, message: 'Invalid capture type' });
     }
 
     if (await checkQuotaBlocked(deviceId)) {
@@ -865,7 +892,7 @@ export const uploadCapturedMedia = async (req: Request, res: Response) => {
 
     let thumbnailUrl: string | undefined;
     let thumbBytes = 0;
-    if (req.body.thumbnailBase64) {
+    if (typeof req.body.thumbnailBase64 === 'string' && req.body.thumbnailBase64.length > 0) {
       const thumbBuffer = Buffer.from(req.body.thumbnailBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
       thumbBytes = thumbBuffer.length;
       thumbnailUrl = await uploadDirectBuffer(thumbBuffer, `captures/thumbs/${deviceId}/${fileId}.webp`, 'image/webp');
@@ -919,13 +946,31 @@ export const uploadCapturedMedia = async (req: Request, res: Response) => {
 /**
  * Batch Upload Scheduled & Offline Screenshot Captures (Chunked Sync)
  */
+const MAX_MEDIA_BATCH_SIZE = 25;
+
 export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
   try {
-    const { deviceId, captures } = req.body;
+    const deviceId = (req as any).deviceId || req.body.deviceId;
+    const { captures } = req.body;
     const rawCaptures = captures || req.body.items || (Array.isArray(req.body) ? req.body : []);
 
     if (!deviceId || !Array.isArray(rawCaptures)) {
       return res.status(400).json({ success: false, message: 'deviceId and captures array are required' });
+    }
+    if (
+      typeof deviceId !== 'string' ||
+      deviceId.includes('/') ||
+      deviceId.includes('\\') ||
+      deviceId.includes('..') ||
+      deviceId.includes('\0')
+    ) {
+      return res.status(400).json({ success: false, message: 'Invalid deviceId' });
+    }
+    if (rawCaptures.length > MAX_MEDIA_BATCH_SIZE) {
+      return res.status(400).json({
+        success: false,
+        message: `Batch exceeds maximum allowed size of ${MAX_MEDIA_BATCH_SIZE} items`,
+      });
     }
 
     if (await checkQuotaBlocked(deviceId)) {
@@ -940,8 +985,8 @@ export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
     const docs: any[] = [];
 
     for (const item of rawCaptures) {
-      const imageBase64 = item.screenshotBase64 || item.imageBase64 || item.base64Image;
-      if (!imageBase64) continue;
+      const imageBase64 = item?.screenshotBase64 || item?.imageBase64 || item?.base64Image;
+      if (typeof imageBase64 !== 'string' || imageBase64.length === 0) continue;
 
       const buffer = Buffer.from(imageBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
       const rawId = item.idempotencyKey || item.reqId || item.clientCaptureId || item.timestamp;
@@ -951,7 +996,7 @@ export const uploadBatchCapturedMedia = async (req: Request, res: Response) => {
 
       let thumbnailUrl: string | undefined;
       let thumbBytes = 0;
-      if (item.thumbnailBase64) {
+      if (typeof item.thumbnailBase64 === 'string' && item.thumbnailBase64.length > 0) {
         const thumbBuffer = Buffer.from(item.thumbnailBase64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
         thumbBytes = thumbBuffer.length;
         thumbnailUrl = await uploadDirectBuffer(thumbBuffer, `captures/thumbs/${deviceId}/${fileId}.webp`, 'image/webp');
@@ -998,7 +1043,7 @@ const ALLOWED_CAPTURE_TYPES = new Set(['screenshot', 'front_photo', 'back_photo'
 const ALLOWED_IMAGE_EXTENSIONS = new Set(['webp', 'jpg', 'jpeg', 'png']);
 const ALLOWED_IMAGE_MIMES = new Set(['image/webp', 'image/jpeg', 'image/jpg', 'image/png']);
 
-const extractNormalizedR2Key = (urlOrKey: string): string | null => {
+export const extractNormalizedR2Key = (urlOrKey: string): string | null => {
   if (!urlOrKey || typeof urlOrKey !== 'string') return null;
   let key = urlOrKey.trim();
   if (!key) return null;

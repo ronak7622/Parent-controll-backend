@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import mongoose from 'mongoose';
 import { Blog, IBlogTranslation } from '../models/Blog';
 import { normalizeLangCode } from '../utils/lang';
 import { sanitizeBlogHtml } from '../utils/htmlSanitizer';
@@ -233,6 +234,9 @@ export const createAdminBlog = async (req: Request, res: Response) => {
 export const updateAdminBlog = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id || '').trim();
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid blog ID' });
+    }
     const existing: any = await Blog.findById(id);
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Blog post not found' });
@@ -315,6 +319,9 @@ export const updateAdminBlog = async (req: Request, res: Response) => {
 export const deleteAdminBlog = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id || '').trim();
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid blog ID' });
+    }
     const deleted = await Blog.findByIdAndDelete(id).lean();
     if (!deleted) {
       return res.status(404).json({ success: false, message: 'Blog post not found' });

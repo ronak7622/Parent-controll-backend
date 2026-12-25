@@ -9,6 +9,28 @@ const isDevPrivateBypass = (req: any): boolean => {
   return process.env.NODE_ENV === 'development';
 };
 
+if (process.env.NODE_ENV === 'production' && !getRedisClient()) {
+  console.warn(
+    '[RATE-LIMITER] WARNING: Redis client unavailable at startup; rate limiters are falling back to per-process MemoryStore. Configure REDIS_URI for multi-box deployments.'
+  );
+}
+
+export const createRedisStore = (prefix: string) => {
+  const initialClient = getRedisClient();
+  if (!initialClient) return undefined;
+  return new RedisStore({
+    // @ts-ignore
+    sendCommand: (command: string, ...args: string[]) => {
+      const client = getRedisClient();
+      if (!client || client.status !== 'ready') {
+        return Promise.reject(new Error('Redis client not ready'));
+      }
+      return client.call(command, ...args);
+    },
+    prefix,
+  });
+};
+
 const extractVerifiedBearerKey = (req: any): string | null => {
   if (req.user?.userId || req.user?.id || req.user?._id) {
     return `user_${req.user.userId || req.user.id || req.user._id}`;
@@ -31,7 +53,10 @@ const extractVerifiedBearerKey = (req: any): string | null => {
  */
 export const apiRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes window
-  max: process.env.NODE_ENV === 'development' ? 500000 : 20000,
+  max: (req: any) => {
+    if (process.env.NODE_ENV === 'development') return 500000;
+    return extractVerifiedBearerKey(req) ? 20000 : 600;
+  },
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => {
@@ -44,13 +69,7 @@ export const apiRateLimiter = rateLimit({
   },
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true, // Fail-open on Redis hiccups to prevent blocking legitimate traffic
-  store: getRedisClient()
-    ? new RedisStore({
-        // @ts-ignore
-        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
-        prefix: 'rl:',
-      })
-    : undefined, // MemoryStore fallback when Redis is offline
+  store: createRedisStore('rl:'),
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return authKey;
@@ -77,13 +96,7 @@ export const mediaRateLimiter = rateLimit({
   skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
-  store: getRedisClient()
-    ? new RedisStore({
-        // @ts-ignore
-        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
-        prefix: 'rlm:',
-      })
-    : undefined,
+  store: createRedisStore('rlm:'),
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return authKey;
@@ -107,13 +120,7 @@ export const ingestRateLimiter = rateLimit({
   skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
-  store: getRedisClient()
-    ? new RedisStore({
-        // @ts-ignore
-        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
-        prefix: 'rli:',
-      })
-    : undefined,
+  store: createRedisStore('rli:'),
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return `ingest_${authKey}`;
@@ -137,21 +144,63 @@ export const pairingAttemptRateLimiter = rateLimit({
   skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
-  store: getRedisClient()
-    ? new RedisStore({
-        // @ts-ignore
-        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
-        prefix: 'rlp:',
-      })
-    : undefined,
+  store: createRedisStore('rlp:'),
   keyGenerator: (req: any) => {
-    if (req.user?.userId || req.user?.id) return `pair_user_${req.user.userId || req.user.id}`;
+    const authKey = extractVerifiedBearerKey(req);
+    if (authKey) return `pair_${authKey}`;
     return `pair_ip_${req.ip || 'unknown_ip'}`;
   },
   message: {
     success: false,
     message: 'Too many pairing attempts. Please wait 15 minutes and try again.',
   },
+});
+
+/**
+ * Bounded per-process fallback limiter used when Redis is unavailable or errors.
+ * Keeps pairing/auth routes brute-force protected without unbounded heap growth.
+ */
+export function createBoundedMemoryFallbackLimiter(opts: {
+  windowMs: number;
+  max: number;
+  maxEntries?: number;
+  keyPrefix: string;
+  message: string;
+}) {
+  const maxEntries = opts.maxEntries ?? 10_000;
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+
+  return (req: any, res: any, next: any) => {
+    const redis = getRedisClient();
+    // Only engage fallback when Redis is absent or not ready
+    if (redis && redis.status === 'ready') return next();
+    if (isDevPrivateBypass(req)) return next();
+
+    const now = Date.now();
+    const rawKey = extractVerifiedBearerKey(req) || req.ip || 'unknown_ip';
+    const key = `${opts.keyPrefix}:${rawKey}`;
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (buckets.size >= maxEntries) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
+      buckets.set(key, { count: 1, resetAt: now + opts.windowMs });
+      return next();
+    }
+    if (existing.count >= opts.max) {
+      return res.status(429).json({ success: false, message: opts.message });
+    }
+    existing.count += 1;
+    return next();
+  };
+}
+
+export const pairingFallbackRateLimiter = createBoundedMemoryFallbackLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: process.env.NODE_ENV === 'development' ? 5000 : 25,
+  keyPrefix: 'fb_pair',
+  message: 'Too many pairing attempts. Please wait 15 minutes and try again.',
 });
 
 /**
@@ -165,13 +214,7 @@ export const failedOrderRateLimiter = rateLimit({
   skip: (req) => isDevPrivateBypass(req),
   validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
   passOnStoreError: true,
-  store: getRedisClient()
-    ? new RedisStore({
-        // @ts-ignore
-        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
-        prefix: 'rlfo:',
-      })
-    : undefined,
+  store: createRedisStore('rlfo:'),
   keyGenerator: (req: any) => {
     const authKey = extractVerifiedBearerKey(req);
     if (authKey) return `failed_order_${authKey}`;
@@ -180,5 +223,28 @@ export const failedOrderRateLimiter = rateLimit({
   message: {
     success: false,
     message: 'Too many failed payment reports. Please try again later.',
+  },
+});
+
+/**
+ * Per-user limiter for reverse geocoding proxy to protect upstream Nominatim quota.
+ */
+export const geocodeRateLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: process.env.NODE_ENV === 'development' ? 500 : 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => isDevPrivateBypass(req),
+  validate: { keyGeneratorIpFallback: false, xForwardedForHeader: false },
+  passOnStoreError: true,
+  store: createRedisStore('rlgeo:'),
+  keyGenerator: (req: any) => {
+    const authKey = extractVerifiedBearerKey(req);
+    if (authKey) return `geo_${authKey}`;
+    return `geo_ip_${req.ip || 'unknown_ip'}`;
+  },
+  message: {
+    success: false,
+    message: 'Too many geocoding requests. Please wait a moment and try again.',
   },
 });

@@ -75,39 +75,62 @@ export function buildPaginationMeta(pageNum: number, limitNum: number, total: nu
   };
 }
 
+export interface ParsedTimeCursor {
+  date: Date;
+  id?: string;
+}
+
 /**
  * Decodes a timestamp cursor string (`cursor` or `before`) for O(1) index-backed seeks.
  * Supports ISO timestamps or composite `<ISO>|<id>` strings.
  */
-export function decodeTimeCursor(rawCursor: unknown): Date | null {
+export function decodeTimeCursorParts(rawCursor: unknown): ParsedTimeCursor | null {
   if (typeof rawCursor !== 'string') return null;
   const trimmed = rawCursor.trim();
   if (!trimmed) return null;
-  const tsPart = trimmed.includes('|') ? trimmed.split('|')[0] : trimmed;
+  const [tsPart, idPart] = trimmed.includes('|') ? trimmed.split('|', 2) : [trimmed, undefined];
   const d = new Date(tsPart);
-  return isNaN(d.getTime()) ? null : d;
+  if (isNaN(d.getTime())) return null;
+  const cleanId = idPart && /^[a-fA-F0-9]{24}$/.test(idPart.trim()) ? idPart.trim() : undefined;
+  return { date: d, id: cleanId };
+}
+
+export function decodeTimeCursor(rawCursor: unknown): Date | null {
+  return decodeTimeCursorParts(rawCursor)?.date ?? null;
 }
 
 /**
- * Encodes the cursor token from the last returned document's sort field.
+ * Encodes the cursor token from the last returned document's sort field (+ `_id` tie-breaker).
  */
 export function encodeTimeCursor(doc: any, field = 'timestamp'): string | null {
   const val = doc?.[field];
   if (!val) return null;
   const d = new Date(val);
   if (isNaN(d.getTime())) return null;
-  return d.toISOString();
+  const idStr = doc?._id ? String(doc._id) : '';
+  return idStr ? `${d.toISOString()}|${idStr}` : d.toISOString();
 }
 
 /**
- * Clones a Mongo filter and narrows `[field] < cursorDate` without clobbering existing bounds.
+ * Clones a Mongo filter and narrows `[field] < cursorDate` (or `(field == cursorDate && _id < cursorId)`)
+ * without clobbering existing bounds, preventing skipped records with identical timestamps at 10M+ scale.
  */
 export function applyTimeCursorFilter<T>(
   baseFilter: FilterQuery<T>,
   cursorDate: Date | null,
   field = 'timestamp',
+  cursorId?: string,
 ): FilterQuery<T> {
   if (!cursorDate) return baseFilter;
+  if (cursorId) {
+    const tieClause = {
+      $or: [
+        { [field]: { $lt: cursorDate } },
+        { [field]: cursorDate, _id: { $lt: cursorId } },
+      ],
+    };
+    return { $and: [baseFilter, tieClause] } as FilterQuery<T>;
+  }
   const next: any = { ...baseFilter };
   const existing = next[field];
   if (existing && typeof existing === 'object' && !Array.isArray(existing) && !(existing instanceof Date)) {
@@ -161,13 +184,16 @@ export async function findWithCursorOrPage<T extends Document>({
   lean = false,
 }: CursorPaginateOptions<T>): Promise<CursorPaginateResult<any>> {
   const { pageNum, limitNum, skip } = parsePageParams(pageRaw, limitRaw, maxLimit, defaultLimit);
-  const cursorDate = decodeTimeCursor(cursorRaw);
-  const effectiveQuery = cursorDate ? applyTimeCursorFilter(query, cursorDate, sortField) : query;
+  const cursorParts = decodeTimeCursorParts(cursorRaw);
+  const cursorDate = cursorParts?.date ?? null;
+  const effectiveQuery = cursorDate
+    ? applyTimeCursorFilter(query, cursorDate, sortField, cursorParts?.id)
+    : query;
 
   const baseFind = useReadReplica ? getReadQuery(model as Model<any>) : model.find();
   let q = (baseFind as Query<any, any>)
     .find(effectiveQuery)
-    .sort({ [sortField]: -1 })
+    .sort({ [sortField]: -1, _id: -1 })
     .limit(limitNum + 1);
 
   if (!cursorDate && pageNum > 1) {

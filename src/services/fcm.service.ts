@@ -15,9 +15,10 @@ const handleUnregisteredFcmToken = async (fcmToken: string, deviceId?: string) =
     const { Device } = require('../models/Device');
     const { confirmDeviceAppRemoved } = require('../controllers/device.controller');
     const { isChildOnline } = require('../signaling/webrtc.signaling');
+    const escapedTail = fcmToken.slice(-20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const matchedDevice = deviceId
       ? await Device.findOne({ deviceId })
-      : await Device.findOne({ $or: [{ fcmToken }, { fcmToken: { $regex: fcmToken.slice(-20) } }] });
+      : await Device.findOne({ $or: [{ fcmToken }, { fcmToken: { $regex: escapedTail } }] });
     if (!matchedDevice) return;
 
     // Always clear the dead/unregistered fcmToken so future commands (e.g. START_RECORDING)
@@ -65,7 +66,10 @@ import { cacheService } from './cache.service';
 let isFirebaseInitialized = false;
 
 try {
-  if (config.firebaseServiceAccountJson) {
+  if (admin.apps.length > 0) {
+    isFirebaseInitialized = true;
+    console.log('[FCM] Reusing existing Firebase Admin SDK app.');
+  } else if (config.firebaseServiceAccountJson) {
     const serviceAccount = JSON.parse(config.firebaseServiceAccountJson);
     if (serviceAccount && serviceAccount.private_key) {
       admin.initializeApp({
@@ -81,6 +85,8 @@ try {
   console.warn('[FCM-WARNING] FCM Service Account JSON not configured or invalid:', error.message);
 }
 
+const isFcmReady = (): boolean => isFirebaseInitialized || admin.apps.length > 0;
+
 export const sendFcmDataCommand = async (
   fcmToken: string,
   commandType: string,
@@ -88,7 +94,7 @@ export const sendFcmDataCommand = async (
   deviceId?: string
 ): Promise<boolean> => {
   let effectiveToken = fcmToken ? decryptText(fcmToken, deviceId) || fcmToken : fcmToken;
-  if (!isFirebaseInitialized || !effectiveToken) {
+  if (!isFcmReady() || !effectiveToken) {
     console.log(`[FCM-MOCK] Command '${commandType}' triggered for token: ${effectiveToken?.substring(0, 10)}...`);
     return false;
   }
@@ -129,7 +135,7 @@ export const sendFcmDataCommand = async (
  * - If offline: TTL=60s expires harmlessly without queuing or causing false positives.
  */
 export const validateFcmTokenUnregistered = async (fcmToken: string, deviceId?: string): Promise<boolean> => {
-  if (!isFirebaseInitialized || !fcmToken || fcmToken.trim().length < 20) return false;
+  if (!isFcmReady() || !fcmToken || fcmToken.trim().length < 20) return false;
   try {
     const message: admin.messaging.Message = {
       token: fcmToken,
@@ -221,7 +227,7 @@ export const unsubscribeTokenFromTopic = async (
   topic: string,
   decryptSalt?: string
 ): Promise<void> => {
-  if (!isFirebaseInitialized || !fcmToken || !topic) return;
+  if (!isFcmReady() || !fcmToken || !topic) return;
   try {
     const cleanToken = (decryptText(fcmToken, decryptSalt) || '').trim();
     if (cleanToken.length < 20) return;
@@ -265,7 +271,7 @@ export const sendFcmDirectNotification = async (
   data: Record<string, string> = {},
   parentUserId?: string
 ): Promise<boolean> => {
-  if (!isFirebaseInitialized || !fcmToken) {
+  if (!isFcmReady() || !fcmToken) {
     console.log(`[FCM-MOCK] Direct notification to token ${fcmToken?.substring(0, 10)}...: "${title}" - "${body}"`);
     return false;
   }
@@ -313,7 +319,7 @@ export const sendFcmTopicNotification = async (
     return sendFcmDirectNotification(target.token, title, body, data, parentUserId);
   }
 
-  if (!isFirebaseInitialized) {
+  if (!isFcmReady()) {
     console.log(`[FCM-MOCK] Topic '${topic}' notification: "${title}" - "${body}"`);
     return false;
   }

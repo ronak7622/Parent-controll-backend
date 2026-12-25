@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import rateLimit from 'express-rate-limit';
-import RedisStore from 'rate-limit-redis';
+import { createRedisStore, createBoundedMemoryFallbackLimiter } from '../middleware/rateLimiter';
 import { User } from '../models/User';
 import { config } from '../config/env';
 import { connectDatabase } from '../config/database';
@@ -26,17 +26,18 @@ export const authRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   passOnStoreError: true,
-  store: getRedisClient()
-    ? new RedisStore({
-        // @ts-ignore
-        sendCommand: (...args: string[]) => getRedisClient()!.call(...args),
-        prefix: 'rla:',
-      })
-    : undefined,
+  store: createRedisStore('rla:'),
   message: {
     success: false,
     message: 'Too many authentication attempts from this IP, please try again after 15 minutes.',
   },
+});
+
+export const authFallbackRateLimiter = createBoundedMemoryFallbackLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  keyPrefix: 'fb_auth',
+  message: 'Too many authentication attempts from this IP, please try again after 15 minutes.',
 });
 
 /**
@@ -261,7 +262,11 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
       } catch (_) {}
     }
 
-    await cacheService.set(`user_session_${user._id.toString()}`, newSessionId, 365 * 86400);
+    const sessionKey = `user_session_${user._id.toString()}`;
+    const sessionCached = await cacheService.set(sessionKey, newSessionId, 365 * 86400);
+    if (!sessionCached) {
+      await cacheService.del(sessionKey);
+    }
 
     // Notify any previously connected Web/Flutter parent session in real-time so it logs out immediately.
     // The new session carries `newSessionId` in its JWT and ignores this event.
@@ -269,31 +274,53 @@ export const authenticateFirebase = async (req: Request, res: Response) => {
       const io = getSignalingIo();
       if (io) {
         io.to(`parent_${user._id.toString()}`).emit('session-revoked', {
-          newSessionId,
           userId: user._id.toString(),
           message: 'Your account was signed in on another device or browser. You have been logged out.',
         });
       }
     } catch (_) {}
 
-    const token = jwt.sign(
-      {
-        userId: user._id.toString(),
-        sessionId: newSessionId,
-        phoneNumber: user.phoneNumber || '',
-        name: formatCleanNameFromEmail(user.email, user.name),
-        email: user.email || '',
-        normalizedEmail: user.normalizedEmail || '',
-        emailVerified: user.emailVerified ?? false,
-        firebaseUid: user.firebaseUid || '',
-      },
+    const accessTtl = (process.env.JWT_ACCESS_TTL || '2h').trim();
+    const refreshTtl = (process.env.JWT_REFRESH_TTL || '365d').trim();
+    const baseClaims = {
+      userId: user._id.toString(),
+      sessionId: newSessionId,
+      phoneNumber: user.phoneNumber || '',
+      name: formatCleanNameFromEmail(user.email, user.name),
+      email: user.email || '',
+      normalizedEmail: user.normalizedEmail || '',
+      emailVerified: user.emailVerified ?? false,
+      firebaseUid: user.firebaseUid || '',
+    };
+    const token = jwt.sign(baseClaims, config.jwtSecret, { expiresIn: accessTtl as any });
+    const refreshToken = jwt.sign(
+      { ...baseClaims, kind: 'refresh' },
       config.jwtSecret,
-      { expiresIn: '365d' }
+      { expiresIn: refreshTtl as any }
     );
+
+    const cookieDomain = process.env.COOKIE_DOMAIN?.trim() || undefined;
+    const baseCookieOpts = {
+      httpOnly: true,
+      secure: config.env === 'production',
+      sameSite: 'lax' as const,
+      path: '/',
+      ...(cookieDomain ? { domain: cookieDomain } : {}),
+    };
+    res.cookie('parent_auth_session', token, {
+      ...baseCookieOpts,
+      maxAge: 2 * 60 * 60 * 1000,
+    });
+    res.cookie('parent_refresh_token', refreshToken, {
+      ...baseCookieOpts,
+      maxAge: 365 * 24 * 60 * 60 * 1000,
+    });
 
     return res.json({
       success: true,
       token,
+      refreshToken,
+      expiresIn: accessTtl,
       emailVerified: user.emailVerified ?? false,
       requiresEmailVerification: provider === 'password' && !user.emailVerified,
       user: {
@@ -332,6 +359,9 @@ export const updateUserLanguage = async (req: any, res: Response) => {
       return res.status(400).json({ success: false, message: 'languageCode is required.' });
     }
     const cleanLang = String(rawLang).trim().toLowerCase();
+    if (!/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/.test(cleanLang)) {
+      return res.status(400).json({ success: false, message: 'Invalid languageCode format.' });
+    }
     await User.findByIdAndUpdate(parentUserId, { languageCode: cleanLang });
     return res.json({ success: true, languageCode: cleanLang });
   } catch (error: any) {
@@ -353,6 +383,9 @@ export const updateUserTimezone = async (req: any, res: Response) => {
       return res.status(400).json({ success: false, message: 'timezone is required.' });
     }
     const cleanTz = String(rawTz).trim();
+    if (cleanTz.length === 0 || cleanTz.length > 64 || !/^[A-Za-z0-9_\/+\-]+$/.test(cleanTz)) {
+      return res.status(400).json({ success: false, message: 'Invalid timezone format.' });
+    }
     await User.findByIdAndUpdate(parentUserId, { timezone: cleanTz, timeZone: cleanTz });
     return res.json({ success: true, timezone: cleanTz });
   } catch (error: any) {
@@ -407,7 +440,11 @@ export const logout = async (req: any, res: Response) => {
     const userId = req.user?.userId || req.user?.id || req.user?._id;
     if (userId) {
       const userIdStr = userId.toString();
-      await cacheService.set(`user_session_${userIdStr}`, 'revoked', 365 * 86400);
+      const sessionKey = `user_session_${userIdStr}`;
+      const revokedCached = await cacheService.set(sessionKey, 'revoked', 365 * 86400);
+      if (!revokedCached) {
+        await cacheService.del(sessionKey);
+      }
       const prevUser = await User.findByIdAndUpdate(userId, {
         $set: { currentSessionId: 'revoked' },
         $unset: { fcmToken: 1 },
@@ -415,9 +452,153 @@ export const logout = async (req: any, res: Response) => {
       if (prevUser?.fcmToken) {
         unsubscribeTokenFromTopic(prevUser.fcmToken, `parent_${userIdStr}`, userIdStr).catch(() => {});
       }
+      // Force-disconnect any active Socket.IO sessions for this parent immediately on logout
+      try {
+        const io = getSignalingIo();
+        if (io) {
+          io.in(`parent_${userIdStr}`).disconnectSockets(true);
+          io.in(`user_${userIdStr}`).disconnectSockets(true);
+        }
+      } catch (_) {}
     }
   } catch (_) {}
+  const cookieDomain = process.env.COOKIE_DOMAIN?.trim() || undefined;
+  const clearOpts = {
+    httpOnly: true,
+    secure: config.env === 'production',
+    sameSite: 'lax' as const,
+    path: '/',
+    ...(cookieDomain ? { domain: cookieDomain } : {}),
+  };
+  res.clearCookie('parent_auth_session', clearOpts);
+  res.clearCookie('parent_refresh_token', clearOpts);
   return res.status(200).json({ success: true });
+};
+
+/**
+ * Helper: parse a named cookie from req.headers.cookie without extra dependencies.
+ */
+function readCookie(req: Request, name: string): string | undefined {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return undefined;
+  const match = raw
+    .split(';')
+    .map((c) => c.trim())
+    .find((c) => c.startsWith(`${name}=`));
+  if (!match) return undefined;
+  try {
+    return decodeURIComponent(match.slice(name.length + 1));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Issues a fresh 2h access JWT + rotated 365d refresh JWT for a non-revoked parent session.
+ * Accepts refreshToken (body or HttpOnly cookie) OR a still-valid access token (proactive refresh).
+ * Strictly enforces single-active-session revocation via Redis + MongoDB currentSessionId.
+ */
+export const refreshSession = async (req: Request, res: Response) => {
+  try {
+    const bodyRefresh = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+    const cookieRefresh = readCookie(req, 'parent_refresh_token') || '';
+
+    const candidate = bodyRefresh || cookieRefresh;
+    if (!candidate) {
+      return res.status(401).json({ success: false, message: 'Refresh token missing' });
+    }
+
+    let decoded: any;
+    try {
+      decoded = jwt.verify(candidate, config.jwtSecret, { algorithms: ['HS256'] });
+    } catch {
+      return res.status(401).json({
+        success: false,
+        code: 'REFRESH_EXPIRED',
+        message: 'Session expired. Please sign in again.',
+      });
+    }
+
+    if (!decoded || decoded.kind !== 'refresh' || !decoded.userId || !decoded.sessionId) {
+      return res.status(401).json({ success: false, message: 'Invalid refresh token' });
+    }
+
+    const userId = String(decoded.userId);
+    const sessionId = String(decoded.sessionId);
+
+    // Fail-closed single-active-session check (Redis first, DB fallback)
+    let activeSessionId: string | null = null;
+    try {
+      activeSessionId = await cacheService.get<string>(`user_session_${userId}`);
+    } catch {}
+    if (activeSessionId === null) {
+      const dbUser: any = await User.findById(userId).select('currentSessionId').lean();
+      if (!dbUser || !dbUser.currentSessionId) {
+        await cacheService.set(`user_session_${userId}`, 'revoked', 86400).catch(() => {});
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REVOKED',
+          sessionRevoked: true,
+          message: 'Session has been logged out. Please sign in again.',
+        });
+      }
+      activeSessionId = String(dbUser.currentSessionId);
+      await cacheService.set(`user_session_${userId}`, activeSessionId, 86400).catch(() => {});
+    }
+
+    if (activeSessionId !== sessionId) {
+      const isRevoked = activeSessionId === 'revoked';
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_REVOKED',
+        sessionRevoked: true,
+        isRevoked,
+        message: isRevoked
+          ? 'Session has been logged out. Please sign in again.'
+          : 'Your account was signed in on another device or browser. You have been logged out.',
+      });
+    }
+
+    const accessTtl = (process.env.JWT_ACCESS_TTL || '2h').trim();
+    const refreshTtl = (process.env.JWT_REFRESH_TTL || '365d').trim();
+    const baseClaims = {
+      userId,
+      sessionId,
+      phoneNumber: decoded.phoneNumber || '',
+      name: decoded.name || '',
+      email: decoded.email || '',
+      normalizedEmail: decoded.normalizedEmail || '',
+      emailVerified: decoded.emailVerified ?? false,
+      firebaseUid: decoded.firebaseUid || '',
+    };
+    const token = jwt.sign(baseClaims, config.jwtSecret, { expiresIn: accessTtl as any });
+    const refreshToken = jwt.sign(
+      { ...baseClaims, kind: 'refresh' },
+      config.jwtSecret,
+      { expiresIn: refreshTtl as any }
+    );
+
+    const cookieDomain = process.env.COOKIE_DOMAIN?.trim() || undefined;
+    const baseCookieOpts = {
+      httpOnly: true,
+      secure: config.env === 'production',
+      sameSite: 'lax' as const,
+      path: '/',
+      ...(cookieDomain ? { domain: cookieDomain } : {}),
+    };
+    res.cookie('parent_auth_session', token, {
+      ...baseCookieOpts,
+      maxAge: 2 * 60 * 60 * 1000,
+    });
+    res.cookie('parent_refresh_token', refreshToken, {
+      ...baseCookieOpts,
+      maxAge: 365 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.json({ success: true, token, refreshToken, expiresIn: accessTtl });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Failed to refresh session' });
+  }
 };
 
 /**

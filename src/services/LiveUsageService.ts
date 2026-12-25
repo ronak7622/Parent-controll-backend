@@ -4,6 +4,8 @@ import { getSignalingIo } from '../signaling/webrtc.signaling';
 import { getRedisClient, cacheService } from './cache.service';
 import { ConfigService } from './ConfigService';
 import { sendLocalizedFcmTopicNotification } from './fcm.service';
+import { config } from '../config/env';
+import { hashId } from '../utils/privacy';
 import { DEFAULT_TZ_OFFSET_MINUTES, getDateStringInTimeZone, getDayBounds } from '../utils/date.utils';
 
 export interface ActiveLiveSession {
@@ -35,8 +37,16 @@ export class LiveUsageService {
   private static readonly REDIS_SESS_PREFIX = 'live:sess:';
   private static readonly REDIS_DEV_PREFIX = 'live:dev:';
   private static readonly REDIS_SOCK_PREFIX = 'live:sock:';
-  private static readonly REDIS_ACTIVE_SET = 'live:active_ids';
+  private static readonly REDIS_ACTIVE_ZSET = 'live:active_zset';
   private static readonly REDIS_ENDED_PREFIX = 'live:ended:';
+
+  private static computeDueAtMs(s: ActiveLiveSession): number {
+    if (s.mediaStartedAt) {
+      const allowedMs = (s.allowedSeconds > 0 ? s.allowedSeconds : s.allowedMinutes * 60) * 1000;
+      return s.mediaStartedAt.getTime() + allowedMs;
+    }
+    return s.startedAt.getTime() + 90_000;
+  }
 
   private static serializeSession(s: ActiveLiveSession): string {
     return JSON.stringify({
@@ -102,7 +112,7 @@ export class LiveUsageService {
       if (s.childSocketId) {
         multi.set(`${this.REDIS_SOCK_PREFIX}${s.childSocketId}`, s.sessionId, 'EX', ttl);
       }
-      multi.sadd(this.REDIS_ACTIVE_SET, s.sessionId);
+      multi.zadd(this.REDIS_ACTIVE_ZSET, this.computeDueAtMs(s), s.sessionId);
       await multi.exec();
     } catch (err: any) {
       console.warn('[LIVE-REDIS-PERSIST-WARN]', err?.message);
@@ -123,7 +133,7 @@ export class LiveUsageService {
       if (s.parentSocketId) keys.push(`${this.REDIS_SOCK_PREFIX}${s.parentSocketId}`);
       if (s.childSocketId) keys.push(`${this.REDIS_SOCK_PREFIX}${s.childSocketId}`);
       await redis.del(...keys);
-      await redis.srem(this.REDIS_ACTIVE_SET, s.sessionId);
+      await redis.zrem(this.REDIS_ACTIVE_ZSET, s.sessionId);
     } catch (_) {}
   }
 
@@ -149,12 +159,14 @@ export class LiveUsageService {
 
   private static async claimEndLock(sessionId: string): Promise<boolean> {
     const redis = getRedisClient();
-    if (!redis) return true;
+    const failClosed = config.env === 'production' && Boolean(config.redisUri);
+    if (!redis) return !failClosed;
+    if (failClosed && redis.status !== 'ready') return false;
     try {
       const res = await redis.set(`${this.REDIS_ENDED_PREFIX}${sessionId}`, '1', 'EX', 300, 'NX');
       return res === 'OK';
     } catch {
-      return true;
+      return !failClosed;
     }
   }
 
@@ -165,18 +177,18 @@ export class LiveUsageService {
       if (!redis || redis.status !== 'ready') return;
       await cacheService.withDistributedLock('live_usage_sweep', 14_000, async () => {
         try {
-          const ids = await redis.smembers(this.REDIS_ACTIVE_SET);
-          if (!ids || ids.length === 0) return;
           const nowMs = Date.now();
+          const ids = await redis.zrangebyscore(this.REDIS_ACTIVE_ZSET, '-inf', nowMs, 'LIMIT', 0, 500);
+          if (!ids || ids.length === 0) return;
           for (const id of ids) {
             const raw = await redis.get(`${this.REDIS_SESS_PREFIX}${id}`);
             if (!raw) {
-              await redis.srem(this.REDIS_ACTIVE_SET, id);
+              await redis.zrem(this.REDIS_ACTIVE_ZSET, id);
               continue;
             }
             const s = this.deserializeSession(raw);
             if (!s || s.isEnded) {
-              await redis.srem(this.REDIS_ACTIVE_SET, id);
+              await redis.zrem(this.REDIS_ACTIVE_ZSET, id);
               continue;
             }
             if (s.mediaStartedAt) {
@@ -187,6 +199,9 @@ export class LiveUsageService {
                   this.activeSessions.set(s.sessionId, s);
                 }
                 await this.cutoffSession(s.sessionId);
+              } else {
+                // Re-score in case session deadline was updated
+                await redis.zadd(this.REDIS_ACTIVE_ZSET, cutoffAt, s.sessionId);
               }
             } else if (nowMs - s.startedAt.getTime() > 90_000) {
               await this.cancelSession(s.sessionId, s.deviceId, s.parentSocketId);
@@ -526,6 +541,7 @@ export class LiveUsageService {
       console.log(`[LIVE-USAGE-CLEANUP] Pending session ${sessionId} never connected within 60s; cancelling silently.`);
       await this.cancelSession(sessionId, deviceId, parentSocketId);
     }, 60_000);
+    session.cutoffTimer.unref?.();
 
     this.activeSessions.set(sessionId, session);
     this.deviceToSession.set(deviceId, sessionId);
@@ -536,7 +552,7 @@ export class LiveUsageService {
     this.ensureSweepStarted();
     await this.persistSessionToRedis(session);
 
-    console.log(`[LIVE-USAGE-GRANT] Session ${sessionId} granted for parent ${parentUserId}, device ${deviceId}. Max allowed: ${sessionAllowedMinutes} min (limitedBySessionCap: ${limitedBySessionCap}). Cutoff in ${cutoffDurationMs / 1000}s`);
+    console.log(`[LIVE-USAGE-GRANT] Session ${sessionId} granted for parent hash=${hashId(parentUserId)}, device hash=${hashId(deviceId)}. Max allowed: ${sessionAllowedMinutes} min (limitedBySessionCap: ${limitedBySessionCap}). Cutoff in ${cutoffDurationMs / 1000}s`);
 
     return {
       allowed: true,
@@ -567,8 +583,13 @@ export class LiveUsageService {
       this.persistSessionToRedis(session).catch(() => {});
     } else if (!session && (sessionId || deviceId)) {
       const key = sessionId || deviceId || '';
-      this.findSessionFromRedis(key).then((remote) => {
+      this.findSessionFromRedis(key).then(async (remote) => {
         if (remote && !remote.mediaStartedAt && !remote.isEnded) {
+          const redis = getRedisClient();
+          if (redis && redis.status === 'ready') {
+            const acquired = await redis.set(`live:media_started:${remote.sessionId}`, '1', 'EX', 7200, 'NX').catch(() => null);
+            if (acquired !== 'OK') return;
+          }
           remote.mediaStartedAt = new Date();
           if (childSocketId) {
             remote.childSocketId = childSocketId;

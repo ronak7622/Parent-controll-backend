@@ -4,6 +4,15 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 async function cleanDb() {
+  if ((process.env.NODE_ENV || '').toLowerCase() === 'production') {
+    console.error('[REFUSED] clean_db.ts cannot run when NODE_ENV=production.');
+    process.exit(1);
+  }
+  if (process.env.CONFIRM_CLEAN_DB !== 'YES') {
+    console.error('[REFUSED] Set CONFIRM_CLEAN_DB=YES to run this destructive dev script.');
+    process.exit(1);
+  }
+
   try {
     const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/child_protect_db';
     console.log(`Connecting to MongoDB at: ${mongoUri}`);
@@ -26,12 +35,12 @@ async function cleanDb() {
     // Reset device sync flags
     const deviceResult = await db.collection('devices').updateMany(
       {},
-      { 
-        $set: { 
-          isSyncingPastUsage: false, 
+      {
+        $set: {
+          isSyncingPastUsage: false,
           pastUsageSynced: false,
-          lastUsageSyncTime: null 
-        } 
+          lastUsageSyncTime: null,
+        },
       }
     );
     console.log(`Reset sync status on ${deviceResult.modifiedCount} device documents.`);

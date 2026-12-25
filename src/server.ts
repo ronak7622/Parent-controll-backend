@@ -4,9 +4,10 @@ import http from 'http';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { config } from './config/env';
 import { getR2HealthMetrics } from './services/r2Alert.service';
-import { connectDatabase } from './config/database';
+import { connectDatabase, markDatabaseShuttingDown } from './config/database';
 import { migrateYoutubeAppBlockToAppRule } from './migrations/youtubeAppBlockToAppRule';
 import { runPlanI18nMigration } from './services/PlanMigrationService';
 import { backfillTrialLedgerNormalizedEmail } from './migrations/backfillTrialLedger';
@@ -27,10 +28,10 @@ import { setupWebRtcSignaling } from './signaling/webrtc.signaling';
 import mongoose from 'mongoose';
 import { apiRateLimiter } from './middleware/rateLimiter';
 import { getPrometheusMetrics } from './controllers/metrics.controller';
-import { cacheService, closeRedisClient } from './services/cache.service';
-import { initIngestQueue } from './queues/ingest.queue';
-import { initSubscriptionQueue } from './queues/subscription.queue';
-import { initRazorpayWebhookQueue } from './queues/razorpayWebhook.queue';
+import { cacheService, closeRedisClient, getRedisClient } from './services/cache.service';
+import { initIngestQueue, closeIngestQueue } from './queues/ingest.queue';
+import { initSubscriptionQueue, closeSubscriptionQueue } from './queues/subscription.queue';
+import { initRazorpayWebhookQueue, closeRazorpayWebhookQueue } from './queues/razorpayWebhook.queue';
 import { SubscriptionJob } from './jobs/SubscriptionJob';
 import { processPendingR2Deletes } from './services/r2.service';
 
@@ -56,7 +57,7 @@ const stripMongoOperators = (obj: any): any => {
     return obj;
   }
   for (const key of Object.keys(obj)) {
-    if (key.startsWith('$') || key.includes('.')) {
+    if (key.startsWith('$') || key.includes('.') || key === '__proto__' || key === 'constructor' || key === 'prototype') {
       delete obj[key];
     } else {
       obj[key] = stripMongoOperators(obj[key]);
@@ -64,12 +65,6 @@ const stripMongoOperators = (obj: any): any => {
   }
   return obj;
 };
-app.use((req, _res, next) => {
-  if (req.query && typeof req.query === 'object') stripMongoOperators(req.query);
-  if (req.body && typeof req.body === 'object') stripMongoOperators(req.body);
-  next();
-});
-
 // Core HTTP security headers (equivalent to helmet defaults, zero extra dependency)
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -121,7 +116,8 @@ app.use(
         ? allowedOriginsEnv
         : config.env === 'production'
           ? defaultProdOrigins
-          : '*',
+          : true,
+    credentials: true,
   })
 );
 const largeJsonParser = express.json({ limit: '15mb' });
@@ -139,23 +135,45 @@ app.use('/api/child', largeJsonParser);
 app.use(defaultJsonParser);
 app.use(express.urlencoded({ limit: '2mb', extended: true }));
 
+// Run NoSQL operator sanitization AFTER body parsers so req.body is actually sanitized
+// (req.rawBody Buffer for Razorpay HMAC webhook verification is unaffected)
+app.use((req, _res, next) => {
+  if (req.query && typeof req.query === 'object') stripMongoOperators(req.query);
+  if (req.body && typeof req.body === 'object') stripMongoOperators(req.body);
+  next();
+});
+
 // Health & Readiness Checks BEFORE apiRateLimiter so LB/orchestrator probes never get 429'd
 app.get(['/health', '/api/health'], (req, res) => {
   const dbConnected = mongoose.connection.readyState === 1;
+  const redisClient = config.redisUri ? getRedisClient() : null;
+  const redisStatus = config.redisUri ? (redisClient?.status || 'disconnected') : 'not_configured';
+  const redisHealthy = !config.redisUri || redisStatus === 'ready';
   const r2 = getR2HealthMetrics();
+  const isHealthy = dbConnected && redisHealthy && r2.status === 'healthy';
   res.status(dbConnected ? 200 : 503).json({
-    status: dbConnected && r2.status === 'healthy' ? 'online' : 'degraded',
+    status: isHealthy ? 'online' : 'degraded',
     system: 'Child Protect Backend API Engine (10M+ Scalable)',
     dbConnected,
+    redis: {
+      configured: Boolean(config.redisUri),
+      status: redisStatus,
+      healthy: redisHealthy,
+    },
     r2,
     timestamp: new Date().toISOString(),
   });
 });
 
 app.get(['/ready', '/api/ready'], (req, res) => {
-  const isReady = mongoose.connection.readyState === 1;
+  const dbReady = mongoose.connection.readyState === 1;
+  const requireRedis = config.env === 'production' && Boolean(config.redisUri);
+  const redisReady = !requireRedis || getRedisClient()?.status === 'ready';
+  const isReady = dbReady && redisReady;
   res.status(isReady ? 200 : 503).json({
     ready: isReady,
+    dbReady,
+    redisReady,
     status: isReady ? 'READY' : 'NOT_READY',
   });
 });
@@ -176,7 +194,12 @@ app.get('/metrics', (req, res, next) => {
     const authHeader = String(req.headers.authorization || '');
     const ip = String(req.ip || '');
     const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-    const hasSecret = expectedSecret.length > 0 && authHeader === `Bearer ${expectedSecret}`;
+    const expectedBuf = Buffer.from(`Bearer ${expectedSecret}`);
+    const providedBuf = Buffer.from(authHeader);
+    const hasSecret =
+      expectedSecret.length > 0 &&
+      expectedBuf.length === providedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, providedBuf);
     if (!hasSecret && !isLoopback) {
       return res.status(403).json({ success: false, message: 'Forbidden' });
     }
@@ -217,7 +240,15 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // Process-level Crash Safeguards
 process.on('unhandledRejection', (reason: any) => {
-  console.error('[UNHANDLED-REJECTION] Suppressed promise rejection:', reason?.stack || reason?.message || reason);
+  console.error(
+    JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'error',
+      event: 'unhandledRejection',
+      message: reason?.message || String(reason),
+      stack: reason?.stack || undefined,
+    })
+  );
 });
 
 process.on('uncaughtException', (error: Error) => {
@@ -244,50 +275,74 @@ const startServer = async () => {
   await cacheService.withDistributedLock('startup_migrations', 120_000, async () => {
     await migrateYoutubeAppBlockToAppRule();
     await backfillTrialLedgerNormalizedEmail();
-    try {
-      await TrialLedger.syncIndexes();
-    } catch (indexErr: any) {
-      console.warn('[TrialLedger-Index-Sync] Warning syncing indexes:', indexErr?.message);
-    }
-    try {
-      const existingOrderIndexes = await Order.collection.indexes().catch(() => []);
-      for (const idx of existingOrderIndexes) {
-        const k = idx?.key || {};
-        const keys = Object.keys(k);
-        if (idx?.unique === true && keys.length === 1 && keys[0] === 'providerPurchaseToken' && idx.name) {
-          await Order.collection.dropIndex(idx.name).catch(() => {});
-          console.warn(`[Order-Index-Sync] Dropped legacy single-field unique index: ${idx.name}`);
+    if (process.env.NODE_ENV !== 'production') {
+      try {
+        await TrialLedger.syncIndexes();
+      } catch (indexErr: any) {
+        console.warn('[TrialLedger-Index-Sync] Warning syncing indexes:', indexErr?.message);
+      }
+      try {
+        const existingOrderIndexes = await Order.collection.indexes().catch(() => []);
+        for (const idx of existingOrderIndexes) {
+          const k = idx?.key || {};
+          const keys = Object.keys(k);
+          if (idx?.unique === true && keys.length === 1 && keys[0] === 'providerPurchaseToken' && idx.name) {
+            await Order.collection.dropIndex(idx.name).catch(() => {});
+            console.warn(`[Order-Index-Sync] Dropped legacy single-field unique index: ${idx.name}`);
+          }
+        }
+        await Order.syncIndexes();
+      } catch (orderIndexErr: any) {
+        console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
+      }
+      try {
+        await WebhookEvent.syncIndexes();
+      } catch (webhookIndexErr: any) {
+        console.warn('[WebhookEvent-Index-Sync] Warning syncing indexes:', webhookIndexErr?.message);
+      }
+      try {
+        const notifIndexes = await ChildNotification.collection.indexes().catch(() => []);
+        for (const idx of notifIndexes) {
+          const k = idx?.key || {};
+          if (idx?.unique === true && ('title' in k || 'body' in k) && idx.name) {
+            await ChildNotification.collection.dropIndex(idx.name).catch(() => {});
+            console.warn(`[ChildNotification-Index-Sync] Dropped legacy encrypted-field unique index: ${idx.name}`);
+          }
+        }
+        await ChildNotification.syncIndexes();
+      } catch (notifErr: any) {
+        console.warn('[ChildNotification-Index-Sync] Warning syncing indexes:', notifErr?.message);
+      }
+      await MediaCapture.syncIndexes().catch((e: any) => console.warn('[MediaCapture-Index-Sync]', e?.message));
+      await Recording.syncIndexes().catch((e: any) => console.warn('[Recording-Index-Sync]', e?.message));
+      await Device.syncIndexes().catch((e: any) => console.warn('[Device-Index-Sync]', e?.message));
+      await Contact.syncIndexes().catch((e: any) => console.warn('[Contact-Index-Sync]', e?.message));
+      await YouTubeSession.syncIndexes().catch((e: any) => console.warn('[YouTubeSession-Index-Sync]', e?.message));
+      await WifiLog.syncIndexes().catch((e: any) => console.warn('[WifiLog-Index-Sync]', e?.message));
+      await InternetLog.syncIndexes().catch((e: any) => console.warn('[InternetLog-Index-Sync]', e?.message));
+      const additionalIndexModels = [
+        'AppUsage',
+        'AppSession',
+        'BrowserHistory',
+        'CallLog',
+        'CallRecording',
+        'ChatMessage',
+        'ChildMessage',
+        'DrivingTrip',
+        'KeyboardLog',
+        'LocationLog',
+        'User',
+        'Subscription',
+      ];
+      for (const modelName of additionalIndexModels) {
+        const m = mongoose.models[modelName];
+        if (m) {
+          await m.syncIndexes().catch((e: any) => console.warn(`[${modelName}-Index-Sync]`, e?.message));
         }
       }
-      await Order.syncIndexes();
-    } catch (orderIndexErr: any) {
-      console.warn('[Order-Index-Sync] Warning syncing indexes:', orderIndexErr?.message);
+    } else {
+      console.log('[Index-Sync] Skipping automatic syncIndexes() in production.');
     }
-    try {
-      await WebhookEvent.syncIndexes();
-    } catch (webhookIndexErr: any) {
-      console.warn('[WebhookEvent-Index-Sync] Warning syncing indexes:', webhookIndexErr?.message);
-    }
-    try {
-      const notifIndexes = await ChildNotification.collection.indexes().catch(() => []);
-      for (const idx of notifIndexes) {
-        const k = idx?.key || {};
-        if (idx?.unique === true && ('title' in k || 'body' in k) && idx.name) {
-          await ChildNotification.collection.dropIndex(idx.name).catch(() => {});
-          console.warn(`[ChildNotification-Index-Sync] Dropped legacy encrypted-field unique index: ${idx.name}`);
-        }
-      }
-      await ChildNotification.syncIndexes();
-    } catch (notifErr: any) {
-      console.warn('[ChildNotification-Index-Sync] Warning syncing indexes:', notifErr?.message);
-    }
-    await MediaCapture.syncIndexes().catch((e: any) => console.warn('[MediaCapture-Index-Sync]', e?.message));
-    await Recording.syncIndexes().catch((e: any) => console.warn('[Recording-Index-Sync]', e?.message));
-    await Device.syncIndexes().catch((e: any) => console.warn('[Device-Index-Sync]', e?.message));
-    await Contact.syncIndexes().catch((e: any) => console.warn('[Contact-Index-Sync]', e?.message));
-    await YouTubeSession.syncIndexes().catch((e: any) => console.warn('[YouTubeSession-Index-Sync]', e?.message));
-    await WifiLog.syncIndexes().catch((e: any) => console.warn('[WifiLog-Index-Sync]', e?.message));
-    await InternetLog.syncIndexes().catch((e: any) => console.warn('[InternetLog-Index-Sync]', e?.message));
     // Run i18n migration for plans and addons under the distributed startup lock
     await runPlanI18nMigration();
   });
@@ -296,62 +351,63 @@ const startServer = async () => {
   await initRazorpayWebhookQueue();
 
   const backgroundTimers: NodeJS.Timeout[] = [];
+  const enableCronWorker = process.env.ENABLE_CRON_WORKER !== 'false';
 
-  // Run continuous storage auto-delete check every 60 seconds (1 min)
-  backgroundTimers.push(setInterval(async () => {
-    try {
-      await cacheService.withDistributedLock('cron_auto_delete_settings', 55_000, async () => {
+  if (enableCronWorker) {
+    // Run continuous storage auto-delete check every 60 seconds (1 min)
+    // (processAutoDeleteSettings holds its own distributed lock 'auto_delete_settings')
+    backgroundTimers.push(setInterval(async () => {
+      try {
         await SubscriptionJob.processAutoDeleteSettings();
-      });
-    } catch (err: any) {
-      console.error('[AUTO-DELETE-INTERVAL-ERROR]', err?.message);
-    }
-  }, 60000));
+      } catch (err: any) {
+        console.error('[AUTO-DELETE-INTERVAL-ERROR]', err?.message);
+      }
+    }, 60000));
 
-  // Run payment reconciliation for stuck 'processing' Razorpay orders every 2 minutes
-  backgroundTimers.push(setInterval(async () => {
-    try {
-      await cacheService.withDistributedLock('cron_payment_reconcile', 110_000, async () => {
+    // Run payment reconciliation for stuck 'processing' Razorpay orders every 2 minutes
+    // (processPaymentReconciliation holds its own distributed lock 'reconcile')
+    backgroundTimers.push(setInterval(async () => {
+      try {
         await SubscriptionJob.processPaymentReconciliation();
-      });
-    } catch (err: any) {
-      console.error('[PAYMENT-RECONCILE-INTERVAL-ERROR]', err?.message);
-    }
-  }, 120000));
+      } catch (err: any) {
+        console.error('[PAYMENT-RECONCILE-INTERVAL-ERROR]', err?.message);
+      }
+    }, 120000));
 
-  // Fallback reconciliation for multi-day pending Razorpay refunds (if refund.processed/failed webhook was missed) every 15 minutes
-  backgroundTimers.push(setInterval(async () => {
-    try {
-      await cacheService.withDistributedLock('cron_refund_reconcile', 120_000, async () => {
-        await SubscriptionJob.processPendingRefundReconciliation();
-      });
-    } catch (err: any) {
-      console.error('[REFUND-RECONCILE-INTERVAL-ERROR]', err?.message);
-    }
-  }, 900000));
+    // Fallback reconciliation for multi-day pending Razorpay refunds (if refund.processed/failed webhook was missed) every 15 minutes
+    backgroundTimers.push(setInterval(async () => {
+      try {
+        await cacheService.withDistributedLock('cron_refund_reconcile', 120_000, async () => {
+          await SubscriptionJob.processPendingRefundReconciliation();
+        });
+      } catch (err: any) {
+        console.error('[REFUND-RECONCILE-INTERVAL-ERROR]', err?.message);
+      }
+    }, 900000));
 
-  // Run verification for devices with admin disabled (confirms true uninstallation vs permission toggle) every 60 seconds
-  backgroundTimers.push(setInterval(async () => {
-    try {
-      await cacheService.withDistributedLock('cron_pending_app_removals', 55_000, async () => {
+    // Run verification for devices with admin disabled (confirms true uninstallation vs permission toggle) every 60 seconds
+    // (processPendingAppRemovals holds its own distributed lock 'pending_app_removals')
+    backgroundTimers.push(setInterval(async () => {
+      try {
         const { processPendingAppRemovals } = require('./controllers/device.controller');
         await processPendingAppRemovals();
-      });
-    } catch (err: any) {
-      console.error('[PROCESS-PENDING-REMOVALS-INTERVAL-ERROR]', err?.message);
-    }
-  }, 60000));
+      } catch (err: any) {
+        console.error('[PROCESS-PENDING-REMOVALS-INTERVAL-ERROR]', err?.message);
+      }
+    }, 60000));
 
-  // Retry failed R2 deletions every 5 minutes (10M-scale safety net; 0 DB overhead when no failures)
-  backgroundTimers.push(setInterval(async () => {
-    try {
-      await cacheService.withDistributedLock('cron_r2_pending_deletes', 120_000, async () => {
+    // Retry failed R2 deletions every 5 minutes (10M-scale safety net; 0 DB overhead when no failures)
+    // (processPendingR2Deletes holds its own distributed lock 'r2_pending_deletes')
+    backgroundTimers.push(setInterval(async () => {
+      try {
         await processPendingR2Deletes();
-      });
-    } catch (err: any) {
-      console.error('[R2-RETRY-INTERVAL-ERROR]', err?.message);
-    }
-  }, 300000));
+      } catch (err: any) {
+        console.error('[R2-RETRY-INTERVAL-ERROR]', err?.message);
+      }
+    }, 300000));
+  } else {
+    console.log('[CRON-WORKER] Disabled on this instance (ENABLE_CRON_WORKER=false).');
+  }
 
   server.listen(config.port, '0.0.0.0', () => {
     console.log(`=======================================================`);
@@ -367,6 +423,7 @@ const startServer = async () => {
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markDatabaseShuttingDown();
     console.log(`[SHUTDOWN] Received ${signal}. Draining connections cleanly...`);
     for (const t of backgroundTimers) {
       clearInterval(t);
@@ -376,6 +433,11 @@ const startServer = async () => {
     try {
       await new Promise<void>((resolve) => io.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.all([
+        closeIngestQueue(),
+        closeSubscriptionQueue(),
+        closeRazorpayWebhookQueue(),
+      ]);
       await closeRedisClient();
       await mongoose.disconnect();
       console.log('[SHUTDOWN] Clean shutdown completed.');

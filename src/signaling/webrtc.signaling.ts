@@ -54,6 +54,7 @@ const isSocketAuthorizedForDevice = (socket: Socket, targetDeviceId?: string): b
 
 const verifySocketAuthActive = async (auth: any): Promise<boolean> => {
   if (!auth) return false;
+  if (auth.kind === 'refresh') return false;
   if (auth.kind === 'device') {
     if (!auth.deviceId) return false;
     const key = `dev_auth:${auth.deviceId}`;
@@ -82,13 +83,8 @@ const verifySocketAuthActive = async (auth: any): Promise<boolean> => {
       await cacheService.set(sessKey, dbUser.currentSessionId, 3600).catch(() => {});
       return dbUser.currentSessionId === auth.sessionId;
     }
-    const existsKey = `user_exists_${uid}`;
-    const cachedExists = await cacheService.get<boolean>(existsKey);
-    if (cachedExists === true) return true;
-    if (cachedExists === false) return false;
-    const exists = await User.exists({ _id: uid });
-    await cacheService.set(existsKey, Boolean(exists), exists ? 300 : 60).catch(() => {});
-    return Boolean(exists);
+    // Reject legacy parent JWTs missing sessionId (matches HTTP authenticateJwt)
+    return false;
   } catch {
     return false;
   }
@@ -155,9 +151,18 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
   signalingNamespace.use(async (socket: Socket, next: (err?: Error) => void) => {
     try {
       const authHeader = socket.handshake.headers?.authorization;
-      let token = socket.handshake.auth?.token || socket.handshake.query?.token;
+      let token = socket.handshake.auth?.token;
       if (!token && authHeader && authHeader.startsWith('Bearer ')) {
         token = authHeader.substring(7);
+      }
+      if (!token && typeof socket.handshake.headers?.cookie === 'string') {
+        const cookieMatch = socket.handshake.headers.cookie
+          .split(';')
+          .map((c) => c.trim())
+          .find((c) => c.startsWith('parent_auth_session='));
+        if (cookieMatch) {
+          token = decodeURIComponent(cookieMatch.slice('parent_auth_session='.length));
+        }
       }
 
       if (token) {
@@ -392,7 +397,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
 
     socket.on('device-app-removed', async (data: any) => {
       const devId = data?.deviceId || socket.data.deviceId;
-      if (!devId || !isSocketAuthorizedForDevice(socket, devId)) {
+      if (socket.data.role !== 'child' || !devId || !isSocketAuthorizedForDevice(socket, devId)) {
         console.warn(`[WEBRTC-APP-REMOVED] Unauthorized socket emit rejected for ${devId}`);
         return;
       }
@@ -738,10 +743,10 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
       await broadcastToDeviceRooms(deviceId, sessionId, 'recording-started', data);
     });
 
-    // Remote Commands (Screenshot, Disconnect, etc.)
+    // Remote Commands (Screenshot, Disconnect, etc.) — parent role only
     socket.on('remote-command', (data: any) => {
       const deviceId = data?.deviceId;
-      if (!deviceId || !isSocketAuthorizedForDevice(socket, deviceId)) return;
+      if (!deviceId || socket.data.role !== 'parent' || !isSocketAuthorizedForDevice(socket, deviceId)) return;
       console.log(`[WEBRTC-COMMAND] Relaying command for device: ${deviceId}, command: ${data?.command}`);
       socket.to(deviceId).emit('remote-command', data);
     });
@@ -877,7 +882,7 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         if (!isSocketAuthorizedForDevice(socket, deviceId)) return;
         const redis = getRedisClient();
         if (redis && redis.status === 'ready' && socket.data?.role === 'child') {
-          redis.expire(`${CHILD_ONLINE_PREFIX}${deviceId}`, 120).catch(() => {});
+          redis.expire(`${CHILD_ONLINE_PREFIX}${deviceId}`, 180).catch(() => {});
         }
         if (!resolveLocalAck(undefined, deviceId, data) && ackPubRedis && ackPubRedis.status === 'ready') {
           ackPubRedis.publish(ACK_RELAY_CHANNEL, JSON.stringify({ deviceId, data })).catch(() => {});

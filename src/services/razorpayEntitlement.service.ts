@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { AddonPlan } from '../models/AddonPlan';
 import { Device } from '../models/Device';
 import { LiveUsage } from '../models/LiveUsage';
@@ -7,6 +8,7 @@ import { getRedisClient } from './cache.service';
 import { applyEntitlement } from './entitlement.service';
 import { sendFcmDataCommand } from './fcm.service';
 import { getSignalingIo } from '../signaling/webrtc.signaling';
+import { config } from '../config/env';
 import { fetchRazorpayOrderPayments, fetchRazorpayPayment, refundRazorpayPayment } from './razorpay.service';
 import { sendNotificationFromOrders } from './paymentNotification.service';
 
@@ -68,10 +70,16 @@ export async function withRazorpayLock<T>(
 
   const redis = getRedisClient();
   const redisKey = `rzp:lock:${lockKey}`;
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(4).toString('hex').slice(0, 6)}`;
   let acquiredRedis = false;
 
   try {
+    if (config.env === 'production' && config.redisUri && (!redis || redis.status !== 'ready')) {
+      const err: any = new Error('Payment lock service temporarily unavailable; please retry.');
+      err.status = 503;
+      err.statusCode = 503;
+      throw err;
+    }
     if (redis && redis.status === 'ready') {
       for (let i = 0; i < 50; i++) {
         try {
@@ -212,8 +220,8 @@ export async function resolveAndGrantRazorpayOrderGroup(
         if (rzpPay.order_id && providerOrderId && rzpPay.order_id !== providerOrderId) {
           throw new PaymentMismatchError('Gateway payment order ID does not match requested order.');
         }
-        if (rzpPay.status === 'failed' || rzpPay.status === 'refunded') {
-          throw new PaymentMismatchError(`Gateway payment is in invalid state: ${rzpPay.status}`);
+        if (rzpPay.status && rzpPay.status !== 'captured') {
+          throw new PaymentMismatchError(`Gateway payment is not captured yet (state: ${rzpPay.status})`);
         }
         if (typeof rzpPay.amount === 'number') verifiedPayAmt = rzpPay.amount;
         if (typeof rzpPay.currency === 'string') verifiedPayCurr = rzpPay.currency;
@@ -380,6 +388,7 @@ export async function resolveAndGrantRazorpayOrderGroup(
               await addonOrd.save().catch(() => {});
             } catch (aErr: any) {
               console.error('[RazorpayEntitlement] Linked addon apply failed:', aErr?.message);
+              throw aErr;
             }
           }
         }
