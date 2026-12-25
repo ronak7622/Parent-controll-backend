@@ -10,6 +10,8 @@ import {
   createAdminBlog,
   updateAdminBlog,
   deleteAdminBlog,
+  blogImageUploadMiddleware,
+  uploadAdminBlogImage,
 } from '../controllers/blog.controller';
 import {
   authenticateFirebase,
@@ -272,6 +274,7 @@ router.get('/blogs/:slug', getPublicBlogBySlug);
 
 // Admin Blog CRUD (Protected by requireAdmin + ADMIN_EMAILS)
 router.get('/admin/blogs', requireAdmin, getAdminBlogs);
+router.post('/admin/blogs/upload-image', requireAdmin, blogImageUploadMiddleware, uploadAdminBlogImage);
 router.post('/admin/blogs', requireAdmin, createAdminBlog);
 router.put('/admin/blogs/:id', requireAdmin, updateAdminBlog);
 router.delete('/admin/blogs/:id', requireAdmin, deleteAdminBlog);

@@ -1,6 +1,10 @@
-import { Request, Response } from 'express';
+import crypto from 'crypto';
+import { Request, Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
+import multer from 'multer';
 import { Blog, IBlogTranslation } from '../models/Blog';
+import { config } from '../config/env';
+import { uploadDirectBuffer } from '../services/r2.service';
 import { normalizeLangCode } from '../utils/lang';
 import { sanitizeBlogHtml } from '../utils/htmlSanitizer';
 
@@ -330,5 +334,77 @@ export const deleteAdminBlog = async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[BlogController] deleteAdminBlog error:', err?.message || err);
     return res.status(500).json({ success: false, message: 'Failed to delete blog post' });
+  }
+};
+
+const MAX_BLOG_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
+const ALLOWED_BLOG_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+const blogImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_BLOG_IMAGE_BYTES },
+  fileFilter: (_req, file, cb) => {
+    if (!ALLOWED_BLOG_IMAGE_MIMES.has((file.mimetype || '').toLowerCase())) {
+      return cb(new Error('Only JPG, PNG, and WebP images are allowed.'));
+    }
+    cb(null, true);
+  },
+}).single('image');
+
+function detectImageFormat(buf: Buffer): { ext: string; mime: string } | null {
+  if (buf.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
+export const blogImageUploadMiddleware = (req: Request, res: Response, next: NextFunction) => {
+  blogImageUpload(req, res, (err: any) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(400).json({ success: false, message: 'Image must be 5 MB or smaller.' });
+    }
+    return res.status(400).json({ success: false, message: err?.message || 'Invalid image upload.' });
+  });
+};
+
+export const uploadAdminBlogImage = async (req: Request, res: Response) => {
+  try {
+    const file = (req as any).file as Express.Multer.File | undefined;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      return res.status(400).json({ success: false, message: 'Missing image file in field "image".' });
+    }
+    if (file.buffer.length > MAX_BLOG_IMAGE_BYTES) {
+      return res.status(400).json({ success: false, message: 'Image must be 5 MB or smaller.' });
+    }
+    const detected = detectImageFormat(file.buffer);
+    if (!detected) {
+      return res.status(400).json({ success: false, message: 'Invalid image content. Only JPG, PNG, and WebP are allowed.' });
+    }
+    const hash = crypto.randomBytes(16).toString('hex');
+    const key = `blog-covers/${hash}.${detected.ext}`;
+    const storedKey = await uploadDirectBuffer(file.buffer, key, detected.mime);
+    const publicBase = (config.cdnPublicDomain || config.r2.publicDomain || '').replace(/\/+$/, '');
+    const url = publicBase ? `${publicBase}/${storedKey.replace(/^\/+/, '')}` : `/${storedKey.replace(/^\/+/, '')}`;
+    return res.json({ success: true, url });
+  } catch (err: any) {
+    console.error('[BlogController] uploadAdminBlogImage error:', err?.message || err);
+    return res.status(500).json({ success: false, message: 'Failed to upload blog cover image.' });
   }
 };
