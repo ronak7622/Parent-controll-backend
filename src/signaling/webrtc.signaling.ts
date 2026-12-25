@@ -990,21 +990,11 @@ export const setupWebRtcSignaling = (httpServer: HttpServer): SocketIOServer => 
         }
         const isStillPresent = await isChildInRoom(devId);
         if (!isStillPresent) {
-          console.log(`[WEBRTC-DISCONNECT] Child socket disconnected and no other child sockets in room for device ${devId}. Marking device offline.`);
-          try {
-            const now = new Date();
-            await Device.updateMany(
-              { $or: [{ deviceId: devId }, ...(mongoose.isValidObjectId(devId) ? [{ _id: devId }] : [])] },
-              { $set: { isOnline: false } }
-            );
-            signalingNamespace.to(devId).emit('device-status-changed', {
-              deviceId: devId,
-              isOnline: false,
-              lastSeenAt: now.toISOString(),
-            });
-          } catch (err: any) {
-            console.error(`[WEBRTC-DISCONNECT] Error marking child device offline:`, err?.message);
-          }
+          // Do NOT aggressively flip Device.isOnline = false on a transient Socket.IO disconnect
+          // (Android Doze mode / screen-off / Wi-Fi blip drops the socket even while the device
+          // still has internet and can be woken instantly via FCM). Online/offline status is driven
+          // by explicit device offline reports (NetworkCallback / app removed) and lastSeenAt freshness.
+          console.log(`[WEBRTC-DISCONNECT] Child socket disconnected (no other sockets in room) for device ${devId}; keeping heartbeat-derived online state.`);
         }
       }
     });
