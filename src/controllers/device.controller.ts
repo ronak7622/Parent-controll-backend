@@ -1056,7 +1056,7 @@ export const getParentDevices = async (req: AuthRequest, res: Response) => {
   try {
     const parentUserId = req.user?.userId;
     const options = await ConfigService.getMergedOptions();
-    const thresholdSec = Number(options?.onlineThresholdSeconds) || 150;
+    const thresholdSec = Number(options?.onlineThresholdSeconds) || 1500;
 
     if (!parentUserId) {
       return res.status(401).json({
@@ -1601,7 +1601,7 @@ export const getDeviceDetails = async (req: any, res: Response) => {
       return res.status(404).json({ success: false, message: 'Device not found' });
     }
     const options = await ConfigService.getMergedOptions();
-    const thresholdSec = Number(options?.onlineThresholdSeconds) || 150;
+    const thresholdSec = Number(options?.onlineThresholdSeconds) || 1500;
     const enriched = enrichDeviceWithOnlineStatus(device, thresholdSec);
     return res.json(enriched);
   } catch (error: any) {
