@@ -125,8 +125,13 @@ export const generatePairingCode = async (req: any, res: Response) => {
       return res.status(401).json({ success: false, message: 'Parent authentication required' });
     }
 
-    // Always generate cryptographically secure pairing code server-side (ignore client-supplied code)
-    let code = crypto.randomInt(100000, 1000000).toString();
+    // Prefer server-generated 6-digit CSPRNG code, but honor a valid client-supplied 6-digit code
+    // (used by live Flutter parent_app builds that display/poll the locally generated code).
+    // Collision check below guarantees no clash with another parent's active pairing session.
+    const sanitizedCustomCode = (typeof customCode === 'string' && /^\d{6}$/.test(customCode.trim()))
+      ? customCode.trim()
+      : null;
+    let code = sanitizedCustomCode || crypto.randomInt(100000, 1000000).toString();
     let encCode = encryptDeterministic(code, 'system_pairing');
     const pairingCodeExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const isObjId = mongoose.isValidObjectId(deviceId);
