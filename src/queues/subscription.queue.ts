@@ -11,6 +11,8 @@ import { cacheService, getRedisClient } from '../services/cache.service';
 import { ConfigService } from '../services/ConfigService';
 import { SubscriptionJob } from '../jobs/SubscriptionJob';
 import { buildBullMqConnectionOptions } from './bullmqConnection';
+import { isGooglePlayConfigured, listVoidedPurchases } from '../services/googlePlay.service';
+import { processVoidedGooglePlayPurchase } from '../controllers/payment.controller';
 
 let subscriptionQueue: Queue | null = null;
 let subscriptionWorker: Worker | null = null;
@@ -688,6 +690,62 @@ const processSubscriptionJobs = async () => {
   });
 };
 
+const GPLAY_VOIDED_CURSOR_KEY = 'gplay:voided:last_scan_ms';
+
+/**
+ * Hourly safety-net reconciliation for Google Play refunds/voided purchases.
+ * Real-time RTDN webhook remains primary; this catches any delayed or dropped events
+ * with ~1-2 API calls/hour even at 10M+ scale.
+ */
+export const syncGooglePlayVoidedPurchases = async () => {
+  if (!isGooglePlayConfigured()) return;
+
+  await cacheService.withDistributedLock('gplay_voided_reconcile', 5 * 60_000, async () => {
+    const endTimeMs = Date.now();
+    const defaultLookbackMs = 24 * 60 * 60 * 1000; // 24h on first boot
+    const overlapMs = 10 * 60 * 1000; // 10 min overlap for clock skew safety
+    let startTimeMs = endTimeMs - defaultLookbackMs;
+
+    const redis = getRedisClient();
+    if (redis) {
+      try {
+        const saved = await redis.get(GPLAY_VOIDED_CURSOR_KEY);
+        const parsed = saved ? Number(saved) : NaN;
+        if (Number.isFinite(parsed) && parsed > 0 && parsed < endTimeMs) {
+          startTimeMs = Math.max(endTimeMs - 29 * 24 * 60 * 60 * 1000, parsed - overlapMs);
+        }
+      } catch (_) {}
+    }
+
+    const voidedList = await listVoidedPurchases({ startTimeMs, endTimeMs });
+    let reconciled = 0;
+
+    for (const item of voidedList) {
+      if (!item.orderId && !item.purchaseToken) continue;
+      try {
+        const res = await processVoidedGooglePlayPurchase({
+          orderId: item.orderId,
+          purchaseToken: item.purchaseToken,
+          reason: 'Google Play refund/void (reconciled)',
+        });
+        if (res.handled) reconciled++;
+      } catch (err: any) {
+        console.error(`[GPLAY-VOIDED-RECONCILE-ITEM-ERR] orderId=${item.orderId}:`, err?.message);
+      }
+    }
+
+    if (redis) {
+      try {
+        await redis.set(GPLAY_VOIDED_CURSOR_KEY, String(endTimeMs), 'EX', 30 * 24 * 60 * 60);
+      } catch (_) {}
+    }
+
+    if (voidedList.length > 0 || reconciled > 0) {
+      console.log(`[GPLAY-VOIDED-RECONCILE] Scanned ${voidedList.length} voided purchase(s), newly reconciled ${reconciled}.`);
+    }
+  });
+};
+
 export const initSubscriptionQueue = async () => {
   if (!config.redisUri) {
     console.warn('[SUBSCRIPTION-QUEUE-WARN] REDIS_URI not configured. Running in-memory interval fallback (60s).');
@@ -705,6 +763,10 @@ export const initSubscriptionQueue = async () => {
       'subscription-scan',
       async (job: Job) => {
         console.log(`[SUBSCRIPTION-QUEUE] Running scheduled job: ${job.name}`);
+        if (job.name === 'gplay-voided-purchases-job') {
+          await syncGooglePlayVoidedPurchases();
+          return;
+        }
         await processSubscriptionJobs();
       },
       { connection }
@@ -732,7 +794,24 @@ export const initSubscriptionQueue = async () => {
       }
     );
 
-    console.log(`[SUBSCRIPTION-QUEUE] Job Scheduler initialized. Interval: ${scanMs}ms`);
+    const gplayVoidedScanMs = Number(process.env.GPLAY_VOIDED_SCAN_MS) || 60 * 60 * 1000;
+    await subscriptionQueue.upsertJobScheduler(
+      'gplay-voided-purchases-scheduler',
+      { every: gplayVoidedScanMs },
+      {
+        name: 'gplay-voided-purchases-job',
+        data: {},
+      }
+    );
+
+    // Run once shortly after boot so any delayed refund from before restart is caught immediately.
+    setTimeout(() => {
+      syncGooglePlayVoidedPurchases().catch((err: any) =>
+        console.error('[GPLAY-VOIDED-BOOT-SYNC-ERR]', err?.message)
+      );
+    }, 30_000).unref();
+
+    console.log(`[SUBSCRIPTION-QUEUE] Job Scheduler initialized. Interval: ${scanMs}ms (GPlay voided reconcile: ${gplayVoidedScanMs}ms)`);
   } catch (err: any) {
     console.warn('[SUBSCRIPTION-QUEUE-ERROR] Failed to initialize subscription queue:', err.message);
   }

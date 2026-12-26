@@ -330,3 +330,55 @@ export async function consumeProductPurchase(
     return false;
   }
 }
+
+export interface VoidedGooglePlayPurchase {
+  orderId?: string;
+  purchaseToken?: string;
+  voidedTimeMillis?: string;
+  voidedSource?: number;
+  voidedReason?: number;
+}
+
+/**
+ * Lists Google Play voided (refunded / revoked / charged-back) purchases in a time window.
+ * type=1 includes both one-time in-app products and subscriptions.
+ * Paginates cleanly via nextPageToken; at 10M+ scale returns only voided items (typically 1-2 API calls/hour).
+ */
+export async function listVoidedPurchases(params: {
+  startTimeMs: number;
+  endTimeMs: number;
+}): Promise<VoidedGooglePlayPurchase[]> {
+  if (!isGooglePlayConfigured()) return [];
+
+  const publisher = getAndroidPublisher();
+  const packageName = config.googlePlay.packageName;
+  const results: VoidedGooglePlayPurchase[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < 20; page++) {
+    const resp = await publisher.purchases.voidedpurchases.list({
+      packageName,
+      startTime: String(Math.floor(params.startTimeMs)),
+      endTime: String(Math.floor(params.endTimeMs)),
+      maxResults: 1000,
+      type: 1,
+      ...(pageToken ? { token: pageToken } : {}),
+    });
+
+    const items = resp.data?.voidedPurchases || [];
+    for (const item of items) {
+      results.push({
+        orderId: item.orderId || undefined,
+        purchaseToken: item.purchaseToken || undefined,
+        voidedTimeMillis: item.voidedTimeMillis || undefined,
+        voidedSource: item.voidedSource ?? undefined,
+        voidedReason: item.voidedReason ?? undefined,
+      });
+    }
+
+    pageToken = resp.data?.tokenPagination?.nextPageToken || undefined;
+    if (!pageToken || items.length === 0) break;
+  }
+
+  return results;
+}

@@ -1765,6 +1765,109 @@ export const recordGoogleFailedPurchase = async (req: Request, res: Response) =>
  * Manual renewal architecture: auto-renew subscription renewals are removed.
  * Handles VOIDED_PURCHASE notifications to mark orders refunded and revoke entitlements.
  */
+/**
+ * Idempotent voided-purchase processor shared by both real-time Google Play RTDN webhooks
+ * and the hourly voidedpurchases.list reconciliation job.
+ */
+export async function processVoidedGooglePlayPurchase(params: {
+  orderId?: string;
+  purchaseToken?: string;
+  reason?: string;
+}): Promise<{ handled: boolean; alreadyRefunded: boolean }> {
+  const { orderId, purchaseToken, reason = 'Google Play refund/void' } = params;
+  const filter: any = {};
+  if (orderId && purchaseToken) {
+    filter.$or = [{ providerPurchaseToken: purchaseToken }, { providerOrderId: orderId }];
+  } else if (orderId) {
+    filter.providerOrderId = orderId;
+  } else if (purchaseToken) {
+    filter.providerPurchaseToken = purchaseToken;
+  }
+
+  if (Object.keys(filter).length === 0) {
+    return { handled: false, alreadyRefunded: false };
+  }
+
+  const lockKey = purchaseToken ? `gplay:${purchaseToken}` : `gplay:order:${orderId}`;
+  let result = { handled: false, alreadyRefunded: false };
+
+  await withRazorpayLock(lockKey, 30000, async () => {
+    const matchingOrders = await Order.find(filter);
+
+    if (matchingOrders.length > 0 && matchingOrders.every((o: any) => o.status === 'refunded')) {
+      result = { handled: false, alreadyRefunded: true };
+      return;
+    }
+
+    if (matchingOrders.length > 0) {
+      await revokeRazorpayOrderEntitlement(matchingOrders);
+    } else {
+      // Fallback for legacy records without Order rows
+      const sub = await Subscription.findOne({
+        $or: [
+          ...(purchaseToken ? [{ providerRef: purchaseToken }, { providerPurchaseToken: purchaseToken }] : []),
+          ...(orderId ? [{ providerOrderId: orderId }] : []),
+        ],
+      });
+      if (sub) {
+        if (sub.queuedPlan && ((sub.queuedPlan as any).txnId?.includes(orderId || purchaseToken) || (sub.queuedPlan as any).providerPurchaseToken === purchaseToken)) {
+          await Subscription.updateOne(
+            { _id: sub._id },
+            { $unset: { queuedPlan: 1 }, $set: { lastPaymentSyncAt: new Date() } }
+          );
+        } else if (sub.status === 'active' || sub.status === 'grace') {
+          const revokedNow = new Date();
+          await Subscription.updateOne(
+            { _id: sub._id },
+            {
+              $set: {
+                status: 'expired',
+                expireAt: revokedNow,
+                graceEndsAt: revokedNow,
+                autoRenew: false,
+                addonStorageBytes: 0,
+                addonLiveMinutesPool: 0,
+                addonLiveSecondsPool: 0,
+                lastPaymentSyncAt: revokedNow,
+              },
+            }
+          );
+        }
+      }
+    }
+
+    const nowVoid = new Date();
+    await Order.updateMany(filter, {
+      $set: {
+        status: 'refunded',
+        paymentStatus: 'refunded',
+        planStatus: 'in_active',
+        refundInfo: {
+          at: nowVoid,
+          startedAt: nowVoid,
+          expectedBy: new Date(nowVoid.getTime() + 7 * 24 * 60 * 60 * 1000),
+          status: 'created',
+          reason,
+        },
+      },
+    });
+
+    if (matchingOrders.length > 0) {
+      await sendNotificationFromOrders({
+        orders: matchingOrders,
+        event: 'refund_started',
+        referenceId: orderId || undefined,
+        eventDate: nowVoid,
+        emitSocket: true,
+        socketEvent: 'PLAN_REVOKED_REFUNDED',
+      });
+      result = { handled: true, alreadyRefunded: false };
+    }
+  });
+
+  return result;
+}
+
 export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
   const messageId = req.body?.message?.messageId;
   const redis = getRedisClient();
@@ -1868,85 +1971,11 @@ export const handleGooglePlayWebhook = async (req: Request, res: Response) => {
     if (notification.voidedPurchaseNotification) {
       const { purchaseToken, orderId } = notification.voidedPurchaseNotification;
       console.log(`[GooglePlay Webhook] voidedPurchaseNotification orderId=${orderId}`);
-
-      const filter: any = {};
-      if (orderId && purchaseToken) {
-        filter.$or = [{ providerPurchaseToken: purchaseToken }, { providerOrderId: orderId }];
-      } else if (orderId) {
-        filter.providerOrderId = orderId;
-      } else if (purchaseToken) {
-        filter.providerPurchaseToken = purchaseToken;
-      }
-
-      if (Object.keys(filter).length > 0) {
-        const lockKey = purchaseToken ? `gplay:${purchaseToken}` : `gplay:order:${orderId}`;
-        await withRazorpayLock(lockKey, 30000, async () => {
-          const matchingOrders = await Order.find(filter);
-          if (matchingOrders.length > 0) {
-            await revokeRazorpayOrderEntitlement(matchingOrders);
-          } else {
-            // Fallback for legacy records without Order rows
-            const sub = await Subscription.findOne({
-              $or: [
-                ...(purchaseToken ? [{ providerRef: purchaseToken }, { providerPurchaseToken: purchaseToken }] : []),
-                ...(orderId ? [{ providerOrderId: orderId }] : []),
-              ],
-            });
-            if (sub) {
-              if (sub.queuedPlan && ((sub.queuedPlan as any).txnId?.includes(orderId || purchaseToken) || (sub.queuedPlan as any).providerPurchaseToken === purchaseToken)) {
-                await Subscription.updateOne(
-                  { _id: sub._id },
-                  { $unset: { queuedPlan: 1 }, $set: { lastPaymentSyncAt: new Date() } }
-                );
-              } else if (sub.status === 'active' || sub.status === 'grace') {
-                const revokedNow = new Date();
-                await Subscription.updateOne(
-                  { _id: sub._id },
-                  {
-                    $set: {
-                      status: 'expired',
-                      expireAt: revokedNow,
-                      graceEndsAt: revokedNow,
-                      autoRenew: false,
-                      addonStorageBytes: 0,
-                      addonLiveMinutesPool: 0,
-                      addonLiveSecondsPool: 0,
-                      lastPaymentSyncAt: revokedNow,
-                    },
-                  }
-                );
-              }
-            }
-          }
-
-          const nowVoid = new Date();
-          await Order.updateMany(filter, {
-            $set: {
-              status: 'refunded',
-              paymentStatus: 'refunded',
-              planStatus: 'in_active',
-              refundInfo: {
-                at: nowVoid,
-                startedAt: nowVoid,
-                expectedBy: new Date(nowVoid.getTime() + 7 * 24 * 60 * 60 * 1000),
-                status: 'created',
-                reason: 'Google Play refund/void',
-              },
-            },
-          });
-
-          if (matchingOrders.length > 0) {
-            await sendNotificationFromOrders({
-              orders: matchingOrders,
-              event: 'refund_started',
-              referenceId: orderId || undefined,
-              eventDate: nowVoid,
-              emitSocket: true,
-              socketEvent: 'PLAN_REVOKED_REFUNDED',
-            });
-          }
-        });
-      }
+      await processVoidedGooglePlayPurchase({
+        orderId,
+        purchaseToken,
+        reason: 'Google Play refund/void',
+      });
     }
 
     // 6. Handle One-Time In-App Product Notifications (Purchased / Canceled)
